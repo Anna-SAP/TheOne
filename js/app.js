@@ -224,14 +224,23 @@
 
   // ---------- 试听 ----------
 
-  var player = { ctx: null, source: null, btn: null, cache: null, token: 0 };
+  var player = { ctx: null, source: null, btn: null, cache: null, token: 0, queue: null };
 
-  function stopPlayback() {
+  /** 掐掉正在响的那一段，不动「播放全部」的队列 */
+  function silence() {
     player.token++;
     if (player.source) { try { player.source.onended = null; player.source.stop(); } catch (e) { /* 已停止 */ } }
     player.source = null;
     if (player.btn) { player.btn.classList.remove('is-playing', 'is-loading'); player.btn.setAttribute('aria-pressed', 'false'); }
     player.btn = null;
+  }
+
+  /** 全部停下：正在响的那一段，连同还没放完的「播放全部」 */
+  function stopPlayback() {
+    silence();
+    var q = player.queue;
+    player.queue = null;
+    if (q) setQueueButton(q.btn, false);
   }
 
   async function bufferFor(track) {
@@ -247,12 +256,13 @@
     return buffer;
   }
 
-  async function togglePlay(track, start, len, btn) {
-    var same = player.btn === btn;
-    stopPlayback();
-    if (same) return;
+  /**
+   * 放一段。放完调 onEnd；这一段根本放不出来（解码失败等）调 onFail。
+   * 中途被别的播放顶掉时两个都不调：那时它已经不归这次调用管了。
+   */
+  async function playSegment(track, start, len, btn, onEnd, onFail) {
     var Ctx = window.AudioContext || window.webkitAudioContext;
-    if (!Ctx) return;
+    if (!Ctx || !track) { onFail(); return; }
     if (!player.ctx) player.ctx = new Ctx();
     if (player.ctx.state === 'suspended') player.ctx.resume();
     var token = player.token;
@@ -269,15 +279,48 @@
       gain.gain.setValueAtTime(1, now + len - 0.25);
       gain.gain.linearRampToValueAtTime(0, now + len);
       src.connect(gain); gain.connect(player.ctx.destination);
-      src.onended = function () { if (player.source === src) stopPlayback(); };
+      src.onended = function () { if (player.source === src) onEnd(); };
       src.start(now, start, len);
       player.source = src;
       btn.classList.remove('is-loading');
       btn.classList.add('is-playing');
       btn.setAttribute('aria-pressed', 'true');
     } catch (e) {
-      stopPlayback();
+      if (token === player.token) onFail();
     }
+  }
+
+  /** 单独放一段：再点同一个按钮停下，点别的按钮换成那一段。「播放全部」进行中点它，队列到此为止 */
+  function togglePlay(track, start, len, btn) {
+    var same = player.btn === btn;
+    stopPlayback();
+    if (!same) playSegment(track, start, len, btn, stopPlayback, stopPlayback);
+  }
+
+  // 播放全部：按给定顺序一首接一首放整首歌，放完最后一首自己停下
+
+  function setQueueButton(btn, on) {
+    btn.classList.toggle('is-playing', on);
+    btn.textContent = on ? '停止播放' : '播放全部';
+  }
+
+  function playNextInQueue(q) {
+    if (player.queue !== q) return;
+    silence();
+    q.at++;
+    if (q.at >= q.items.length) { stopPlayback(); return; }
+    var item = q.items[q.at], next = function () { playNextInQueue(q); };
+    // 某一首放不出来就跳过它，不让整个列表卡在这里
+    playSegment(trackById(item.id), 0, Infinity, item.btn, next, next);
+  }
+
+  function toggleQueue(items, btn) {
+    var running = !!player.queue && player.queue.btn === btn;
+    stopPlayback();
+    if (running || !items.length) return;
+    var q = player.queue = { items: items, btn: btn, at: -1 };
+    setQueueButton(btn, true);
+    playNextInQueue(q);
   }
 
   function trackById(id) { return state.tracks.filter(function (t) { return t.id === id; })[0]; }
@@ -292,6 +335,13 @@
   function fullPlayButton(r) {
     var btn = h('button', { class: 'play', type: 'button', 'aria-pressed': 'false', 'aria-label': '播放整首：' + r.name + '，全长 ' + fmtTime(r.f.duration), text: fmtTime(r.f.duration) });
     btn.addEventListener('click', function () { togglePlay(trackById(r.id), 0, Infinity, btn); });
+    return btn;
+  }
+
+  /** 播放全部：items 是 [{ id, btn }]，顺序就是播放顺序，btn 是那一行自己的整首试听按钮（轮到它时亮起） */
+  function playAllButton(items) {
+    var btn = h('button', { class: 'play', type: 'button', title: '按表里的顺序，从第一首接着放到最后一首', text: '播放全部' });
+    btn.addEventListener('click', function () { toggleQueue(items, btn); });
     return btn;
   }
 
@@ -509,16 +559,17 @@
 
     // 7. 全部分数
     var firstClip = judge.DIMS.filter(function (d) { return d.group === 'clip'; })[0];
+    var listen = v.ranked.map(function (r) { return { id: r.id, btn: fullPlayButton(r) }; });
     var head = h('tr', {}, [h('th', { scope: 'col', text: '歌曲' })].concat(judge.DIMS.map(function (d) {
       return h('th', { scope: 'col', class: d === firstClip ? 'grp' : '' }, [d.label, h('span', { class: 'wt', text: Math.round(d.weight * 100) + '%' })]);
-    })).concat([h('th', { scope: 'col', class: 'grp', text: '总分' }), h('th', { scope: 'col', class: 'listen', text: '整首试听' })]));
-    var rows = v.ranked.map(function (r) {
+    })).concat([h('th', { scope: 'col', class: 'grp', text: '总分' }), h('th', { scope: 'col', class: 'listen', 'aria-label': '整首试听' }, [playAllButton(listen)])]));
+    var rows = v.ranked.map(function (r, i) {
       return h('tr', { class: r === w ? 'is-one' : '' }, [h('td', { text: r.rank + '. ' + r.name })].concat(judge.DIMS.map(function (d) {
         return h('td', { class: d === firstClip ? 'grp' : '', text: String(Math.round(r.scores[d.id])) });
-      })).concat([h('td', { class: 'total grp', text: r.total.toFixed(1) }), h('td', { class: 'listen' }, [fullPlayButton(r)])]));
+      })).concat([h('td', { class: 'total grp', text: r.total.toFixed(1) }), h('td', { class: 'listen' }, [listen[i].btn])]));
     });
     body.appendChild(h('section', { class: 'block' }, [
-      h('div', { class: 'block-head' }, [h('h2', { text: '完整记分表' }), h('p', { text: '每项 0–100 分，表头是它在总分里的权重。前七项看整首歌，后两项看剪下来的切片。最右一列从头播放整首歌，再点一次停下。' })]),
+      h('div', { class: 'block-head' }, [h('h2', { text: '完整记分表' }), h('p', { text: '每项 0–100 分，表头是它在总分里的权重。前七项看整首歌，后两项看剪下来的切片。最右一列从头播放整首歌，再点一次停下；表头的「播放全部」按表里的顺序一首接一首放完。' })]),
       h('div', { class: 'table-scroll' }, [h('table', { class: 'scores scores-full' }, [h('thead', {}, [head]), h('tbody', {}, rows)])])
     ]));
 
