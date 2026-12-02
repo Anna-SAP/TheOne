@@ -233,7 +233,8 @@ table.scores { border-collapse: collapse; width: 100%; min-width: 860px; font-si
 .scores tr.is-one td { font-weight: 700; }
 .scores tr.is-one td:first-child { box-shadow: inset 3px 0 0 var(--accent); padding-left: 12px; }
 .scores td.total { font-family: var(--font-display); font-size: 1.15rem; font-weight: 700; }
-table.scores-full { min-width: 940px; }
+table.scores-full { min-width: 1000px; }
+.scores td.info { color: var(--ink-2); }
 .scores .listen { padding-left: 16px; }
 .scores td.listen { padding-block: 6px; }
 
