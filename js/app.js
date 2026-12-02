@@ -558,18 +558,26 @@
     ]));
 
     // 7. 全部分数
-    var firstClip = judge.DIMS.filter(function (d) { return d.group === 'clip'; })[0];
+    var firstDim = judge.DIMS[0], firstClip = judge.DIMS.filter(function (d) { return d.group === 'clip'; })[0];
+    var grp = function (d) { return d === firstDim || d === firstClip ? 'grp' : ''; };
     var listen = v.ranked.map(function (r) { return { id: r.id, btn: fullPlayButton(r) }; });
-    var head = h('tr', {}, [h('th', { scope: 'col', text: '歌曲' })].concat(judge.DIMS.map(function (d) {
-      return h('th', { scope: 'col', class: d === firstClip ? 'grp' : '' }, [d.label, h('span', { class: 'wt', text: Math.round(d.weight * 100) + '%' })]);
+    var head = h('tr', {}, [
+      h('th', { scope: 'col', text: '歌曲' }),
+      h('th', { scope: 'col', class: 'info', title: '测得的速度，只作参考，不计入总分' }, ['BPM', h('span', { class: 'wt', text: '不计分' })])
+    ].concat(judge.DIMS.map(function (d) {
+      return h('th', { scope: 'col', class: grp(d) }, [d.label, h('span', { class: 'wt', text: Math.round(d.weight * 100) + '%' })]);
     })).concat([h('th', { scope: 'col', class: 'grp', text: '总分' }), h('th', { scope: 'col', class: 'listen', 'aria-label': '整首试听' }, [playAllButton(listen)])]));
     var rows = v.ranked.map(function (r, i) {
-      return h('tr', { class: r === w ? 'is-one' : '' }, [h('td', { text: r.rank + '. ' + r.name })].concat(judge.DIMS.map(function (d) {
-        return h('td', { class: d === firstClip ? 'grp' : '', text: String(Math.round(r.scores[d.id])) });
+      return h('tr', { class: r === w ? 'is-one' : '' }, [
+        h('td', { text: r.rank + '. ' + r.name }),
+        r.f.bpm > 0 ? h('td', { class: 'info', text: '≈' + Math.round(r.f.bpm) })
+          : h('td', { class: 'info', text: '—', title: '这首歌太短或拍点太弱，测不出速度' })
+      ].concat(judge.DIMS.map(function (d) {
+        return h('td', { class: grp(d), text: String(Math.round(r.scores[d.id])) });
       })).concat([h('td', { class: 'total grp', text: r.total.toFixed(1) }), h('td', { class: 'listen' }, [listen[i].btn])]));
     });
     body.appendChild(h('section', { class: 'block' }, [
-      h('div', { class: 'block-head' }, [h('h2', { text: '完整记分表' }), h('p', { text: '每项 0–100 分，表头是它在总分里的权重。前七项看整首歌，后两项看剪下来的切片。最右一列从头播放整首歌，再点一次停下；表头的「播放全部」按表里的顺序一首接一首放完。' })]),
+      h('div', { class: 'block-head' }, [h('h2', { text: '完整记分表' }), h('p', { text: '每项 0–100 分，表头是它在总分里的权重。歌名后面是测得的速度（BPM），只作参考，不计分；很快或很慢的歌可能被测成半速或倍速。前七项看整首歌，后两项看剪下来的切片。最右一列从头播放整首歌，再点一次停下；表头的「播放全部」按表里的顺序一首接一首放完。' })]),
       h('div', { class: 'table-scroll' }, [h('table', { class: 'scores scores-full' }, [h('thead', {}, [head]), h('tbody', {}, rows)])])
     ]));
 
