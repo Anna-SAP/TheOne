@@ -574,8 +574,10 @@
   /**
    * @param {{channels: Float32Array[], sampleRate: number}} input
    * @param {(fraction:number)=>void} [onProgress]
+   * @param {{keep?: boolean}} [opts] keep：把重采样后的声道、归一后的单声道和响度块一并留在结果的 raw 里，
+   *   给 Song2Prompt 的细听引擎（listen.js）在同一份数据上接着听。默认不留，结果和以前完全一样。
    */
-  async function analyzeTrack(input, onProgress) {
+  async function analyzeTrack(input, onProgress, opts) {
     var chans = input.channels.slice(0, 2).map(function (c) { return resample(c, input.sampleRate, SR); });
     var n = chans[0].length;
     var duration = n / SR;
@@ -662,6 +664,7 @@
         start: st.occ[0] * CELL,
         len: W * CELL,
         times: st.occ.map(function (o) { return o * CELL; }),
+        spans: st.spans.map(function (sp) { return [sp[0] * CELL, sp[1] * CELL]; }),
         returns: st.returns,
         coverage: st.coverage,
         quality: st.quality,
@@ -702,7 +705,7 @@
 
     var peakDb = 20 * Math.log10(peak || 1e-9);
     if (onProgress) onProgress(1);
-    return {
+    var out = {
       duration: duration,
       lufs: lufs,
       peakDb: peakDb,
@@ -722,9 +725,14 @@
       cell: CELL,
       peaks: Array.prototype.slice.call(peaks)
     };
+    if (opts && opts.keep) out.raw = { chans: chans, mono: mono, Lc: Lc, chunk: CHUNK };
+    return out;
   }
 
-  var api = { analyzeTrack: analyzeTrack, SAMPLE_RATE: SR, _internals: { detectKey: detectKey, rhythm: rhythm, kWeight: kWeight } };
+  var api = {
+    analyzeTrack: analyzeTrack, SAMPLE_RATE: SR,
+    _internals: { detectKey: detectKey, rhythm: rhythm, kWeight: kWeight, toLufs: toLufs, percentile: percentile, KS_MAJOR: KS_MAJOR, KS_MINOR: KS_MINOR, NOTE: NOTE }
+  };
   root.TheOne = root.TheOne || {};
   root.TheOne.analysis = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

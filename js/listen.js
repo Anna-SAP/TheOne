@@ -1,0 +1,1278 @@
+/*
+ * THE ONE — Song2Prompt 细听引擎
+ *
+ * analysis.js 量的是“这首歌整体怎么样”。这里在同一份解码结果上再细听三遍，
+ * 量出做专业解读、写提示词需要的细节：
+ *   节拍网格   每一拍落在哪、强拍在哪、几拍子、速度有没有漂
+ *   鼓型       底鼓 / 军鼓 / 踩镲在一小节 16 个位置上的分布，摇摆比例，侧链泵感
+ *   低频       超低频占比、低频是持续的长音还是只有鼓头、低频是不是单声道
+ *   和声       调音偏差、逐拍和弦、每个段落的和弦进行、换和弦的速度、七和弦色彩
+ *   段落       按小节切分、按素材归类、按能量和位置命名
+ *   质感与混音 打击乐 / 持续音的能量比、噪声度、高频滚降、分频段声场宽度、倍频程频谱
+ *
+ * 这里只做测量。怎么解读、写成什么提示词，在 prompt.js。
+ * 不依赖 DOM，浏览器和 Node 都能跑。
+ */
+(function (root) {
+  'use strict';
+
+  var analysis = (root.TheOne && root.TheOne.analysis) || (typeof require === 'function' ? require('./analysis.js') : null);
+
+  var SR = 22050;
+  var NOTE = ['C', 'C♯', 'D', 'E♭', 'E', 'F', 'F♯', 'G', 'A♭', 'A', 'B♭', 'B'];
+
+  // ---------- 小工具 ----------
+
+  function tick() {
+    return new Promise(function (resolve) {
+      if (typeof setImmediate === 'function') setImmediate(resolve);
+      else setTimeout(resolve, 0);
+    });
+  }
+  function clamp(x, lo, hi) { return x < lo ? lo : x > hi ? hi : x; }
+  function percentile(arr, p) {
+    if (!arr.length) return 0;
+    var a = Array.prototype.slice.call(arr).sort(function (x, y) { return x - y; });
+    var i = (a.length - 1) * p, lo = Math.floor(i), hi = Math.ceil(i);
+    return a[lo] + (a[hi] - a[lo]) * (i - lo);
+  }
+  function mean(arr) { var s = 0; for (var i = 0; i < arr.length; i++) s += arr[i]; return arr.length ? s / arr.length : 0; }
+  function db(p) { return 10 * Math.log10(p + 1e-12); }
+  function mod(a, m) { return ((a % m) + m) % m; }
+  function cos(a, b) {
+    var d = 0, na = 0, nb = 0;
+    for (var i = 0; i < a.length; i++) { d += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+    return na > 0 && nb > 0 ? d / Math.sqrt(na * nb) : 0;
+  }
+  /** 小数组的中位数（插入排序，原地改 buf 的前 len 个） */
+  function medianSmall(buf, len) {
+    for (var i = 1; i < len; i++) {
+      var v = buf[i], j = i - 1;
+      while (j >= 0 && buf[j] > v) { buf[j + 1] = buf[j]; j--; }
+      buf[j + 1] = v;
+    }
+    return len & 1 ? buf[len >> 1] : 0.5 * (buf[(len >> 1) - 1] + buf[len >> 1]);
+  }
+
+  // ---------- FFT（任意 2 的幂长度） ----------
+
+  var fftCache = {};
+  function tables(n) {
+    if (fftCache[n]) return fftCache[n];
+    var bits = Math.round(Math.log2(n));
+    var rev = new Uint32Array(n), cs = new Float64Array(n >> 1), sn = new Float64Array(n >> 1), win = new Float64Array(n);
+    for (var i = 0; i < n; i++) {
+      var r = 0;
+      for (var b = 0; b < bits; b++) if (i & (1 << b)) r |= 1 << (bits - 1 - b);
+      rev[i] = r;
+    }
+    for (var k = 0; k < n >> 1; k++) { cs[k] = Math.cos(2 * Math.PI * k / n); sn[k] = Math.sin(2 * Math.PI * k / n); }
+    for (var w = 0; w < n; w++) win[w] = 0.5 - 0.5 * Math.cos(2 * Math.PI * w / n);
+    return (fftCache[n] = { n: n, rev: rev, cos: cs, sin: sn, win: win });
+  }
+  function fft(re, im, T) {
+    var n = T.n, rev = T.rev, c = T.cos, s = T.sin;
+    for (var i = 0; i < n; i++) {
+      var j = rev[i];
+      if (j > i) { var t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
+    }
+    for (var size = 2; size <= n; size <<= 1) {
+      var half = size >> 1, step = n / size;
+      for (var st = 0; st < n; st += size) {
+        for (var k = 0, ti = 0; k < half; k++, ti += step) {
+          var a = st + k, b = a + half;
+          var xr = re[b] * c[ti] + im[b] * s[ti];
+          var xi = im[b] * c[ti] - re[b] * s[ti];
+          re[b] = re[a] - xr; im[b] = im[a] - xi;
+          re[a] += xr; im[a] += xi;
+        }
+      }
+    }
+  }
+
+  /** 一帧加窗 FFT，功率谱写进 pw（长度 n/2+1），幅度按正弦峰值归一 */
+  function powerFrame(x, off, T, re, im, pw) {
+    var n = T.n, win = T.win, norm = 16 / (n * n);
+    for (var i = 0; i < n; i++) { var v = x[off + i]; re[i] = (v === undefined ? 0 : v) * win[i]; im[i] = 0; }
+    fft(re, im, T);
+    for (var k = 0; k <= n >> 1; k++) pw[k] = (re[k] * re[k] + im[k] * im[k]) * norm;
+  }
+
+  // ---------- 滤波 ----------
+
+  function biquad(x, c) {
+    var y = new Float32Array(x.length), x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+    for (var i = 0; i < x.length; i++) {
+      var v = c[0] * x[i] + c[1] * x1 + c[2] * x2 - c[3] * y1 - c[4] * y2;
+      x2 = x1; x1 = x[i]; y2 = y1; y1 = v; y[i] = v;
+    }
+    return y;
+  }
+  function lowpass(sr, f0) {
+    var w = 2 * Math.PI * f0 / sr, al = Math.sin(w) / (2 * Math.SQRT1_2), c = Math.cos(w), a0 = 1 + al;
+    return [(1 - c) / 2 / a0, (1 - c) / a0, (1 - c) / 2 / a0, -2 * c / a0, (1 - al) / a0];
+  }
+  function highpass(sr, f0) {
+    var w = 2 * Math.PI * f0 / sr, al = Math.sin(w) / (2 * Math.SQRT1_2), c = Math.cos(w), a0 = 1 + al;
+    return [(1 + c) / 2 / a0, -(1 + c) / a0, (1 + c) / 2 / a0, -2 * c / a0, (1 - al) / a0];
+  }
+  /** 四阶低通后抽取 */
+  function decimate(x, factor, cutoff) {
+    var c = lowpass(SR, cutoff), y = biquad(biquad(x, c), c);
+    var n = Math.floor(y.length / factor), out = new Float32Array(n);
+    for (var i = 0; i < n; i++) out[i] = y[i * factor];
+    return out;
+  }
+
+  // ---------- 第一遍：瞬态（22.05 kHz，1024 点，帧移 256 ≈ 11.6 ms） ----------
+
+  var A_N = 1024, A_HOP = 256;
+  var H_LO = 200, H_HI = 10500, H_PER_OCT = 6;
+  var OCT = [63, 125, 250, 500, 1000, 2000, 4000, 8000];
+
+  async function passTransient(mono, onProgress) {
+    var T = tables(A_N), half = A_N >> 1, binHz = SR / A_N, fps = SR / A_HOP;
+    var nFr = Math.max(0, Math.floor((mono.length - A_N) / A_HOP) + 1);
+    var re = new Float64Array(A_N), im = new Float64Array(A_N), pw = new Float64Array(half + 1);
+    var prev = new Float32Array(half + 1);
+    function kb(f) { return clamp(Math.round(f / binHz), 1, half); }
+    var O0 = kb(30), O1 = kb(10500), K0 = kb(35), K1 = kb(125), S0 = kb(1000), S1 = kb(5000),
+        T0 = kb(6000), T1 = kb(10500), P0 = kb(300), P1 = kb(3000), F0 = kb(200), F1 = kb(8000),
+        L1 = kb(150), M1 = kb(2500);
+    // 持续音 / 瞬态分离用的 1/6 倍频程带（200 Hz 以上，每带至少一个 bin）
+    var nH = Math.floor(Math.log2(H_HI / H_LO) * H_PER_OCT);
+    var hmap = new Int16Array(half + 1).fill(-1);
+    for (var k = 1; k <= half; k++) {
+      var f = k * binHz;
+      if (f >= H_LO && f < H_HI) hmap[k] = Math.min(nH - 1, Math.floor(Math.log2(f / H_LO) * H_PER_OCT));
+    }
+    var onset = new Float32Array(nFr), kick = new Float32Array(nFr), snare = new Float32Array(nFr), hat = new Float32Array(nFr);
+    var pad = new Float32Array(nFr), pow = new Float32Array(nFr), flat = new Float32Array(nFr);
+    var low = new Float32Array(nFr), mid = new Float32Array(nFr), high = new Float32Array(nFr);
+    var hb = new Float32Array(nFr * nH), ltas = new Float64Array(half + 1);
+
+    for (var fr = 0; fr < nFr; fr++) {
+      powerFrame(mono, fr * A_HOP, T, re, im, pw);
+      var on = 0, kf = 0, sf = 0, sPos = 0, hf = 0, pp = 0, tot = 0, lsum = 0, psum = 0, lo = 0, md = 0, hi = 0, row = fr * nH;
+      for (var b = 1; b <= half; b++) {
+        var p = pw[b], v = Math.log(1 + 100 * Math.sqrt(p)), d = fr ? v - prev[b] : 0;
+        prev[b] = v;
+        if (b >= O0 && b < O1) { tot += p; if (d > 0) on += d; }
+        if (b >= K0 && b < K1 && d > 0) kf += d;
+        if (b >= S0 && b < S1 && d > 0) { sf += d; sPos++; }
+        if (b >= T0 && b < T1 && d > 0) hf += d;
+        if (b >= P0 && b < P1) pp += p;
+        if (b >= F0 && b < F1) { lsum += Math.log(p + 1e-14); psum += p; }
+        if (b >= K0 && b < L1) lo += p; else if (b >= L1 && b < M1) md += p; else if (b >= M1 && b < O1) hi += p;
+        var hk = hmap[b];
+        if (hk >= 0) hb[row + hk] += p;
+        ltas[b] += p;
+      }
+      onset[fr] = on / (O1 - O0);
+      kick[fr] = kf / (K1 - K0);
+      // 军鼓 / 拍手是宽带噪声：同时上冲的频点越多越像，单个旋律音只抬几个频点
+      snare[fr] = (sf / (S1 - S0)) * (sPos / (S1 - S0));
+      hat[fr] = hf / (T1 - T0);
+      pad[fr] = pp; pow[fr] = tot; low[fr] = lo; mid[fr] = md; high[fr] = hi;
+      flat[fr] = psum > 0 ? Math.exp(lsum / (F1 - F0)) / (psum / (F1 - F0)) : 0;
+      if ((fr & 1023) === 1023) { if (onProgress) onProgress(0.8 * fr / nFr); await tick(); }
+    }
+
+    // 持续音 / 打击乐分离（中值滤波，Fitzgerald 2010）：沿时间取中值留下持续音，沿频率取中值留下瞬态
+    var harmE = new Float32Array(nFr), percE = new Float32Array(nFr);
+    for (var q = 0; q < hb.length; q++) hb[q] = Math.sqrt(hb[q]);
+    var TW = 8, FW = 3, buf = new Float64Array(2 * TW + 1), Hm = new Float32Array(nFr * nH);
+    for (var bb = 0; bb < nH; bb++) {
+      for (var t = 0; t < nFr; t++) {
+        var len = 0;
+        for (var j = Math.max(0, t - TW); j <= Math.min(nFr - 1, t + TW); j++) buf[len++] = hb[j * nH + bb];
+        Hm[t * nH + bb] = medianSmall(buf, len);
+      }
+    }
+    if (onProgress) onProgress(0.92);
+    await tick();
+    for (var t2 = 0; t2 < nFr; t2++) {
+      var r2 = t2 * nH, he = 0, pe = 0;
+      for (var b2 = 0; b2 < nH; b2++) {
+        var l2 = 0;
+        for (var j2 = Math.max(0, b2 - FW); j2 <= Math.min(nH - 1, b2 + FW); j2++) buf[l2++] = hb[r2 + j2];
+        var pm = medianSmall(buf, l2), hm = Hm[r2 + b2], e = hb[r2 + b2] * hb[r2 + b2];
+        var mh = hm * hm, mp = pm * pm, mask = mh + mp > 0 ? mh / (mh + mp) : 0.5;
+        he += e * mask; pe += e * (1 - mask);
+      }
+      harmE[t2] = he; percE[t2] = pe;
+    }
+
+    // 倍频程频谱（长期平均）和高频滚降点
+    for (var z = 0; z <= half; z++) ltas[z] /= Math.max(1, nFr);
+    var octave = OCT.map(function (fc) {
+      var a = kb(fc / Math.SQRT2), c = Math.max(a + 1, kb(fc * Math.SQRT2)), s = 0;
+      for (var y = a; y < c && y <= half; y++) s += ltas[y];
+      return db(s);
+    });
+    var cum = 0, total = 0, roll = 0;
+    for (var y2 = O0; y2 < O1; y2++) total += ltas[y2];
+    for (var y3 = O0; y3 < O1; y3++) { cum += ltas[y3]; if (cum >= 0.985 * total) { roll = y3 * binHz; break; } }
+    if (onProgress) onProgress(1);
+    return {
+      fps: fps, t0: A_N / 2 / SR, n: nFr,
+      onset: onset, kick: kick, snare: snare, hat: hat, pad: pad, pow: pow, flat: flat,
+      low: low, mid: mid, high: high, harmE: harmE, percE: percE,
+      octave: octave, rolloffHz: roll
+    };
+  }
+
+  // ---------- 第二遍：色度（抽到 11.025 kHz，2048 点，≈ 5.4 Hz 一个 bin） ----------
+
+  var B_DEC = 2, B_N = 2048, B_HOP = 512;
+
+  /** 谱峰（对数幅度上做抛物线插值），返回 [频率, 幅度] */
+  function peaksOf(pw, k0, k1, rel, binHz, out) {
+    out.length = 0;
+    var mx = 0;
+    for (var k = k0; k <= k1; k++) if (pw[k] > mx) mx = pw[k];
+    if (mx <= 0) return out;
+    var thr = mx * rel;
+    for (var q = Math.max(1, k0); q <= k1; q++) {
+      var b = pw[q];
+      if (b < thr || b <= pw[q - 1] || b < pw[q + 1]) continue;
+      var la = Math.log(pw[q - 1] + 1e-20), lb = Math.log(b + 1e-20), lc = Math.log(pw[q + 1] + 1e-20);
+      var den = la - 2 * lb + lc, p = den < 0 ? clamp(0.5 * (la - lc) / den, -0.5, 0.5) : 0;
+      out.push([(q + p) * binHz, Math.sqrt(b)]);
+    }
+    return out;
+  }
+
+  async function passChroma(mono, onProgress) {
+    var x = decimate(mono, B_DEC, 3000), sr = SR / B_DEC;
+    var T = tables(B_N), half = B_N >> 1, binHz = sr / B_N, fps = sr / B_HOP;
+    var nFr = Math.max(0, Math.floor((x.length - B_N) / B_HOP) + 1);
+    var re = new Float64Array(B_N), im = new Float64Array(B_N), pw = new Float64Array(half + 1), pk = [];
+    var k0 = Math.ceil(100 / binHz), k1 = Math.floor(2100 / binHz);
+
+    // 调音：谱峰离十二平均律（A = 440 Hz）差多少音分，按幅度做圆周平均
+    var cs = 0, sn = 0;
+    for (var f0 = 0; f0 < nFr; f0 += 4) {
+      powerFrame(x, f0 * B_HOP, T, re, im, pw);
+      peaksOf(pw, k0, k1, 0.1, binHz, pk).forEach(function (p) {
+        var semi = 12 * Math.log2(p[0] / 440), dev = semi - Math.round(semi);
+        cs += p[1] * Math.cos(2 * Math.PI * dev); sn += p[1] * Math.sin(2 * Math.PI * dev);
+      });
+    }
+    var tuning = cs || sn ? Math.atan2(sn, cs) / (2 * Math.PI) * 100 : 0;
+    if (onProgress) onProgress(0.25);
+    await tick();
+
+    var chroma = new Float32Array(nFr * 12), energy = new Float32Array(nFr);
+    var c0 = Math.ceil(110 / binHz);
+    for (var fr = 0; fr < nFr; fr++) {
+      powerFrame(x, fr * B_HOP, T, re, im, pw);
+      var row = fr * 12, e = 0;
+      peaksOf(pw, c0, k1, 0.01, binHz, pk).forEach(function (p) {
+        var semi = 69 + 12 * Math.log2(p[0] / 440) - tuning / 100, pc = Math.round(semi), dev = semi - pc;
+        var w = Math.log(1 + 100 * p[1]) * Math.pow(Math.cos(Math.PI * dev), 2);
+        chroma[row + mod(pc, 12)] += w; e += w;
+      });
+      energy[fr] = e;
+      if ((fr & 511) === 511) { if (onProgress) onProgress(0.25 + 0.75 * fr / nFr); await tick(); }
+    }
+    return { fps: fps, t0: B_N / 2 / sr, n: nFr, chroma: chroma, energy: energy, tuning: tuning };
+  }
+
+  // ---------- 第三遍：低频（抽到 5.5 kHz，2048 点，≈ 2.7 Hz 一个 bin） ----------
+
+  var C_DEC = 4, C_N = 2048, C_HOP = 256;
+
+  async function passBass(mono, tuning, onProgress) {
+    var x = decimate(mono, C_DEC, 500), sr = SR / C_DEC;
+    var T = tables(C_N), half = C_N >> 1, binHz = sr / C_N, fps = sr / C_HOP;
+    var nFr = Math.max(0, Math.floor((x.length - C_N) / C_HOP) + 1);
+    var re = new Float64Array(C_N), im = new Float64Array(C_N), pw = new Float64Array(half + 1), pk = [];
+    var s0 = Math.ceil(20 / binHz), s1 = Math.floor(60 / binHz), b1 = Math.floor(250 / binHz);
+    var k0 = Math.ceil(32 / binHz), k1 = Math.floor(260 / binHz);
+    var sub = new Float32Array(nFr), bass = new Float32Array(nFr), chroma = new Float32Array(nFr * 12);
+    for (var fr = 0; fr < nFr; fr++) {
+      powerFrame(x, fr * C_HOP, T, re, im, pw);
+      var sp = 0, bp = 0;
+      for (var k = s0; k <= b1; k++) { if (k <= s1) sp += pw[k]; else bp += pw[k]; }
+      sub[fr] = sp; bass[fr] = bp;
+      var row = fr * 12;
+      peaksOf(pw, k0, k1, 0.05, binHz, pk).forEach(function (p) {
+        var semi = 69 + 12 * Math.log2(p[0] / 440) - tuning / 100, pc = Math.round(semi), dev = semi - pc;
+        chroma[row + mod(pc, 12)] += Math.log(1 + 100 * p[1]) * Math.pow(Math.cos(Math.PI * dev), 2) * Math.sqrt(80 / p[0]);
+      });
+      if ((fr & 511) === 511) { if (onProgress) onProgress(fr / nFr); await tick(); }
+    }
+    return { fps: fps, t0: C_N / 2 / sr, n: nFr, sub: sub, bass: bass, chroma: chroma };
+  }
+
+  // ---------- 声场：分频段的宽度（时域分频，比 FFT 便宜） ----------
+
+  function widthByBand(chans) {
+    if (chans.length < 2) return null;
+    var L = chans[0], R = chans[1], n = L.length;
+    var M = new Float32Array(n), S = new Float32Array(n);
+    for (var i = 0; i < n; i++) { M[i] = (L[i] + R[i]) / 2; S[i] = (L[i] - R[i]) / 2; }
+    function energy(x) { var e = 0; for (var j = 0; j < x.length; j += 2) e += x[j] * x[j]; return e; }
+    var lp = lowpass(SR, 150), hp = highpass(SR, 150), lp2 = lowpass(SR, 2500), hp2 = highpass(SR, 2500);
+    function split(x) {
+      var lowB = biquad(biquad(x, lp), lp), highB = biquad(biquad(x, hp2), hp2), midB = biquad(biquad(biquad(x, hp), hp), lp2);
+      return [energy(lowB), energy(midB), energy(highB)];
+    }
+    var m = split(M), s = split(S);
+    return { low: s[0] / (m[0] + s[0] || 1), mid: s[1] / (m[1] + s[1] || 1), high: s[2] / (m[2] + s[2] || 1) };
+  }
+
+  // ---------- 节拍：动态规划跟拍（Ellis 2007） ----------
+
+  /** 起音包络 → 去局部均值、半波整流、按标准差归一，再用很窄的高斯平滑 */
+  function localScore(onset, fps, period) {
+    var n = onset.length, w = Math.round(fps * 0.4), pre = new Float64Array(n + 1);
+    for (var i = 0; i < n; i++) pre[i + 1] = pre[i] + onset[i];
+    var o = new Float32Array(n), ss = 0;
+    for (var t = 0; t < n; t++) {
+      var a = Math.max(0, t - w), b = Math.min(n, t + w + 1);
+      o[t] = Math.max(0, onset[t] - (pre[b] - pre[a]) / (b - a));
+      ss += o[t] * o[t];
+    }
+    var sd = Math.sqrt(ss / Math.max(1, n)) || 1;
+    var sig = Math.max(1, period / 32), rad = Math.ceil(2.5 * sig), k = [], ks = 0;
+    for (var d = -rad; d <= rad; d++) { var g = Math.exp(-0.5 * d * d / (sig * sig)); k.push(g); ks += g; }
+    var out = new Float32Array(n);
+    for (var u = 0; u < n; u++) {
+      var s = 0;
+      for (var e = -rad; e <= rad; e++) { var x = u + e; if (x >= 0 && x < n) s += o[x] * k[e + rad]; }
+      out[u] = s / ks / sd;
+    }
+    return out;
+  }
+
+  function trackBeats(onset, fps, t0, bpm, duration) {
+    var P = 60 * fps / bpm, ls = localScore(onset, fps, P), n = ls.length;
+    var lo = Math.max(1, Math.round(P / 2)), hi = Math.round(2 * P);
+    var pen = new Float64Array(hi + 1);
+    for (var lag = lo; lag <= hi; lag++) pen[lag] = 100 * Math.pow(Math.log(lag / P), 2);
+    var score = new Float64Array(n), back = new Int32Array(n).fill(-1);
+    for (var t = 0; t < n; t++) {
+      var best = -Infinity, arg = -1;
+      for (var l = lo; l <= hi && t - l >= 0; l++) {
+        var v = score[t - l] - pen[l];
+        if (v > best) { best = v; arg = t - l; }
+      }
+      score[t] = ls[t] + (arg >= 0 ? best : 0);
+      back[t] = arg;
+    }
+    var end = -1, endScore = -Infinity;
+    for (var e = Math.max(0, n - Math.round(P)); e < n; e++) if (score[e] > endScore) { endScore = score[e]; end = e; }
+    var frames = [];
+    for (var c = end; c >= 0; c = back[c]) frames.push(c);
+    frames.reverse();
+    // 亚帧细化：在局部得分的峰上做抛物线插值
+    var beats = frames.map(function (f) {
+      var p = 0;
+      if (f > 0 && f < n - 1) {
+        var a = ls[f - 1], b = ls[f], cc = ls[f + 1], den = a - 2 * b + cc;
+        if (den < 0 && b >= a && b >= cc) p = clamp(0.5 * (a - cc) / den, -0.5, 0.5);
+      }
+      return (f + p) / fps + t0;
+    });
+    // 把拍点网格往前后延伸到整首歌：开头的静音、结尾的余音也有小节位置
+    var per = 60 / bpm;
+    while (beats.length && beats[0] - per > -0.05) beats.unshift(beats[0] - per);
+    while (beats.length && beats[beats.length - 1] + per < duration) beats.push(beats[beats.length - 1] + per);
+    return { beats: beats, ls: ls };
+  }
+
+  /** 跟拍用的起音：底鼓和军鼓定义拍子，踩镲只是细分，所以前两路加重 */
+  function beatOnset(A) {
+    function nrm(x) {
+      var s = 0;
+      for (var i = 0; i < x.length; i++) s += x[i];
+      var m = s / Math.max(1, x.length) || 1, out = new Float32Array(x.length);
+      for (var j = 0; j < x.length; j++) out[j] = x[j] / m;
+      return out;
+    }
+    var a = nrm(A.onset), k = nrm(A.kick), sn = nrm(A.snare), out = new Float32Array(A.n);
+    for (var i = 0; i < A.n; i++) out[i] = a[i] + 0.8 * k[i] + 0.4 * sn[i];
+    return out;
+  }
+
+  /**
+   * 速度估计：自相关 + 梳状打分，另外看“这一拍能不能干净地一分为二”。
+   * 只看自相关分不清 132 和 88（后者是前者的 2/3：十六分音符铺满时两种周期都对得上网格），
+   * 真正的拍子一分为二落在八分音符上，2/3 速的“拍子”一分为二只落在一个半十六分上。
+   */
+  function estimateTempo(O, fps) {
+    var n = O.length, w = Math.round(fps * 0.4), pre = new Float64Array(n + 1);
+    for (var i = 0; i < n; i++) pre[i + 1] = pre[i] + O[i];
+    var e = new Float32Array(n), e0 = 0;
+    for (var t = 0; t < n; t++) {
+      var a = Math.max(0, t - w), b = Math.min(n, t + w + 1);
+      e[t] = Math.max(0, O[t] - (pre[b] - pre[a]) / (b - a));
+      e0 += e[t] * e[t];
+    }
+    if (e0 <= 0 || n < fps * 8) return null;
+    var lagMin = fps * 60 / 210, lagMax = fps * 60 / 50, top = Math.min(n - 1, Math.ceil(lagMax * 4) + 2);
+    var ac = new Float64Array(top + 1);
+    for (var lag = 1; lag <= top; lag++) {
+      var sum = 0;
+      for (var x = 0; x + lag < n; x++) sum += e[x] * e[x + lag];
+      ac[lag] = (sum / e0) * (n / (n - lag));
+    }
+    function at(l) {
+      if (l < 1 || l >= top) return 0;
+      var i0 = Math.floor(l), f = l - i0;
+      // 取邻近 ±1 帧里的最大值，容忍帧量化
+      var v0 = Math.max(ac[i0 - 1] || 0, ac[i0], ac[i0 + 1] || 0), v1 = Math.max(ac[i0], ac[i0 + 1] || 0, ac[i0 + 2] || 0);
+      return v0 * (1 - f) + v1 * f;
+    }
+    var best = null, all = [];
+    for (var l = lagMin; l <= lagMax; l += 0.25) {
+      var T = 60 * fps / l;
+      var comb = at(l) + 0.5 * at(2 * l) + 0.25 * at(4 * l) + 0.6 * at(l / 2) + 0.2 * at(l / 3);
+      var oct = Math.log2(T / 115), sc = comb * Math.exp(-0.5 * (oct / 0.9) * (oct / 0.9));
+      all.push([T, sc]);
+      if (!best || sc > best[1]) best = [T, sc];
+    }
+    // 在 4 倍周期处细化
+    var L = 60 * fps / best[0], m = 4;
+    while (m > 1 && L * m + 3 > top) m--;
+    var c = Math.round(L * m), pk = c;
+    for (var d = c - 3; d <= c + 3; d++) if (d > 1 && d < top && ac[d] > ac[pk]) pk = d;
+    var frac = 0;
+    if (pk > 1 && pk < top) {
+      var y0 = ac[pk - 1], y1 = ac[pk], y2 = ac[pk + 1], den = y0 - 2 * y1 + y2;
+      if (den < 0) frac = clamp(0.5 * (y0 - y2) / den, -0.5, 0.5);
+    }
+    return { bpm: 60 * fps * m / (pk + frac), score: best[1] };
+  }
+
+  /** 同一个速度的拍点网格可能整体错了半拍（跟到了反拍的开镲上）：看底鼓更多落在拍上还是拍中间 */
+  function halfBeatCheck(beats, A) {
+    var on = 0, mid = 0, sOn = 0, sMid = 0, n = 0;
+    for (var i = 1; i + 1 < beats.length; i++) {
+      var m = (beats[i] + beats[i + 1]) / 2;
+      on += maxNear(A.kick, A, beats[i], 1); mid += maxNear(A.kick, A, m, 1);
+      sOn += maxNear(A.snare, A, beats[i], 1); sMid += maxNear(A.snare, A, m, 1);
+      n++;
+    }
+    if (!n) return false;
+    // 底鼓明显落在“拍中间”，并且军鼓也不反对，才整体挪半拍
+    return mid > 1.35 * on && sMid >= 0.8 * sOn;
+  }
+
+  /** 速度稳不稳：每 16 拍算一次局部速度，看它们的离散程度（MAD，抗个别跟错的拍） */
+  function tempoDrift(beats, strength) {
+    var loc = [], W = 16;
+    for (var i = 0; i + W < beats.length; i += 4) {
+      var s = 0;
+      for (var j = i; j <= i + W; j++) s += strength[j] || 0;
+      if (s / (W + 1) < 0.35) continue; // 没有拍点可跟的地方是外推出来的，不算
+      loc.push(60 * W / (beats[i + W] - beats[i]));
+    }
+    if (loc.length < 3) return { drift: null, local: loc };
+    var med = percentile(loc, 0.5);
+    var mad = percentile(loc.map(function (v) { return Math.abs(v - med); }), 0.5);
+    return { drift: 1.4826 * mad / med, range: [percentile(loc, 0.05), percentile(loc, 0.95)], local: loc };
+  }
+
+  // ---------- 帧 ↔ 时间 ----------
+
+  function frameOf(P, t) { return (t - P.t0) * P.fps; }
+  function maxNear(arr, P, t, rad) {
+    var c = Math.round(frameOf(P, t)), m = 0;
+    for (var i = Math.max(0, c - rad); i <= Math.min(arr.length - 1, c + rad); i++) if (arr[i] > m) m = arr[i];
+    return m;
+  }
+  function sumRange(arr, P, ta, tb) {
+    var a = clamp(Math.ceil(frameOf(P, ta)), 0, arr.length), b = clamp(Math.ceil(frameOf(P, tb)), 0, arr.length), s = 0;
+    for (var i = a; i < b; i++) s += arr[i];
+    return { sum: s, n: b - a };
+  }
+  function meanRange(arr, P, ta, tb) { var r = sumRange(arr, P, ta, tb); return r.n ? r.sum / r.n : 0; }
+  function chromaRange(ch, P, ta, tb) {
+    var a = clamp(Math.ceil(frameOf(P, ta)), 0, P.n), b = clamp(Math.ceil(frameOf(P, tb)), 0, P.n), out = new Float64Array(12);
+    if (b <= a && a < P.n) b = a + 1; // 很短的拍也至少取一帧
+    for (var i = a; i < b; i++) for (var k = 0; k < 12; k++) out[k] += ch[i * 12 + k];
+    return out;
+  }
+  function norm12(v) {
+    var s = 0;
+    for (var i = 0; i < 12; i++) s += v[i] * v[i];
+    s = Math.sqrt(s);
+    var out = new Float64Array(12);
+    for (var j = 0; j < 12; j++) out[j] = s > 0 ? v[j] / s : 0;
+    return out;
+  }
+  function zscore(arr) {
+    var m = mean(arr), sd = Math.sqrt(mean(arr.map(function (v) { return (v - m) * (v - m); }))) || 1;
+    return arr.map(function (v) { return (v - m) / sd; });
+  }
+
+  // ---------- 强拍与拍子 ----------
+
+  function findDownbeat(beats, A, B, C) {
+    var nb = beats.length;
+    var K = [], S = [], tc = [], bc = [];
+    for (var i = 0; i < nb; i++) {
+      var tb = i + 1 < nb ? beats[i + 1] : beats[i] + (beats[i] - beats[i - 1]);
+      K.push(maxNear(A.kick, A, beats[i], 2));
+      S.push(maxNear(A.snare, A, beats[i], 2));
+      tc.push(norm12(chromaRange(B.chroma, B, beats[i], tb)));
+      bc.push(norm12(chromaRange(C.chroma, C, beats[i], tb)));
+    }
+    // 和弦（含低音）在这一拍有没有换：前两拍和后两拍的色度差
+    function novelty(ch) {
+      return ch.map(function (_, j) {
+        if (j < 2 || j + 2 > nb) return 0;
+        var a = new Float64Array(12), b = new Float64Array(12);
+        for (var k = 0; k < 12; k++) { a[k] = ch[j - 2][k] + ch[j - 1][k]; b[k] = ch[j][k] + ch[j + 1][k]; }
+        return 1 - cos(a, b);
+      });
+    }
+    var zC = zscore(novelty(tc)), zB = zscore(novelty(bc)), zK = zscore(K), zS = zscore(S);
+    var acc = zC.map(function (v, j) { return v + zB[j] + 0.5 * zK[j]; });
+    function corrAt(lag) {
+      var n = acc.length - lag;
+      if (n < 8) return 0;
+      var a = acc.slice(0, n), b = acc.slice(lag);
+      var ma = mean(a), mb = mean(b), num = 0, da = 0, db2 = 0;
+      for (var j = 0; j < n; j++) { num += (a[j] - ma) * (b[j] - mb); da += (a[j] - ma) * (a[j] - ma); db2 += (b[j] - mb) * (b[j] - mb); }
+      return da && db2 ? num / Math.sqrt(da * db2) : 0;
+    }
+    var r3 = corrAt(3), r4 = corrAt(4), r6 = corrAt(6), r8 = corrAt(8);
+    var meter = r3 > 0.12 && (r3 + r6) > (r4 + r8) + 0.15 ? 3 : 4;
+    var best = { phase: 0, score: -Infinity }, scores = [];
+    for (var ph = 0; ph < meter; ph++) {
+      var on = [], off = [], sOn = [], sOff = [];
+      for (var q = 0; q < nb; q++) {
+        var pos = mod(q - ph, meter);
+        (pos === 0 ? on : off).push(acc[q]);
+        if (meter === 4) (pos === 1 || pos === 3 ? sOn : sOff).push(zS[q]);
+      }
+      // 军鼓几乎从不落在一拍上（反拍、半速、trap 都是这样），所以只罚“军鼓在强拍上”
+      var sDown = [], sRest = [];
+      for (var q2 = 0; q2 < nb; q2++) (mod(q2 - ph, meter) === 0 ? sDown : sRest).push(zS[q2]);
+      var sc = mean(on) - mean(off) - 0.5 * (mean(sDown) - mean(sRest)) + (meter === 4 ? 0.15 * (mean(sOn) - mean(sOff)) : 0);
+      scores.push(sc);
+      if (sc > best.score) best = { phase: ph, score: sc };
+    }
+    var sorted = scores.slice().sort(function (a, b) { return b - a; });
+    return { meter: meter, phase: best.phase, margin: sorted.length > 1 ? sorted[0] - sorted[1] : 0, r3: r3, r4: r4, K: K, S: S, tc: tc, bc: bc };
+  }
+
+  // ---------- 鼓型 ----------
+
+  /** 一小节里 4×拍数 个十六分位置的时间 */
+  function gridTimes(beats, i0, meter) {
+    var out = [];
+    for (var j = 0; j < meter; j++) {
+      var a = beats[i0 + j], b = beats[i0 + j + 1];
+      for (var q = 0; q < 4; q++) out.push(a + (b - a) * q / 4);
+    }
+    return out;
+  }
+
+  function drumGrid(bars, beats, meter, A) {
+    var steps = meter * 4, raw = { kick: [], snare: [], hat: [] };
+    bars.forEach(function (bar) {
+      var ts = gridTimes(beats, bar.i0, meter);
+      ['kick', 'snare', 'hat'].forEach(function (k) { raw[k].push(ts.map(function (t) { return maxNear(A[k], A, t, 2); })); });
+    });
+    // 每一路按它自己的 95 分位归一，让三路可以放在一张图上比
+    var scale = {};
+    ['kick', 'snare', 'hat'].forEach(function (k) {
+      var all = [];
+      raw[k].forEach(function (row) { row.forEach(function (v) { all.push(v); }); });
+      scale[k] = percentile(all, 0.95) || 1;
+      raw[k] = raw[k].map(function (row) { return row.map(function (v) { return Math.min(1.5, v / scale[k]); }); });
+    });
+    // 小节的鼓量：三路的平均，再和全曲比
+    var act = bars.map(function (_, i) { return (mean(raw.kick[i]) + mean(raw.snare[i]) + mean(raw.hat[i])) / 3; });
+    var ref = percentile(act, 0.8) || 1;
+    return { steps: steps, rows: raw, activity: act.map(function (a) { return a / ref; }) };
+  }
+
+  /** 若干小节的平均鼓型，以及从中读出的特征 */
+  function patternOf(G, barIdx) {
+    var steps = G.steps, avg = { kick: [], snare: [], hat: [] };
+    ['kick', 'snare', 'hat'].forEach(function (k) {
+      for (var s = 0; s < steps; s++) {
+        var sum = 0;
+        barIdx.forEach(function (i) { sum += G.rows[k][i][s]; });
+        avg[k].push(barIdx.length ? sum / barIdx.length : 0);
+      }
+    });
+    return describePattern(avg, steps);
+  }
+
+  function describePattern(p, steps) {
+    var k = p.kick, s = p.snare, h = p.hat, beatsN = steps / 4;
+    function at(arr, idx) { return mean(idx.map(function (i) { return arr[i] || 0; })); }
+    var quarters = [], offs = [], eighthsOff = [], sixteenths = [];
+    for (var i = 0; i < steps; i++) {
+      if (i % 4 === 0) quarters.push(i); else offs.push(i);
+      if (i % 4 === 2) eighthsOff.push(i);
+      if (i % 2 === 1) sixteenths.push(i);
+    }
+    var kq = quarters.map(function (i) { return k[i]; });
+    var kickQ = mean(kq), kickMinQ = Math.min.apply(null, kq), kickOff = at(k, offs);
+    var fourOnFloor = beatsN === 4 && kickMinQ >= 0.45 && kickMinQ >= 0.55 * Math.max.apply(null, kq) && kickQ >= 1.8 * kickOff;
+    var backbeat = false, halfTime = false, sBack = 0, sDown = 0;
+    if (beatsN === 4) {
+      sBack = at(s, [4, 12]); sDown = at(s, [0, 8]);
+      backbeat = sBack >= 0.4 && sBack >= 1.3 * sDown && sBack >= 1.3 * at(s, offs.filter(function (i) { return i !== 4 && i !== 12; }));
+      halfTime = !backbeat && s[8] >= 0.45 && s[8] >= 1.4 * sBack && s[8] >= 1.4 * s[0];
+    }
+    // 军鼓的噪声会漏进踩镲的频段：算踩镲的细分时，避开军鼓打着的那几个位置
+    var snareAt = {};
+    for (var sx = 0; sx < steps; sx++) if (s[sx] >= 0.5 && s[sx] >= 1.6 * mean(s)) snareAt[sx] = true;
+    var qClean = quarters.filter(function (i) { return !snareAt[i]; });
+    var h8on = at(h, qClean.length ? qClean : quarters), h8off = at(h, eighthsOff.filter(function (i) { return !snareAt[i]; })),
+        h16 = at(h, sixteenths.filter(function (i) { return !snareAt[i]; })), h8 = (h8on + h8off) / 2;
+    var hatLevel = Math.max(h8on, h8off, h16);
+    var hatDiv = hatLevel < 0.25 ? 0 : h16 >= 0.6 * h8 ? 16 : h8off >= 0.45 * hatLevel ? 8 : 4;
+    var offbeatHats = hatLevel >= 0.25 && h8off >= 1.5 * h8on && h8off >= 1.3 * h16;
+    // dembow（3+3+2）：每拍一个底鼓，军鼓 / 打击乐落在 1 拍的 a、2 拍的 &、3 拍的 a、4 拍的 &。
+    // 四踩的底鼓分不出哪一拍是 1，小节线可能整体差一拍，所以错一拍的 {2, 7, 10, 15} 也算
+    var dembow = false;
+    if (beatsN === 4 && kickQ >= 0.4) {
+      [[3, 6, 11, 14], [2, 7, 10, 15]].forEach(function (P) {
+        var rest = offs.filter(function (i) { return P.indexOf(i) < 0; });
+        var lv = P.map(function (i) { return s[i]; });
+        if (Math.min.apply(null, lv) >= 0.3 && mean(lv) >= 2 * at(s, rest)) dembow = true;
+      });
+    }
+    // 切分：底鼓有多少落在不在拍头的位置
+    var sync = kickQ + kickOff > 0 ? (kickOff * offs.length) / (kickQ * quarters.length + kickOff * offs.length) : 0;
+    // 主要的底鼓位置（给文字描述用）
+    var kickHits = [];
+    for (var j = 0; j < steps; j++) if (k[j] >= 0.5 && k[j] >= (k[j - 1] || 0) && k[j] >= (k[j + 1] || 0)) kickHits.push(j);
+    var snareHits = [];
+    for (var j2 = 0; j2 < steps; j2++) if (s[j2] >= 0.5 && s[j2] >= (s[j2 - 1] || 0) && s[j2] >= (s[j2 + 1] || 0)) snareHits.push(j2);
+    return {
+      grid: { kick: k.map(r2), snare: s.map(r2), hat: h.map(r2) },
+      fourOnFloor: fourOnFloor, backbeat: backbeat, halfTime: halfTime, dembow: dembow,
+      hatDiv: hatDiv, offbeatHats: offbeatHats, syncopation: sync,
+      kickHits: kickHits, snareHits: snareHits,
+      levels: { kick: Math.max.apply(null, k), snare: Math.max.apply(null, s), hat: hatLevel }
+    };
+  }
+  function r2(x) { return Math.round(x * 100) / 100; }
+
+  // ---------- 摇摆 ----------
+
+  /** 以拍为单位叠起来看：反拍的那一下落在拍里的什么位置（50% = 平均，66.7% = 三连音） */
+  function swingOf(beats, activeBeat, arr, P) {
+    var B = 48, prof = new Float64Array(B), cnt = new Float64Array(B), used = 0;
+    for (var i = 0; i + 1 < beats.length; i++) {
+      if (!activeBeat[i]) continue;
+      var ta = beats[i], tb = beats[i + 1], fa = Math.ceil(frameOf(P, ta)), fb = Math.ceil(frameOf(P, tb));
+      for (var f = Math.max(0, fa); f < Math.min(arr.length, fb); f++) {
+        var pos = ((f / P.fps + P.t0) - ta) / (tb - ta), bin = clamp(Math.floor(pos * B), 0, B - 1);
+        prof[bin] += arr[f]; cnt[bin]++;
+      }
+      used++;
+    }
+    if (used < 16) return null;
+    var pr = [];
+    for (var b = 0; b < B; b++) pr.push(cnt[b] ? prof[b] / cnt[b] : 0);
+    pr = pr.map(function (_, j) { return (pr[mod(j - 1, B)] + 2 * pr[j] + pr[(j + 1) % B]) / 4; });
+    function peakIn(arr, a, b) {
+      var best = -1;
+      for (var j = Math.ceil(a * arr.length); j <= Math.floor(b * arr.length); j++) {
+        var jj = mod(j, arr.length);
+        if (arr[jj] >= arr[mod(jj - 1, arr.length)] && arr[jj] >= arr[(jj + 1) % arr.length] && (best < 0 || arr[jj] > arr[best])) best = jj;
+      }
+      if (best < 0) return null;
+      var y0 = arr[mod(best - 1, arr.length)], y1 = arr[best], y2 = arr[(best + 1) % arr.length], den = y0 - 2 * y1 + y2;
+      var p = den < 0 ? clamp(0.5 * (y0 - y2) / den, -0.5, 0.5) : 0;
+      return { pos: (best + 0.5 + p) / arr.length, h: y1 };
+    }
+    var avg = mean(pr) || 1e-9;
+    var p8 = peakIn(pr, 0.42, 0.72), pA = peakIn(pr, 0.18, 0.40), pB = peakIn(pr, 0.68, 0.92);
+    var sixteen = pA && pB && p8 && Math.min(pA.h, pB.h) >= 0.55 * p8.h;
+    var level = 8, peak = p8;
+    if (sixteen) {
+      // 十六分音符：把半拍叠起来看
+      var hb = [];
+      for (var q = 0; q < B / 2; q++) hb.push((pr[q] + pr[q + B / 2]) / 2);
+      level = 16; peak = peakIn(hb, 0.42, 0.72);
+    }
+    if (!peak) return { level: level, ratio: null, clear: false };
+    return { level: level, ratio: peak.pos, pct: Math.round(peak.pos * 100), clear: peak.h >= 1.25 * avg, profile: pr.map(r2) };
+  }
+
+  // ---------- 侧链泵感 ----------
+
+  /** 中频（300 Hz–3 kHz）能量在一拍里的形状：拍头之后先凹下去、拍尾再回来，就是被底鼓压的 */
+  function pumpOf(beats, kickBeat, A) {
+    var B = 24, prof = new Float64Array(B), cnt = new Float64Array(B), used = 0;
+    for (var i = 0; i + 1 < beats.length; i++) {
+      if (!kickBeat[i]) continue;
+      var ta = beats[i], tb = beats[i + 1], fa = Math.ceil(frameOf(A, ta)), fb = Math.ceil(frameOf(A, tb));
+      for (var f = Math.max(0, fa); f < Math.min(A.n, fb); f++) {
+        var pos = ((f / A.fps + A.t0) - ta) / (tb - ta), bin = clamp(Math.floor(pos * B), 0, B - 1);
+        prof[bin] += db(A.pad[f]); cnt[bin]++;
+      }
+      used++;
+    }
+    if (used < 16) return null;
+    var pr = [];
+    for (var b = 0; b < B; b++) pr.push(cnt[b] ? prof[b] / cnt[b] : 0);
+    var early = Math.min.apply(null, pr.slice(1, Math.round(0.4 * B))), late = mean(pr.slice(Math.round(0.6 * B), Math.round(0.95 * B)));
+    var dip = pr.indexOf(early);
+    return { db: late - early, dipAt: dip / B, profile: pr.map(function (v) { return Math.round((v - Math.max.apply(null, pr)) * 10) / 10; }) };
+  }
+
+  // ---------- 和弦 ----------
+
+  var QUAL = { maj: [0, 4, 7], min: [0, 3, 7] };
+  var CHORDS = [];
+  for (var cr = 0; cr < 12; cr++) Object.keys(QUAL).forEach(function (q) {
+    var t = new Float64Array(12);
+    QUAL[q].forEach(function (iv, j) { t[(cr + iv) % 12] = j === 0 ? 1.1 : 1; });
+    CHORDS.push({ root: cr, q: q, tpl: norm12(t), name: NOTE[cr] + (q === 'min' ? 'm' : '') });
+  });
+
+  function chordName(c) { return c < 0 ? 'N' : CHORDS[c].name; }
+
+  /** 逐拍认和弦：上方色度对三和弦模板的余弦 + 低音落在根音上的加分，再用 Viterbi 压掉一拍一换的抖动 */
+  function recognizeChords(beats, tc, bc, tonalE) {
+    var nb = beats.length - 1, NS = CHORDS.length + 1, N_ID = CHORDS.length;
+    var eRef = percentile(tonalE.filter(function (e) { return e > 0; }), 0.6) || 1;
+    var emit = [];
+    for (var i = 0; i < nb; i++) {
+      var row = new Float64Array(NS), t = tc[i], b = bc[i], bmax = Math.max.apply(null, b) || 1;
+      for (var c = 0; c < CHORDS.length; c++) {
+        var ch = CHORDS[c];
+        row[c] = cos(t, ch.tpl) + 0.35 * (b[ch.root] / bmax) + 0.1 * (b[(ch.root + 7) % 12] / bmax);
+      }
+      // 几乎没有音高能量的拍记作“无和弦”
+      row[N_ID] = tonalE[i] < 0.15 * eRef ? 2 : 0.45;
+      emit.push(row);
+    }
+    var CHANGE = 0.22, score = new Float64Array(NS), back = [], next = new Float64Array(NS);
+    for (var s0 = 0; s0 < NS; s0++) score[s0] = emit.length ? emit[0][s0] : 0;
+    for (var j = 1; j < nb; j++) {
+      var bestPrev = 0;
+      for (var p = 1; p < NS; p++) if (score[p] > score[bestPrev]) bestPrev = p;
+      var bk = new Int16Array(NS);
+      for (var s = 0; s < NS; s++) {
+        var stay = score[s], move = score[bestPrev] - CHANGE;
+        if (stay >= move) { next[s] = stay + emit[j][s]; bk[s] = s; } else { next[s] = move + emit[j][s]; bk[s] = bestPrev; }
+      }
+      back.push(bk);
+      score.set(next);
+    }
+    var last = 0;
+    for (var z = 1; z < NS; z++) if (score[z] > score[last]) last = z;
+    var seq = new Array(nb);
+    seq[nb - 1] = last;
+    for (var k = nb - 2; k >= 0; k--) seq[k] = back[k][seq[k + 1]];
+    return seq.map(function (c, idx) {
+      if (c === N_ID) return -1;
+      // 置信度：本拍色度对选中和弦的贴合程度
+      return emit[idx][c] < 0.55 ? -1 : c;
+    });
+  }
+
+  /** 七和弦色彩：认出的和弦上，七音（大七 / 小七）有多响 */
+  function seventhColor(seq, tc) {
+    var hit = 0, tot = 0;
+    seq.forEach(function (c, i) {
+      if (c < 0) return;
+      var ch = CHORDS[c], t = tc[i], tones = QUAL[ch.q].map(function (iv) { return t[(ch.root + iv) % 12]; });
+      var base = mean(tones), s7 = Math.max(t[(ch.root + 10) % 12], t[(ch.root + 11) % 12]);
+      tot++;
+      if (base > 0 && s7 >= 0.7 * base) hit++;
+    });
+    return tot ? hit / tot : 0;
+  }
+
+  // ---------- 段落 ----------
+
+  var MIN_NOVELTY = 0.2;
+
+  function segment(barF, hookBars) {
+    var nb = barF.length;
+    var S = [];
+    for (var i = 0; i < nb; i++) S.push(new Float64Array(nb));
+    for (var a = 0; a < nb; a++) for (var b = a; b < nb; b++) {
+      var fa = barF[a], fb = barF[b];
+      var ch = 0.65 * cos(fa.chroma, fb.chroma) + 0.35 * cos(fa.bass, fb.bass);
+      var d = 0;
+      for (var k = 0; k < fa.timbre.length; k++) { var x = fa.timbre[k] - fb.timbre[k]; d += x * x; }
+      var sv = 0.55 * ch + 0.45 * Math.exp(-d / 2);
+      S[a][b] = sv; S[b][a] = sv;
+    }
+    // 棋盘核新颖度：边界两侧各 L 小节，“内部像、彼此不像”就是段落交界
+    var L = nb >= 24 ? 4 : 2, nov = new Float64Array(nb + 1);
+    for (var t = 2; t <= nb - 2; t++) {
+      var l = Math.min(L, t, nb - t), within = 0, cross = 0, cw = 0, cc = 0;
+      for (var i1 = t - l; i1 < t + l; i1++) for (var j1 = t - l; j1 < t + l; j1++) {
+        if (i1 === j1) continue;
+        var same = (i1 < t) === (j1 < t);
+        if (same) { within += S[i1][j1]; cw++; } else { cross += S[i1][j1]; cc++; }
+      }
+      // 窗口在开头结尾被截短时，和弦本身的变化很容易冒充边界，按窗口长度打折
+      nov[t] = ((cw ? within / cw : 0) - (cc ? cross / cc : 0)) * (l / L) * (l / L);
+      // 响度和鼓量的突变（两小节对两小节）
+      var j2 = Math.min(2, t, nb - t), la = 0, lb = 0, da = 0, dbb = 0;
+      for (var q = 0; q < j2; q++) { la += barF[t - 1 - q].loud; lb += barF[t + q].loud; da += barF[t - 1 - q].drums; dbb += barF[t + q].drums; }
+      nov[t] += 0.5 * Math.min(1, Math.abs(lb - la) / j2 / 6) + 0.35 * Math.min(1, Math.abs(dbb - da) / j2);
+    }
+    // 乐句先验：段落多半从 4 小节的整数倍开始（以第一次 hook 为基准）；hook 的每次登场附近也更可能是边界。
+    // hook 的起点只精确到 ±1 小节左右，所以只加分、不强切，最后由新颖度在邻近几个小节里挑
+    var ref = hookBars.length ? hookBars[0][0] : 0;
+    var vals = Array.prototype.slice.call(nov, 2, nb - 1);
+    var nm = mean(vals), nsd = Math.sqrt(mean(vals.map(function (v) { return (v - nm) * (v - nm); }))) || 1e-6;
+    var bonus = new Float64Array(nb + 1);
+    for (var t2 = 2; t2 <= nb - 2; t2++) {
+      if (mod(t2 - ref, 4) === 0) bonus[t2] += 0.06;
+      else if (mod(t2 - ref, 2) === 0) bonus[t2] += 0.02;
+    }
+    hookBars.forEach(function (hb) {
+      for (var d = -1; d <= 1; d++) { var c = hb[0] + d; if (c >= 2 && c <= nb - 2) bonus[c] += d === 0 ? 0.12 : 0.06; }
+    });
+    var score = new Float64Array(nb + 1);
+    for (var t4 = 0; t4 <= nb; t4++) score[t4] = nov[t4] + (nov[t4] > 0 ? bonus[t4] : 0);
+    // 既要比周围显著（相对门槛），也要本身够大（绝对门槛）：一个循环推到底的歌，新颖度全是噪声
+    var thr = Math.max(MIN_NOVELTY, nm + 0.6 * nsd), cuts = [0];
+    for (var t3 = 2; t3 <= nb - 2; t3++) {
+      var isPeak = true;
+      for (var u = Math.max(2, t3 - 2); u <= Math.min(nb - 2, t3 + 2); u++) if (score[u] > score[t3] || (score[u] === score[t3] && u < t3)) { isPeak = false; break; }
+      if (isPeak && score[t3] > thr) cuts.push(t3);
+    }
+    cuts.push(nb);
+    var segs = [];
+    for (var z = 0; z + 1 < cuts.length; z++) segs.push({ b0: cuts[z], b1: cuts[z + 1] });
+
+    // 归类：两段沿对角线逐小节比，像就是同一段素材
+    function selfSim(sg) {
+      var s = 0, c2 = 0;
+      for (var i2 = sg.b0; i2 < sg.b1; i2++) for (var j3 = sg.b0; j3 < sg.b1; j3++) if (i2 !== j3) { s += S[i2][j3]; c2++; }
+      return c2 ? s / c2 : 1;
+    }
+    function diag(p, q2) {
+      var lp = p.b1 - p.b0, lq = q2.b1 - q2.b0, n = Math.min(lp, lq), best = 0;
+      for (var off = -1; off <= 1; off++) {
+        var s = 0, c3 = 0;
+        for (var m = 0; m < n; m++) {
+          var i3 = p.b0 + m, j4 = q2.b0 + m + off;
+          if (j4 < q2.b0 || j4 >= q2.b1) continue;
+          s += S[i3][j4]; c3++;
+        }
+        if (c3 && s / c3 > best) best = s / c3;
+      }
+      // 长度差太多的两段，不算同一段素材
+      return best * (Math.min(lp, lq) / Math.max(lp, lq) >= 0.5 ? 1 : 0.85);
+    }
+    var self = segs.map(selfSim), tau = Math.max(0.55, 0.9 * percentile(self, 0.5));
+    var letters = [], reps = [];
+    segs.forEach(function (sg, i4) {
+      var bestL = -1, bestS = 0;
+      reps.forEach(function (rp, li) {
+        var s = Math.max.apply(null, rp.map(function (r) { return diag(sg, segs[r]); }));
+        if (s > bestS) { bestS = s; bestL = li; }
+      });
+      if (bestL >= 0 && bestS >= tau) { sg.letter = bestL; reps[bestL].push(i4); }
+      else { sg.letter = reps.length; reps.push([i4]); }
+      sg.match = bestS;
+    });
+    // 相邻两段是同一段素材（比如副歌后半句换了和弦被切开），并回一段
+    for (var m2 = segs.length - 1; m2 > 0; m2--) {
+      if (segs[m2].letter === segs[m2 - 1].letter) { segs[m2 - 1].b1 = segs[m2].b1; segs.splice(m2, 1); }
+    }
+    return { segs: segs, S: S, novelty: Array.prototype.slice.call(score), tau: tau };
+  }
+
+  /**
+   * 按位置、能量、鼓量、重复关系和和声给段落起名。
+   * ctx.loop：analysis 已经判定全曲是一段素材循环到底；ctx.chords：每小节的和弦 id
+   */
+  function nameSections(segs, barF, hookBars, ctx) {
+    var n = segs.length;
+    segs.forEach(function (sg) {
+      var bars = barF.slice(sg.b0, sg.b1);
+      sg.loud = mean(bars.map(function (b) { return b.loud; }));
+      sg.drums = mean(bars.map(function (b) { return b.drums; }));
+      sg.slope = bars.length >= 2 ? mean(bars.slice(-2).map(function (b) { return b.loud; })) - mean(bars.slice(0, 2).map(function (b) { return b.loud; })) : 0;
+      sg.hook = hookBars.reduce(function (a, hb) { return a + Math.max(0, Math.min(sg.b1, hb[1]) - Math.max(sg.b0, hb[0])); }, 0) / (sg.b1 - sg.b0);
+      var set = {};
+      for (var i = sg.b0; i < sg.b1; i++) (ctx.chords[i] || []).forEach(function (c) { if (c >= 0) set[c] = true; });
+      sg.chordSet = set;
+    });
+    var louds = segs.map(function (s) { return s.loud; }), medLoud = percentile(louds, 0.5);
+    var letterCount = {};
+    segs.forEach(function (s) { letterCount[s.letter] = (letterCount[s.letter] || 0) + 1; });
+    var nLetters = Object.keys(letterCount).length;
+
+    // 全曲只有一种素材：一个循环推到底。开头结尾如果明显更轻或没有鼓，还是叫前奏、尾奏
+    if (nLetters === 1 || ctx.loop) {
+      var body = segs.filter(function (s) { return s.drums >= 0.35 && s.loud > medLoud - 3; });
+      segs.forEach(function (s, i) {
+        if (i === 0 && n > 1 && body.indexOf(s) < 0) s.role = 'intro';
+        else if (i === n - 1 && n > 1 && body.indexOf(s) < 0) s.role = 'outro';
+        else s.role = 'loop';
+      });
+      return { loop: true };
+    }
+
+    // 副歌：和 hook 重合、响、重复、鼓满，几样加起来最像的那一类
+    var groups = {};
+    segs.forEach(function (s) {
+      var g = groups[s.letter] || (groups[s.letter] = { letter: s.letter, hook: 0, loud: 0, drums: 0, n: 0, len: 0 });
+      g.hook += s.hook * (s.b1 - s.b0); g.loud += s.loud * (s.b1 - s.b0); g.drums += s.drums * (s.b1 - s.b0); g.len += s.b1 - s.b0; g.n++;
+    });
+    var glist = Object.keys(groups).map(function (k) {
+      var g = groups[k];
+      g.loud /= g.len; g.drums /= g.len; g.hook /= g.len;
+      g.score = 1.2 * Math.min(1, g.hook * 2) + 0.25 * clamp(g.loud - medLoud, -6, 10) + 0.3 * Math.min(3, g.n) + 0.5 * Math.min(1.5, g.drums);
+      return g;
+    });
+    // 只出现在开头的那一段不当副歌
+    var chorus = glist.filter(function (g) { return !(g.n === 1 && segs[0].letter === g.letter && n > 2); })
+      .sort(function (a, b) { return b.score - a.score; })[0] || glist[0];
+    segs.forEach(function (s) { if (s.letter === chorus.letter) s.role = 'chorus'; });
+    var firstChorus = -1;
+    segs.forEach(function (s, i) { if (firstChorus < 0 && s.role === 'chorus') firstChorus = i; });
+
+    // 前奏、尾奏：第一段 / 最后一段，比正文轻、没有鼓，或者很短
+    var s0 = segs[0];
+    if (!s0.role && n > 1 && (s0.loud <= medLoud - 2 || s0.drums < 0.35 || s0.b1 - s0.b0 <= 4) && letterCount[s0.letter] === 1) s0.role = 'intro';
+    var sl = segs[n - 1];
+    if (!sl.role && n > 1 && (sl.loud <= medLoud - 2 || sl.drums < 0.35 || sl.b1 - sl.b0 <= 4)) sl.role = 'outro';
+
+    // 主歌：第一次副歌之前、篇幅最大的那一类（重复出现的加倍算）
+    var cand = {};
+    segs.forEach(function (s, i) {
+      if (s.role || (firstChorus >= 0 && i > firstChorus && letterCount[s.letter] < 2)) return;
+      cand[s.letter] = (cand[s.letter] || 0) + (s.b1 - s.b0) * (letterCount[s.letter] >= 2 ? 2 : 1) * (firstChorus < 0 || i < firstChorus ? 1.5 : 1);
+    });
+    var verseLetter = Object.keys(cand).sort(function (a, b) { return cand[b] - cand[a]; })[0];
+    if (verseLetter != null) segs.forEach(function (s) { if (!s.role && String(s.letter) === verseLetter) s.role = 'verse'; });
+
+    // 已经出现过的和弦：用来分辨桥段（带来新和声）和 breakdown（同样的和声，抽掉鼓）
+    var known = {};
+    segs.forEach(function (s) { if (s.role === 'chorus' || s.role === 'verse') Object.keys(s.chordSet).forEach(function (c) { known[c] = true; }); });
+    function newHarmony(s) {
+      var cs = Object.keys(s.chordSet);
+      return cs.length > 0 && cs.filter(function (c) { return !known[c]; }).length >= Math.max(1, cs.length / 2);
+    }
+
+    // 紧挨在副歌前面、比副歌短的：鼓抽掉的是 breakdown，能量一路往上的是推进段，其余是预副歌
+    segs.forEach(function (s, i) {
+      if (s.role || i + 1 >= n || segs[i + 1].role !== 'chorus' || s.b1 - s.b0 > 8) return;
+      if (s.drums < 0.35 && !newHarmony(s)) s.role = 'breakdown';
+      else if (s.slope >= 3) s.role = 'build';
+      else if (!(i > firstChorus && newHarmony(s) && letterCount[s.letter] === 1)) s.role = 'pre';
+    });
+
+    var verses = segs.filter(function (s) { return s.role === 'verse'; });
+    var verseLoud = verses.length ? mean(verses.map(function (s) { return s.loud; })) : medLoud;
+    segs.forEach(function (s, i) {
+      if (s.role) return;
+      var late = firstChorus >= 0 && i > firstChorus;
+      var thin = s.drums < 0.35 && (s.loud <= medLoud - 2 || s.loud <= verseLoud - 3);
+      if (late && letterCount[s.letter] === 1 && newHarmony(s)) s.role = 'bridge';
+      else if (thin) s.role = late ? 'breakdown' : 'interlude';
+      else if (s0.role === 'intro' && s.letter === s0.letter) s.role = 'interlude';
+      else if (late && letterCount[s.letter] === 1) s.role = 'bridge';
+      else if (letterCount[s.letter] >= 2) s.role = 'verse';
+      else s.role = 'other';
+    });
+    return { loop: false };
+  }
+
+  // ---------- 主流程 ----------
+
+  /**
+   * @param {{channels: Float32Array[], sampleRate: number}} input
+   * @param {(fraction:number)=>void} [onProgress]
+   * @returns {Promise<{f: object, d: object}>} f：analysis.js 的测量（The One 用的同一套），d：细听的结果
+   */
+  async function deepListen(input, onProgress, opts) {
+    var prog = function (a, b) { return function (x) { if (onProgress) onProgress(a + (b - a) * x); }; };
+    var f = await analysis.analyzeTrack(input, prog(0, 0.5), { keep: true });
+    var raw = f.raw;
+    delete f.raw;
+    var duration = f.duration, mono = raw.mono;
+    var A = await passTransient(mono, prog(0.5, 0.78));
+    var B = await passChroma(mono, prog(0.78, 0.88));
+    var C = await passBass(mono, B.tuning, prog(0.88, 0.94));
+    var width = widthByBand(raw.chans);
+    if (onProgress) onProgress(0.95);
+    await tick();
+
+    function lufsAt(ta, tb) {
+      var L = raw.Lc, a = clamp(Math.round(ta / raw.chunk), 0, L.n), b = clamp(Math.round(tb / raw.chunk), 0, L.n);
+      return b > a ? Math.max(-70, analysis._internals.toLufs((L.pre[b] - L.pre[a]) / (b - a))) : -70;
+    }
+
+    // 节拍网格。速度先在这里重新估一遍（细听用的是 86 帧/秒、底鼓加重的起音）：
+    // 和 The One 测的差不到 3%，就沿用 The One 的数，两个模块报同一个速度；差得多（常见的是 2/3、3/2），用这里的
+    var O = beatOnset(A);
+    var est = estimateTempo(O, A.fps);
+    var hasTempo = !!est && f.pulse >= 0.08;
+    var bpm = 120, tempoSource = 'none';
+    if (hasTempo) {
+      var ratio = est.bpm / (f.bpm || est.bpm);
+      if (f.bpm > 0 && Math.abs(ratio - 1) < 0.03) { bpm = f.bpm; tempoSource = 'same'; }
+      else if (f.bpm > 0 && (Math.abs(ratio - 2) < 0.06 || Math.abs(ratio - 0.5) < 0.015)) { bpm = f.bpm; tempoSource = 'same'; }
+      else { bpm = est.bpm; tempoSource = 'listen'; }
+    }
+    var tr = trackBeats(O, A.fps, A.t0, bpm, duration);
+    var beats = tr.beats;
+    var shifted = hasTempo && halfBeatCheck(beats, A);
+    if (shifted) {
+      var p0 = 60 / bpm / 2;
+      beats = beats.map(function (t, i) { return i + 1 < beats.length ? (t + beats[i + 1]) / 2 : t + p0; });
+      if (beats[0] - 2 * p0 > -0.05) beats.unshift(beats[0] - 2 * p0);
+    }
+    // 半速律动：军鼓每小节只在第 3 拍打一下、踩镲不比八分音符密，在 115 BPM 以上时，
+    // 按习惯记成一半的速度（lo-fi、R&B、慢歌都这么记：72 BPM 的 2、4 拍军鼓，而不是 144 BPM 的半速）
+    var gridBpm = bpm, halved = false;
+    if (hasTempo && bpm >= 115) {
+      var pre = findDownbeat(beats, A, B, C);
+      if (pre.meter === 4) {
+        var preBars = [];
+        for (var pi = pre.phase; pi + 4 < beats.length; pi += 4) preBars.push({ i0: pi, t0: beats[pi], t1: beats[pi + 4] });
+        var G0 = drumGrid(preBars, beats, 4, A), act0 = [];
+        G0.activity.forEach(function (a, i) { if (a >= 0.35) act0.push(i); });
+        var p0 = act0.length >= 8 ? patternOf(G0, act0) : null;
+        if (p0 && p0.halfTime && (p0.hatDiv === 4 || p0.hatDiv === 8) && bpm / 2 >= 55) {
+          beats = beats.filter(function (_, i) { return mod(i - pre.phase, 2) === 0; });
+          bpm = bpm / 2; halved = true;
+        }
+      }
+    }
+    var strength = beats.map(function (t) { return maxNear(tr.ls, A, t, 1); });
+    var drift = tempoDrift(beats, strength);
+    var db0 = findDownbeat(beats, A, B, C);
+    var meter = hasTempo ? db0.meter : 4;
+    var phase = mod(db0.phase, meter);
+
+    // 小节
+    var bars = [];
+    for (var i0 = phase; i0 + meter < beats.length; i0 += meter) bars.push({ i0: i0, t0: beats[i0], t1: beats[i0 + meter] });
+    if (!bars.length) bars.push({ i0: 0, t0: 0, t1: duration });
+
+    // 逐拍色度 → 和弦
+    var nb = beats.length;
+    var tonalE = beats.slice(0, -1).map(function (t, i) { return meanRange(B.energy, B, t, beats[i + 1]); });
+    var seq = recognizeChords(beats, db0.tc, db0.bc, tonalE);
+    var seventh = seventhColor(seq, db0.tc);
+
+    // 鼓型（逐小节），以及每小节用于分段的特征
+    var G = drumGrid(bars, beats, meter, A);
+    var lufs = f.lufs;
+    var barF = bars.map(function (bar, i) {
+      var ch = new Float64Array(12), bs = new Float64Array(12);
+      for (var j = bar.i0; j < bar.i0 + meter; j++) for (var k = 0; k < 12; k++) { ch[k] += db0.tc[j][k]; bs[k] += db0.bc[j][k]; }
+      var lo = meanRange(A.low, A, bar.t0, bar.t1), md = meanRange(A.mid, A, bar.t0, bar.t1), hi = meanRange(A.high, A, bar.t0, bar.t1);
+      var he = meanRange(A.harmE, A, bar.t0, bar.t1), pe = meanRange(A.percE, A, bar.t0, bar.t1);
+      return {
+        chroma: norm12(ch), bass: norm12(bs), loud: lufsAt(bar.t0, bar.t1) - lufs, drums: G.activity[i],
+        lo: db(lo), md: db(md), hi: db(hi), perc: he + pe > 0 ? pe / (he + pe) : 0
+      };
+    });
+    var med = { lo: percentile(barF.map(function (b) { return b.lo; }), 0.5), md: percentile(barF.map(function (b) { return b.md; }), 0.5), hi: percentile(barF.map(function (b) { return b.hi; }), 0.5) };
+    barF.forEach(function (b) {
+      b.timbre = [(b.lo - med.lo) / 6, (b.md - med.md) / 6, (b.hi - med.hi) / 6, b.loud / 4, b.drums * 1.2, b.perc * 2];
+    });
+
+    // hook 的每次登场对齐到最近的小节线
+    function barAt(t) {
+      var best = 0;
+      for (var i = 1; i < bars.length; i++) if (Math.abs(bars[i].t0 - t) < Math.abs(bars[best].t0 - t)) best = i;
+      if (t >= bars[bars.length - 1].t1 - 0.5) return bars.length;
+      return best;
+    }
+    var hookBars = f.hook && f.hook.returns >= 2 ? f.hook.spans.map(function (sp) { return [barAt(sp[0]), Math.max(barAt(sp[0]) + 1, barAt(sp[1]))]; }) : [];
+
+    var sg = segment(barF, hookBars);
+    var naming = nameSections(sg.segs, barF, hookBars, {
+      loop: !!(f.hook && f.hook.returns === 1 && f.hook.coverage > 0.8),
+      chords: bars.map(barChords)
+    });
+
+    // 每个段落：时间、小节数、能量、鼓型、和弦
+    function barChords(bar) {
+      var cs = seq.slice(bar.i0, bar.i0 + meter);
+      var half = Math.floor(meter / 2), a = majority(cs.slice(0, Math.max(1, half))), b = majority(cs.slice(half));
+      var whole = majority(cs);
+      if (a !== b && a !== -2 && b !== -2 && countOf(cs, a) >= 2 && countOf(cs, b) >= 2) return [a, b];
+      return [whole];
+    }
+    function countOf(arr, v) { return arr.filter(function (x) { return x === v; }).length; }
+    function majority(arr) {
+      var cnt = {}, best = -2, bn = 0;
+      arr.forEach(function (c) { cnt[c] = (cnt[c] || 0) + 1; if (cnt[c] > bn) { bn = cnt[c]; best = c; } });
+      return best;
+    }
+    var barChordList = bars.map(barChords);
+
+    var sections = sg.segs.map(function (s) {
+      var idx = [];
+      for (var i = s.b0; i < s.b1; i++) idx.push(i);
+      var active = idx.filter(function (i) { return G.activity[i] >= 0.35; });
+      var pat = hasTempo && active.length ? patternOf(G, active) : null;
+      return {
+        role: s.role, letter: s.letter, start: bars[s.b0].t0, end: s.b1 < bars.length ? bars[s.b1].t0 : bars[bars.length - 1].t1,
+        b0: s.b0, b1: s.b1, bars: s.b1 - s.b0, loud: s.loud, drums: s.drums, slope: s.slope, hook: s.hook, match: s.match,
+        pattern: pat, loop: progressionOf(idx.map(function (i) { return barChordList[i]; })),
+        bands: { lo: mean(idx.map(function (i) { return barF[i].lo - med.lo; })), md: mean(idx.map(function (i) { return barF[i].md - med.md; })), hi: mean(idx.map(function (i) { return barF[i].hi - med.hi; })) },
+        perc: mean(idx.map(function (i) { return barF[i].perc; }))
+      };
+    });
+    // 第一小节之前（弱起 / 开头的静音）并进第一个段落
+    if (sections.length) sections[0].start = 0;
+    if (sections.length) sections[sections.length - 1].end = duration;
+
+    // 全曲的主鼓型：鼓最满的那一类段落（通常是副歌）
+    var activeBars = [];
+    G.activity.forEach(function (a, i) { if (a >= 0.35) activeBars.push(i); });
+    var mainSec = sections.filter(function (s) { return s.pattern; }).sort(function (a, b) { return (b.drums * b.bars) - (a.drums * a.bars); })[0];
+    var chorusSecs = sections.filter(function (s) { return (s.role === 'chorus' || s.role === 'loop') && s.pattern; });
+    var mainPattern = chorusSecs.length ? patternOf(G, [].concat.apply([], chorusSecs.map(function (s) { var a = []; for (var i = s.b0; i < s.b1; i++) if (G.activity[i] >= 0.35) a.push(i); return a; })))
+      : mainSec ? mainSec.pattern : null;
+    var songPattern = hasTempo && activeBars.length ? patternOf(G, activeBars) : null;
+
+    // 摇摆、泵感：只在有鼓的小节里看
+    var activeBeat = new Array(nb).fill(false), kickBeat = new Array(nb).fill(false);
+    var kRef = percentile(db0.K, 0.75) || 1;
+    bars.forEach(function (bar, i) {
+      if (G.activity[i] < 0.35) return;
+      for (var j = bar.i0; j < bar.i0 + meter; j++) { activeBeat[j] = true; if (db0.K[j] >= 0.5 * kRef) kickBeat[j] = true; }
+    });
+    var hatsOn = songPattern && songPattern.levels.hat >= 0.35 && songPattern.hatDiv > 0;
+    var swing = hasTempo ? swingOf(beats, activeBeat, hatsOn ? A.hat : A.onset, A) : null;
+    var pump = hasTempo ? pumpOf(beats, kickBeat, A) : null;
+
+    // 低频
+    var subAll = 0, bassAll = 0, subFrames = [];
+    for (var c = 0; c < C.n; c++) { subAll += C.sub[c]; bassAll += C.bass[c]; subFrames.push(db(C.sub[c])); }
+    var subTop = percentile(subFrames, 0.9);
+    var activeSub = subFrames.filter(function (v) { return v > subTop - 30; });
+    var sustain = activeSub.length ? activeSub.filter(function (v) { return v >= subTop - 6; }).length / activeSub.length : 0;
+
+    // 质感
+    var flatAct = [], percSum = 0, harmSum = 0, powRef = percentile(Array.prototype.slice.call(A.pow), 0.5);
+    for (var q = 0; q < A.n; q++) {
+      if (A.pow[q] < 0.1 * powRef) continue;
+      flatAct.push(A.flat[q]); percSum += A.percE[q]; harmSum += A.harmE[q];
+    }
+
+    // 调性：整体音高分布给出调（和 The One 一致），和弦落点决定是不是读成它的关系大小调
+    var key = keyFromChords(f.key, seq, beats);
+
+    if (onProgress) onProgress(1);
+    return {
+      f: f,
+      d: {
+        tuning: B.tuning,
+        tempo: {
+          bpm: hasTempo ? bpm : 0, oneBpm: f.bpm, source: tempoSource, halfBeatShift: shifted, halved: halved, gridBpm: hasTempo ? gridBpm : 0,
+          reliable: hasTempo && f.pulse >= 0.2 && !(drift.drift > 0.01), free: !hasTempo || f.pulse < 0.2 || drift.drift > 0.01,
+          pulse: f.pulse, drift: drift.drift, range: drift.range || null
+        },
+        meter: meter, meterEvidence: { r3: db0.r3, r4: db0.r4 }, downbeatMargin: db0.margin,
+        beats: beats, bars: bars.map(function (b) { return { t0: b.t0, t1: b.t1 }; }),
+        pattern: mainPattern, songPattern: songPattern,
+        swing: swing, pump: pump,
+        low: { subShare: subAll / (subAll + bassAll || 1), sustain: sustain, width: width ? width.low : null },
+        width: width,
+        texture: { flatness: percentile(flatAct, 0.5), perc: percSum / (percSum + harmSum || 1), rolloffHz: A.rolloffHz, octave: A.octave, octaveHz: OCT },
+        chords: {
+          perBeat: seq.map(function (c, i) { return { t: beats[i], c: chordName(c) }; }),
+          perBar: barChordList.map(function (cs) { return cs.map(chordName); }),
+          seventh: seventh,
+          changesPerBar: changesPerBar(barChordList)
+        },
+        key: key,
+        chroma: Array.prototype.map.call(norm12(db0.tc.reduce(function (acc, v, i) {
+          for (var k = 0; k < 12; k++) acc[k] += v[k] * (tonalE[i] || 0);
+          return acc;
+        }, new Float64Array(12))), r2),
+        sections: sections.map(function (s) {
+          s.chords = s.loop.bars.map(function (bar) { return bar.map(chordName); });
+          s.chordRepeats = s.loop.repeats; s.chordCover = s.loop.cover;
+          delete s.loop;
+          return s;
+        }),
+        loop: naming.loop
+      },
+      _debug: opts && opts.debug ? { novelty: sg.novelty, tau: sg.tau, segs: sg.segs, grid: G, barF: barF, hookBars: hookBars, A: A, B: B, C: C } : undefined
+    };
+  }
+
+  /**
+   * 一段里最常出现的 4 小节和弦（重复两次的 2 小节就只留 2 小节）。
+   * repeats：这组和弦在段内出现了几次；cover：它（含 2 小节循环）占了段内多少小节——次数少、占比低就说明和声不是固定循环
+   */
+  function progressionOf(barList) {
+    if (!barList.length) return { bars: [], repeats: 0, cover: 0 };
+    var key = function (b) { return b.join('/'); };
+    var counts = {}, best = null, bestN = 0;
+    for (var i = 0; i + 4 <= barList.length; i += 2) {
+      var k = barList.slice(i, i + 4).map(key).join('|');
+      counts[k] = (counts[k] || 0) + 1;
+      if (counts[k] > bestN) { bestN = counts[k]; best = barList.slice(i, i + 4); }
+    }
+    if (!best) return { bars: barList.slice(0, 4), repeats: 1, cover: Math.min(4, barList.length) / barList.length };
+    var unit = best.length === 4 && key(best[0]) === key(best[2]) && key(best[1]) === key(best[3]) ? best.slice(0, 2) : best;
+    // 数一数不重叠地对上了几次
+    var u = unit.map(key), hits = 0, covered = 0;
+    for (var j = 0; j + u.length <= barList.length;) {
+      var ok = true;
+      for (var q = 0; q < u.length; q++) if (key(barList[j + q]) !== u[q]) { ok = false; break; }
+      if (ok) { hits++; covered += u.length; j += u.length; } else j++;
+    }
+    return { bars: unit, repeats: hits, cover: covered / barList.length };
+  }
+
+  function changesPerBar(list) {
+    var ch = 0, prev = null, n = 0;
+    list.forEach(function (bar) {
+      bar.forEach(function (c) { if (c !== -1 && c !== -2) { if (prev !== null && c !== prev) ch++; prev = c; } });
+      n++;
+    });
+    return n ? ch / n : 0;
+  }
+
+  function keyFromChords(pk, seq, beats) {
+    var dur = {}, first = null, last = null, total = 0;
+    seq.forEach(function (c, i) {
+      if (c < 0) return;
+      var d = beats[i + 1] - beats[i];
+      dur[c] = (dur[c] || 0) + d; total += d;
+      if (first === null) first = c;
+      last = c;
+    });
+    function idx(t, mode) { return CHORDS.findIndex(function (c) { return c.root === t && c.q === (mode === 'minor' ? 'min' : 'maj'); }); }
+    var rel = pk.mode === 'minor' ? { tonic: (pk.tonic + 3) % 12, mode: 'major' } : { tonic: (pk.tonic + 9) % 12, mode: 'minor' };
+    function weight(k) {
+      var c = idx(k.tonic, k.mode);
+      return (dur[c] || 0) + (last === c ? 0.08 * total : 0) + (first === c ? 0.04 * total : 0);
+    }
+    var wBase = weight(pk), wRel = weight(rel);
+    var useRel = total > 0 && wRel > 1.3 * wBase && wRel >= 0.12 * total;
+    var k = useRel ? rel : { tonic: pk.tonic, mode: pk.mode };
+    return {
+      tonic: k.tonic, mode: k.mode, name: NOTE[k.tonic] + (k.mode === 'major' ? ' 大调' : ' 小调'),
+      en: NOTE[k.tonic].replace('♯', '#').replace('♭', 'b') + (k.mode === 'major' ? ' major' : ' minor'),
+      clarity: pk.clarity, penta: pk.penta, switched: useRel,
+      profile: { tonic: pk.tonic, mode: pk.mode, name: pk.name },
+      tonicShare: total ? (dur[idx(k.tonic, k.mode)] || 0) / total : 0
+    };
+  }
+
+  var api = {
+    deepListen: deepListen, NOTE: NOTE, CHORDS: CHORDS,
+    _internals: { trackBeats: trackBeats, describePattern: describePattern, recognizeChords: recognizeChords, progressionOf: progressionOf, swingOf: swingOf }
+  };
+  root.TheOne = root.TheOne || {};
+  root.TheOne.listen = api;
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+})(typeof self !== 'undefined' ? self : globalThis);

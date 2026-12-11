@@ -383,19 +383,20 @@
         svg.appendChild(s('text', { x: x(tt), y: H - 5, 'text-anchor': tt === 0 ? 'start' : 'middle', text: fmtTime(tt) }));
       }
 
-      // hook 的每次登场：可点击试听的色带
-      var bands = f.hook ? f.hook.times.map(function (t0, i) { return { t: t0, len: f.hook.len, label: String(i + 1) }; })
-        : [{ t: f.peakWin.time, len: f.peakWin.len, label: '最响' }];
+      // hook 的每次登场：可点击试听的色带（Song2Prompt 传进来的是段落）
+      var bands = opts.bands || (f.hook ? f.hook.times.map(function (t0, i) { return { t: t0, len: f.hook.len, label: String(i + 1) }; })
+        : [{ t: f.peakWin.time, len: f.peakWin.len, label: '最响' }]);
       bands.forEach(function (b) {
         var x0 = x(b.t), x1 = x(Math.min(f.duration, b.t + b.len));
         var hit = s('rect', { x: x0, y: m.t, width: Math.max(2, x1 - x0), height: ph, fill: 'transparent', class: 'hit', tabindex: 0, role: 'button',
-          'aria-label': '播放 ' + r.name + ' ' + fmtTime(b.t) + ' 起的 ' + Math.round(b.len) + ' 秒' });
-        var go = function () { togglePlay(trackById(r.id), b.t, b.len, hit); };
+          'aria-label': '播放 ' + r.name + ' ' + fmtTime(b.t) + ' 起的 ' + Math.round(b.len) + ' 秒' + (b.title ? '（' + b.title + '）' : '') });
+        var go = function () { togglePlay(opts.track || trackById(r.id), b.t, b.len, hit); };
         hit.addEventListener('click', go);
         hit.addEventListener('keydown', function (ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); go(); } });
         svg.appendChild(hit);
-        svg.appendChild(s('rect', { x: x0, y: m.t, width: Math.max(2, x1 - x0 - 2), height: ph, class: 'band', 'pointer-events': 'none' }));
-        svg.appendChild(s('text', { x: x0 + 4, y: m.t - 5, class: 'band-label', text: b.label }));
+        svg.appendChild(s('rect', { x: x0, y: m.t, width: Math.max(2, x1 - x0 - 2), height: ph, class: 'band' + (b.cls ? ' ' + b.cls : ''), 'pointer-events': 'none' }));
+        // 段落很碎时，放不下的标签就不写，免得叠在一起
+        if (!opts.bands || x1 - x0 >= 8 + 12 * b.label.length) svg.appendChild(s('text', { x: x0 + 4, y: m.t - 5, class: 'band-label', text: b.label }));
       });
 
       // 曲线
@@ -690,4 +691,10 @@
   el.demo.addEventListener('click', loadDemo);
 
   renderQueue();
+
+  // 给 Song2Prompt 用的公共件：同一套 DOM 小工具、解码和播放器（两个模块同一时间只响一首）
+  T.ui = {
+    h: h, s: s, decodeFile: decodeFile, togglePlay: togglePlay, stopPlayback: stopPlayback,
+    energyChart: energyChart, fmtTime: fmtTime, MAX_BYTES: MAX_BYTES
+  };
 })();
