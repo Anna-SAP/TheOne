@@ -285,6 +285,11 @@ a.wordmark { color: inherit; text-decoration: none; }
 .one-fact { display: flex; flex-direction: column; gap: 2px; }
 .one-fact span { font-size: 0.75rem; letter-spacing: 0.06em; }
 .one-fact b { font-family: var(--font-display); font-weight: 900; font-size: 2rem; line-height: 1; font-variant-numeric: tabular-nums; }
+/* 品红底上，品红的焦点框看不见；标题只是读屏的落脚点，不画框 */
+#s2p-result .one :focus-visible { outline-color: var(--on-accent); }
+#s2p-result .one-name:focus { outline: none; }
+/* 只给读屏的状态行 */
+.s2p-live { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 .vocal-pick { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 22px; }
 .vocal-label { font-size: 0.875rem; color: var(--ink-2); margin-right: 4px; }
