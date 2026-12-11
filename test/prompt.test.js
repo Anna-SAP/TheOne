@@ -183,3 +183,205 @@ test('和弦进行的名字：只用核实过的叫法，轮换也认得出', ()
   assert.deepEqual(am.map(c => roman(c, Am)), ['i', 'VI', 'III', 'VII']);
   assert.deepEqual('C F G'.split(' ').map(parseChord).map(c => roman(c, C)), ['I', 'IV', 'V']);
 });
+
+// ---------- 边界情况：拿示例的测量结果改几个字段，造出没鼓、没调、没拍子、噪声、转调、换速度这些输入 ----------
+
+function variant(res, fn) { const r = structuredClone(res); fn(r); return r; }
+/** 输出里所有给人看的字符串 */
+function texts(w) {
+  const P = w.prompts, out = [P.suno.full, P.suno.short, P.suno.zh, P.udio.en, P.udio.zh, P.musicful.en, P.musicful.zh, P.lyrics.bare, P.lyrics.rich, w.quick];
+  w.tags.forEach(t => out.push(t.en, t.zh, t.why));
+  w.blocks.forEach(b => { out.push(b.lead); out.push(...b.body); b.stats.forEach(s => out.push(...s)); });
+  w.structure.list.forEach(s => out.push(s.desc, s.zh));
+  return out;
+}
+const block = (w, id) => w.blocks.find(b => b.id === id);
+const blockText = (w, id) => { const b = block(w, id); return [b.lead].concat(b.body, b.stats.map(s => s.join(' '))).join('\n'); };
+/** 没有鼓组：打击乐很少、整首读不出鼓型，但段落里还留着零星的鼓型标志（独奏钢琴也会被读出“半速”） */
+function drumless(res) {
+  return variant(res, r => {
+    r.d.pattern = null; r.d.songPattern = null; r.d.texture.perc = 0.15;
+    r.d.sections.forEach(s => { s.pattern = { fourOnFloor: true, backbeat: false, halfTime: true, dembow: false, hatDiv: 16 }; s.drums = s.role === 'bridge' ? 0.1 : 1.2; });
+  });
+}
+const DRUM_EN = /\b(drums?|kicks?|snares?|hi-hats?|four-on-the-floor|backbeat|half-time|dembow|808)\b/i;
+
+test('没有鼓组：歌词框和 Style 里不出现任何鼓的词，低频和速度的解读也不提底鼓', async () => {
+  for (let i = 0; i < demo.DEMOS.length; i++) {
+    const w = prompt.write(drumless(await heard(i))), name = demo.DEMOS[i].name;
+    assert.ok(!DRUM_EN.test(w.prompts.lyrics.rich), `${name}: ${w.prompts.lyrics.rich}`);
+    w.structure.list.forEach(s => assert.ok(!DRUM_EN.test(s.desc), `${name}: ${s.desc}`));
+    assert.ok(!/stripped-back|driving/.test(w.prompts.suno.full), `${name}: ${w.prompts.suno.full}`);
+    assert.ok(!/底鼓|程序化鼓|808/.test(blockText(w, 'low') + blockText(w, 'tempo')), name);
+    assert.equal(block(w, 'drums').grid, null, `${name}: 没有鼓就不给鼓型图`);
+    assert.ok(!['rock', 'lofi', 'boombap', 'rnb', 'trap', 'dnb', 'house', 'techno', 'trance', 'reggaeton'].includes(w.genre.primary.id), `${name}: ${w.genre.primary.id}`);
+  }
+});
+
+test('鼓型的说法：dembow 先于四踩；只有底鼓时不编出军鼓；不写 808 和 claps，反拍只指 & 的位置', async () => {
+  const a = await heard(0);
+  // 雷鬼动的副歌也是每拍一个底鼓，段落标签要写 dembow
+  const dem = prompt.write(variant(a, r => r.d.sections.forEach(s => { if (s.pattern && s.pattern.fourOnFloor) s.pattern.dembow = true; })));
+  dem.structure.list.filter(s => s.tag === 'Drop').forEach(s => assert.ok(/dembow/.test(s.desc) && !/four-on-the-floor/.test(s.desc), s.desc));
+  // 只有底鼓：军鼓那一路读到的是底鼓漏进来的能量
+  const kick = prompt.write(variant(a, r => Object.assign(r.d.pattern, {
+    fourOnFloor: true, backbeat: false, halfTime: false, dembow: false, hatDiv: 4, offbeatHats: false, kickHits: [0, 4, 8, 12], snareHits: [0, 4, 8, 12],
+    grid: Object.assign({}, r.d.pattern.grid, { snare: r.d.pattern.grid.snare.map((x, j) => j % 4 ? 0 : 1) })
+  })));
+  assert.match(blockText(kick, 'drums'), /军鼓 \/ 拍手没有固定落点/);
+  assert.ok(!kick.tags.some(t => /backbeat|snare/.test(t.en)), kick.prompts.suno.full);
+  await eachOutput((w, name) => {
+    for (const t of texts(w)) {
+      assert.ok(!/808|\bclaps?\b/i.test(t), `${name}: ${t}`);
+      assert.ok(!/2、4 拍的反拍|反拍军鼓|2、4 拍反拍|2、4 拍拍手/.test(t), `${name}: ${t}`);
+      assert.ok(!/(^|[^\d.])(16|8|4) 分/.test(t), `${name}: 细分要写成十六分 / 八分 / 四分：${t}`);
+      assert.ok(!/Swing|齿音|离散/.test(t), `${name}: ${t}`);
+    }
+  });
+});
+
+test('调不可信或听不出音高：不写调、不写和弦进行，和声块照实说', async () => {
+  const a = await heard(0);
+  // 清晰度低：快评里不写调，和弦只报名字，不报级数
+  const vague = prompt.write(variant(a, r => { r.d.key.clarity = 0.3; }));
+  assert.ok(!/大调|小调/.test(vague.quick), vague.quick);
+  assert.ok(!/progression|major|minor/.test(vague.prompts.suno.full), vague.prompts.suno.full);
+  const h = block(vague, 'harmony');
+  assert.match(h.lead, /只当参考/);
+  h.progressions.forEach(p => assert.ok(p.hedged && p.roman.every(x => x === ''), JSON.stringify(p)));
+  // 几乎全是打击乐：调、和弦、七音、泵感都不报
+  const perc = prompt.write(variant(a, r => { r.d.texture.perc = 0.9; r.d.chords.seventh = 1; r.d.pump = Object.assign({}, r.d.pump, { db: 8 }); }));
+  assert.equal(perc.prompts.keyTag, null);
+  assert.ok(!/progression|jazzy|sidechain|major|minor/.test(perc.prompts.suno.full), perc.prompts.suno.full);
+  assert.equal(block(perc, 'harmony').lead, '听不出调');
+  assert.deepEqual(block(perc, 'harmony').progressions, []);
+  assert.ok(!/和弦/.test(block(perc, 'genre').body.join('')), block(perc, 'genre').body.join('\n'));
+});
+
+test('宽频噪声：归到噪音，不写超低频、爵士味和自由速度，也不说“压过”', async () => {
+  const w = prompt.write(variant(await heard(1), r => {
+    r.d.texture.flatness = 0.55; r.d.texture.perc = 0.5; r.d.chords.seventh = 1; r.d.key.clarity = 0.32;
+    r.d.tempo = Object.assign({}, r.d.tempo, { bpm: 0, free: true, reliable: false, changing: null }); r.f.pulse = 0.08;
+    r.d.pattern = null; r.d.songPattern = null; r.d.loop = true;
+    r.d.sections = [Object.assign(r.d.sections[0], { role: 'loop', start: 0, end: r.f.duration, pattern: null, chords: [], chordRepeats: 0 })];
+    r.f.lufs = -18; r.f.plr = 4; r.d.low.subShare = 0.6; r.d.low.sustain = 0.99;
+  }));
+  assert.equal(w.genre.primary.id, 'noise');
+  assert.ok(!/sub|jazzy|rubato|contemplative/.test(w.prompts.suno.full), w.prompts.suno.full);
+  assert.ok(!/压过之后/.test(blockText(w, 'sound')), blockText(w, 'sound'));
+  assert.ok(!/也像/.test(blockText(w, 'genre')));
+});
+
+test('桥段和铺垫段：和弦新不新要比过才说，响度没抬就不说“一路抬”', async () => {
+  const a = await heard(0), form = w => block(w, 'form').body.join('\n');
+  // 桥段用的就是主歌的和弦
+  const same = prompt.write(variant(a, r => { r.d.sections.find(s => s.role === 'bridge').chords = [['Am'], ['F']]; }));
+  assert.match(form(same), /用的还是主歌、副歌里的和弦/);
+  assert.ok(!/没出现过/.test(form(same)), form(same));
+  // 桥段一半新一半旧：只点名新的那个
+  const half = prompt.write(variant(a, r => { r.d.sections.find(s => s.role === 'bridge').chords = [['Am'], ['B♭']]; }));
+  assert.match(form(half), /其中 B♭ 在主歌、副歌里没出现过/);
+  // 预副歌的响度平着走
+  const flat = prompt.write(variant(a, r => { Object.assign(r.d.sections[3], { role: 'pre', slope: 0 }); }));
+  assert.ok(!/一路抬/.test(form(flat)), form(flat));
+  assert.match(form(flat), /响度基本持平/);
+});
+
+test('声场、响度和亮度的说法跟着数字走：低频宽就不说收在中间，太轻就不报 −100 LUFS', async () => {
+  const a = await heard(0);
+  const wide = prompt.write(variant(a, r => { r.d.width = { low: 0.3, mid: 0.2, high: 0.12 }; r.f.width = 0.25; }));
+  const s = blockText(wide, 'sound') + wide.tags.map(t => t.why).join('\n');
+  assert.ok(!/低频(压|收)在(正)?中间|高频铺得很开/.test(s), s);
+  assert.match(s, /最宽的反而是低频/);
+  // 压得很死、只是整体调小了：不是“动态充足”
+  const squashed = prompt.write(variant(a, r => { r.f.lufs = -18; r.f.plr = 1.4; r.f.lra = 0.1; }));
+  assert.ok(!/dynamic|open transients/.test(squashed.prompts.suno.full), squashed.prompts.suno.full);
+  assert.match(blockText(squashed, 'sound'), /压过之后整体调小/);
+  // 静音一样轻的文件、平坦度算炸了、峰值比是负数
+  const odd = prompt.write(variant(a, r => { r.f.lufs = -100; r.f.plr = -0.2; r.d.texture.flatness = 4.5e21; }));
+  for (const t of texts(odd)) assert.ok(!/−100|-100|e\+|-0\.2|−0\.2/.test(t), t);
+  assert.match(block(odd, 'sound').lead, /量不出响度/);
+});
+
+test('速度：中途换速度写成两个数；没有拍子就不分主副歌、不数小节、不报和弦走向', async () => {
+  const a = await heard(0);
+  const sw = prompt.write(variant(a, r => { r.d.tempo = Object.assign({}, r.d.tempo, { changing: [90, 140], free: true, reliable: false }); }));
+  assert.equal(sw.prompts.tempoTag.en, 'tempo shift from 90 to 140 BPM');
+  assert.equal(sw.prompts.tempoTag.zh, '速度从 90 变到 140 BPM');
+  assert.ok(sw.prompts.suno.full.includes('tempo shift from 90 to 140 BPM') && !/rubato/.test(sw.prompts.suno.full), sw.prompts.suno.full);
+  assert.match(sw.quick, /速度从 90 变到 140 BPM/);
+  assert.match(block(sw, 'tempo').lead, /速度从 90 变到 140 BPM/);
+
+  const none = prompt.write(variant(a, r => {
+    r.d.tempo = Object.assign({}, r.d.tempo, { bpm: 0, free: true, reliable: false, changing: null }); r.f.pulse = 0.01;
+    r.d.pattern = null; r.d.songPattern = null; r.d.texture.perc = 0.2;
+    r.d.sections.forEach(s => { s.chords = []; s.chordRepeats = 0; s.pattern = null; });
+  }));
+  assert.equal(none.prompts.lyrics.bare, '[Instrumental]\n[End]');
+  assert.ok(!/\d+ 小节/.test(blockText(none, 'form')), blockText(none, 'form'));
+  assert.ok(!/progression|BPM/.test(none.prompts.suno.full), none.prompts.suno.full);
+  assert.ok(!/\d+ BPM/.test(none.quick), none.quick);
+});
+
+test('转调：按各段自己的调数级数，写出转调；一段到底但不是循环时不说“没有换段”', async () => {
+  const a = await heard(0);
+  const E = { tonic: 4, mode: 'major', name: 'E 大调', en: 'E major', clarity: 0.8 };
+  const mod = prompt.write(variant(a, r => r.d.sections.forEach(s => {
+    if (s.role === 'chorus') { s.key = E; s.chords = [['A'], ['B'], ['C♯m'], ['C♯m']]; }
+  })));
+  assert.ok(mod.tags.some(t => t.en === 'key change' && t.zh === '中途转调'), mod.prompts.suno.full);
+  const h = block(mod, 'harmony').body.join('\n');
+  assert.match(h, /这一段在 E 大调，按它数：IV–V–vi/);
+  assert.match(h, /中途转调/);
+  // 只切出一段、又不是循环（比如 20 秒的片段）：不写单一循环
+  const one = prompt.write(variant(a, r => { r.d.loop = false; r.d.sections = [Object.assign(r.d.sections[1], { start: 0, end: r.f.duration })]; }));
+  assert.ok(!/single-loop/.test(one.prompts.suno.full), one.prompts.suno.full);
+  assert.ok(!/从头到尾/.test(blockText(one, 'form') + one.quick), blockText(one, 'form'));
+  // 短片段：前奏后面跟两小节副歌，副歌不能被并进前奏
+  const clip = prompt.write(variant(a, r => { r.d.loop = false; r.d.sections = [r.d.sections[0], Object.assign(r.d.sections[2], { bars: 2 })]; r.d.sections[0].bars = 4; }));
+  assert.ok(!/single-loop/.test(clip.prompts.suno.full), clip.prompts.suno.full);
+  assert.equal(clip.prompts.lyrics.bare, '[Intro]\n[Drop]\n[End]');
+});
+
+test('中文文案：词与词之间不留空格、括号不套括号、中文译名里不带逗号；冠词和情绪词不出错', async () => {
+  const outs = [];
+  await eachOutput((w, name) => outs.push([w, name]));
+  const a = await heard(0);
+  for (const r of [drumless(a), variant(a, x => { x.d.key.clarity = 0.3; }), variant(a, x => { x.d.tempo = Object.assign({}, x.d.tempo, { free: true, reliable: false }); })]) outs.push([prompt.write(r), 'variant']);
+  for (const [w, name] of outs) {
+    for (const t of texts(w)) assert.ok(!/[一-龥] +[一-龥]/.test(t), `${name}: 中文之间多了空格：${t}`);
+    assert.ok(!/（[^）]*（/.test(w.quick), `${name}: ${w.quick}`);
+    w.tags.forEach(t => assert.ok(!/，/.test(t.zh), `${name}: 译名里有逗号：${t.zh}`));
+    // “制作上：”那句用顿号把音色词串起来，音色词自己不能再带顿号
+    w.tags.filter(t => t.group === 'sound').forEach(t => assert.ok(!/、/.test(t.zh), `${name}: ${t.zh}`));
+    assert.ok(!/\b[Aa]n (eu|uni|use|one)/.test(w.prompts.udio.en), w.prompts.udio.en);
+    const moods = w.tags.filter(t => t.group === 'mood').map(t => t.en);
+    if (moods.some(m => /chill|mellow|tender|calm/.test(m))) assert.ok(!moods.includes('anthemic'), `${name}: ${moods}`);
+    w.tags.filter(t => t.en === 'warm' && /慢歌/.test(t.why)).forEach(t => assert.ok(+t.why.match(/(\d+) BPM/)[1] <= 90, t.why));
+  }
+  // 示例 C 也像旋律科技：不能一边说“和弦在走”，一边说“但和弦一直在换”
+  const c = prompt.write(await heard(2));
+  assert.ok(!/和弦一直在换/.test(block(c, 'genre').body.join('')), block(c, 'genre').body.join('\n'));
+});
+
+test('关系调读法照实说：主和弦占比低时不说“一直围着它转”，关系调写全名', async () => {
+  const w = prompt.write(variant(await heard(0), r => Object.assign(r.d.key, { switched: true, tonicShare: 0.1, startsOn: false, endsOn: true })));
+  const h = block(w, 'harmony').body.join('\n'), why = w.prompts.keyTag.why;
+  assert.ok(!/一直围着/.test(h + why), h);
+  assert.match(h, /和弦更偏向 Am（占和弦时长的 10%，最后落在它上面）/);
+  assert.match(h, /关系大调（C 大调）/);
+});
+
+test('超低频几乎没有时不报持续度，也不按持续度写描述词', async () => {
+  const w = prompt.write(variant(await heard(0), r => { r.d.low.subShare = 0.02; r.d.low.sustain = 0.99; }));
+  assert.ok(!/持续度|长音多/.test(blockText(w, 'low')), blockText(w, 'low'));
+  assert.ok(!/sub/.test(w.prompts.suno.full), w.prompts.suno.full);
+});
+
+test('段落的中文名只有一套：prompt 和 s2p 用同一张表，歌词框的译名跟着英文标签走', async () => {
+  assert.equal(prompt.ROLE_ZH.chorus, '副歌');
+  assert.equal(prompt.ROLE_ZH_EDM.chorus, 'Drop 主段');
+  const w = prompt.write(await heard(0));
+  w.structure.list.forEach(s => { if (s.tag === 'Drop') assert.equal(s.zh, 'Drop 主段'); });
+  assert.match(w.prompts.udio.zh, /主歌 → Drop 主段/);
+});
