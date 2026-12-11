@@ -174,7 +174,8 @@
       snare[fr] = (sf / (S1 - S0)) * (sPos / (S1 - S0));
       hat[fr] = hf / (T1 - T0);
       pad[fr] = pp; pow[fr] = tot; low[fr] = lo; mid[fr] = md; high[fr] = hi;
-      flat[fr] = psum > 0 ? Math.exp(lsum / (F1 - F0)) / (psum / (F1 - F0)) : 0;
+      // 200 Hz–8 kHz 几乎没有能量（直流、静音）时几何均值只剩 1e-14 的垫底，比值会爆掉：记 0，并且不超过 1
+      flat[fr] = psum > 1e-10 * (F1 - F0) ? Math.min(1, Math.exp(lsum / (F1 - F0)) / (psum / (F1 - F0))) : 0;
       if ((fr & 1023) === 1023) { if (onProgress) onProgress(0.8 * fr / nFr); await tick(); }
     }
 
@@ -449,16 +450,19 @@
 
   /** 同一个速度的拍点网格可能整体错了半拍（跟到了反拍的开镲上）：看底鼓更多落在拍上还是拍中间 */
   function halfBeatCheck(beats, A) {
-    var on = 0, mid = 0, sOn = 0, sMid = 0, n = 0;
+    var on = 0, mid = 0, sOn = 0, sMid = 0, sEven = 0, sOdd = 0, n = 0;
     for (var i = 1; i + 1 < beats.length; i++) {
-      var m = (beats[i] + beats[i + 1]) / 2;
+      var m = (beats[i] + beats[i + 1]) / 2, so = maxNear(A.snare, A, beats[i], 1);
       on += maxNear(A.kick, A, beats[i], 1); mid += maxNear(A.kick, A, m, 1);
-      sOn += maxNear(A.snare, A, beats[i], 1); sMid += maxNear(A.snare, A, m, 1);
+      sOn += so; sMid += maxNear(A.snare, A, m, 1);
+      if (i & 1) sOdd += so; else sEven += so;
       n++;
     }
     if (!n) return false;
-    // 底鼓明显落在“拍中间”，并且军鼓也不反对，才整体挪半拍
-    return mid > 1.35 * on && sMid >= 0.8 * sOn;
+    // 底鼓明显落在“拍中间”，并且军鼓也不反对，才整体挪半拍。
+    // 军鼓落在网格的 2、4 拍上（隔拍一强一弱）才算反对；每拍都一样响的是反拍开镲漏进军鼓频段
+    var backbeatOnGrid = Math.max(sEven, sOdd) >= 1.6 * Math.min(sEven, sOdd);
+    return mid > 1.35 * on && (sMid >= 0.8 * sOn || !backbeatOnGrid);
   }
 
   /** 速度稳不稳：每 16 拍算一次局部速度，看它们的离散程度（MAD，抗个别跟错的拍） */
@@ -617,7 +621,8 @@
     }
     var kq = quarters.map(function (i) { return k[i]; });
     var kickQ = mean(kq), kickMinQ = Math.min.apply(null, kq), kickOff = at(k, offs);
-    var fourOnFloor = beatsN === 4 && kickMinQ >= 0.45 && kickMinQ >= 0.55 * Math.max.apply(null, kq) && kickQ >= 1.8 * kickOff;
+    // 拍头的底鼓要匀：和中位数比，不和最响的一拍比（贝斯每小节换音时，第 1 拍的低频起音会叠到底鼓上）
+    var fourOnFloor = beatsN === 4 && kickMinQ >= 0.45 && kickMinQ >= 0.55 * percentile(kq, 0.5) && kickQ >= 1.8 * kickOff;
     var backbeat = false, halfTime = false, sBack = 0, sDown = 0;
     if (beatsN === 4) {
       sBack = at(s, [4, 12]); sDown = at(s, [0, 8]);
@@ -627,9 +632,9 @@
     // 军鼓的噪声会漏进踩镲的频段：算踩镲的细分时，避开军鼓打着的那几个位置
     var snareAt = {};
     for (var sx = 0; sx < steps; sx++) if (s[sx] >= 0.5 && s[sx] >= 1.6 * mean(s)) snareAt[sx] = true;
-    var qClean = quarters.filter(function (i) { return !snareAt[i]; });
-    var h8on = at(h, qClean.length ? qClean : quarters), h8off = at(h, eighthsOff.filter(function (i) { return !snareAt[i]; })),
-        h16 = at(h, sixteenths.filter(function (i) { return !snareAt[i]; })), h8 = (h8on + h8off) / 2;
+    // 全被“军鼓”占掉时（反拍开镲的噪声把军鼓频段也填满了），就不避了
+    function clean(idx) { var c = idx.filter(function (i) { return !snareAt[i]; }); return c.length ? c : idx; }
+    var h8on = at(h, clean(quarters)), h8off = at(h, clean(eighthsOff)), h16 = at(h, clean(sixteenths)), h8 = (h8on + h8off) / 2;
     var hatLevel = Math.max(h8on, h8off, h16);
     var hatDiv = hatLevel < 0.25 ? 0 : h16 >= 0.6 * h8 ? 16 : h8off >= 0.45 * hatLevel ? 8 : 4;
     var offbeatHats = hatLevel >= 0.25 && h8off >= 1.5 * h8on && h8off >= 1.3 * h16;
@@ -1164,8 +1169,18 @@
       flatAct.push(A.flat[q]); percSum += A.percE[q]; harmSum += A.harmE[q];
     }
 
-    // 调性：整体音高分布给出调（和 The One 一致），和弦落点决定是不是读成它的关系大小调
-    var key = keyFromChords(f.key, seq, beats);
+    // 调性：整体音高分布给出调（和 The One 一致），和弦落点决定是不是读成它的关系大小调。
+    // The One 的色度没按调音校正：整体偏了 10 音分以上时会漏到邻近半音，改用这里校正过调音的逐拍色度重新做 K-S 匹配
+    var chromaSum = db0.tc.reduce(function (acc, v, i) {
+      for (var k = 0; k < 12; k++) acc[k] += v[k] * (tonalE[i] || 0);
+      return acc;
+    }, new Float64Array(12));
+    var pk = f.key;
+    if (Math.abs(B.tuning) >= 10) {
+      var rk = analysis._internals.detectKey(chromaSum);
+      pk = { tonic: rk.tonic, mode: rk.mode, name: rk.name, clarity: rk.clarity, penta: rk.penta };
+    }
+    var key = keyFromChords(pk, seq, beats);
 
     if (onProgress) onProgress(1);
     return {
@@ -1191,10 +1206,7 @@
           changesPerBar: changesPerBar(barChordList)
         },
         key: key,
-        chroma: Array.prototype.map.call(norm12(db0.tc.reduce(function (acc, v, i) {
-          for (var k = 0; k < 12; k++) acc[k] += v[k] * (tonalE[i] || 0);
-          return acc;
-        }, new Float64Array(12))), r2),
+        chroma: Array.prototype.map.call(norm12(chromaSum), r2),
         sections: sections.map(function (s) {
           s.chords = s.loop.bars.map(function (bar) { return bar.map(chordName); });
           s.chordRepeats = s.loop.repeats; s.chordCover = s.loop.cover;
@@ -1264,7 +1276,10 @@
       en: NOTE[k.tonic].replace('♯', '#').replace('♭', 'b') + (k.mode === 'major' ? ' major' : ' minor'),
       clarity: pk.clarity, penta: pk.penta, switched: useRel,
       profile: { tonic: pk.tonic, mode: pk.mode, name: pk.name },
-      tonicShare: total ? (dur[idx(k.tonic, k.mode)] || 0) / total : 0
+      tonicShare: total ? (dur[idx(k.tonic, k.mode)] || 0) / total : 0,
+      // 第一个 / 最后一个认出来的和弦是不是主和弦（关系大小调的切换常常靠它）
+      startsOn: first !== null && first === idx(k.tonic, k.mode),
+      endsOn: last !== null && last === idx(k.tonic, k.mode)
     };
   }
 

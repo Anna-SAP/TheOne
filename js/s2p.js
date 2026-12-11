@@ -12,7 +12,7 @@
   function posName(i) { return (Math.floor(i / 4) + 1) + SUB[i % 4]; }
   function hzName(hz) { return hz >= 1000 ? hz / 1000 + ' kHz' : hz + ' Hz'; }
   /** 相对最强一带的 dB，取整；图上和读屏用同一个数，不写“−0” */
-  function relDb(v) { var d = Math.round(v); return d < 0 ? '−' + (-d) : '0'; }
+  function relDb(v) { var d = Math.round(-v); return d > 0 ? '−' + d : '0'; }
 
   /** 倍频程图的读屏文字：每一带的频率和图上写的那个数 */
   function octaveLabel(oct) {
