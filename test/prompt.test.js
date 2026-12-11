@@ -130,7 +130,7 @@ test('歌词框的段落标签跟着听到的结构走，以 [End] 收尾', asyn
   assert.equal(a, '[Intro]\n[Verse]\n[Drop]\n[Verse]\n[Drop]\n[Bridge]\n[Drop]\n[End]');
 });
 
-test('解读分八块，每块有标题和正文；和声只报稳定的循环', async () => {
+test('解读按固定顺序分块（原来的八块不变，加上编曲块），每块有标题和正文；和声只报稳定的循环', async () => {
   await eachOutput((w, name) => {
     // 原来的八块都在、意思不变；编曲块插在段落和低频之间
     assert.deepEqual(w.blocks.map(b => b.id), ['tempo', 'drums', 'form', 'arrangement', 'low', 'harmony', 'sound', 'genre', 'limits'], name);
@@ -396,4 +396,222 @@ test('段落的中文名只有一套：prompt 和 s2p 用同一张表，歌词�
   const w = prompt.write(await heard(0));
   w.structure.list.forEach(s => { if (s.tag === 'Drop') assert.equal(s.zh, 'Drop 主段'); });
   assert.match(w.prompts.udio.zh, /主歌 → Drop 主段/);
+});
+
+// ---------- 更细的描述：精简版中文、完整描述、升华版、编曲块、人声提示、矛盾检查 ----------
+
+test('精简版和完整版的中文逐词对得上英文，顺序一致；完整版先曲风、再速度、再调、再情绪', async () => {
+  await eachOutput((w, name) => {
+    const S = w.prompts.suno, zhToEn = new Map(w.tags.map(t => [t.zh, t.en]));
+    assert.equal(S.zh.split('，').map(z => zhToEn.get(z)).join(', '), S.full, `${name}: ${S.zh}`);
+    assert.equal(S.shortZh.split('，').map(z => zhToEn.get(z)).join(', '), S.short, `${name}: ${S.shortZh}`);
+    const at = en => S.full.indexOf(en);
+    const mood = w.tags.find(t => t.group === 'mood');
+    if (w.prompts.tempoTag) assert.ok(at(w.prompts.tempoTag.en) < at(w.prompts.keyTag ? w.prompts.keyTag.en : mood.en), name);
+    if (w.prompts.keyTag && mood) assert.ok(at(w.prompts.keyTag.en) < at(mood.en), name);
+    assert.ok(w.prompts.udio.en.length <= 1100, `${name}: ${w.prompts.udio.en.length}`);
+    assert.ok(w.prompts.musicful.en.length <= 350, `${name}: ${w.prompts.musicful.en.length}`);
+  });
+});
+
+test('长度预算：超了就整条拿掉优先级最低的词，不在词中间截断，顺序不变', () => {
+  const { fit } = prompt._internals;
+  const items = Array.from({ length: 80 }, (_, i) => ({ en: `phrase ${i} with a few words`, pri: (i * 7) % 11 }));
+  const out = fit(items, 1000), s = out.map(x => x.en).join(', ');
+  assert.ok(s.length <= 1000 && s.length > 900, String(s.length));
+  out.forEach(x => assert.ok(items.includes(x)));
+  assert.deepEqual(out.map(x => items.indexOf(x)), out.map(x => items.indexOf(x)).sort((a, b) => a - b));
+  const dropped = items.filter(x => !out.includes(x));
+  assert.ok(Math.max(...dropped.map(x => x.pri)) <= Math.min(...out.map(x => x.pri)), '先拿掉的是优先级低的');
+  assert.deepEqual(fit(items.slice(0, 3), 1000), items.slice(0, 3));
+});
+
+test('矛盾检查：互相打架的词成对找出来，和测量对不上的词也找得出来', () => {
+  const { conflicts } = prompt;
+  assert.deepEqual(conflicts(['house', '124 BPM', 'four-on-the-floor kick', 'wide stereo image', 'mono low end']), []);
+  const pairs = [
+    ['beatless', 'backbeat on 2 and 4'], ['dry mix', 'medium hall reverb'], ['loud, heavily compressed master', 'dynamic, uncompressed mix'],
+    ['wide stereo image', 'narrow, mono-focused mix'], ['warm, rolled-off highs', 'bright, airy top end'],
+    ['straight quantized groove', 'slight human tempo drift'], ['rubato around 86 BPM', '3/4 time'],
+    ['hypnotic single-loop arrangement', 'big chorus lift'], ['ending that fades away', 'ends on a full chorus'],
+    ['deep sustained sub bass', 'short, punchy low-end hits'], ['bass-heavy mix', 'light low end'], ['calm', 'euphoric'],
+    ['static one-chord harmony', 'I–V–vi–IV verse progression'], ['plain triads', 'seventh-chord colour'], ['mono low end', 'stereo-wide low end'],
+    ['drumless verses', 'sparser kick in the verses']
+  ];
+  for (const [a, b] of pairs) {
+    const c = conflicts(['pop', a, '100 BPM', b]);
+    assert.equal(c.length, 1, `${a} / ${b}`);
+    assert.deepEqual([c[0].a, c[0].b], [a, b]);
+    assert.ok(c[0].why, `${a} / ${b}`);
+  }
+  // 响的母带也可以段落之间反差大：不算矛盾
+  assert.deepEqual(conflicts(['loud modern master', 'big dynamic contrast']), []);
+  // 对照这首歌的事实：说桥段抽掉鼓，桥段其实有鼓；说前奏没鼓，前奏其实有鼓；整首没鼓却写了鼓
+  const secs = [{ role: 'intro', drums: 1 }, { role: 'verse', drums: 1 }, { role: 'bridge', drums: 0.9 }];
+  const f = conflicts(['stripped-back bridge', 'beatless intro', 'four-on-the-floor kick'], { drums: true, sections: secs });
+  assert.deepEqual(f.map(x => [x.a, x.b]), [['stripped-back bridge', null], ['beatless intro', null]]);
+  assert.deepEqual(conflicts(['four-on-the-floor kick', 'pop'], { drums: false, sections: [] }).map(x => x.a), ['four-on-the-floor kick']);
+  assert.deepEqual(conflicts(['drums enter at the first chorus'], { drums: true, sections: [{ role: 'intro', drums: 0.1 }] }).length, 1);
+  assert.deepEqual(conflicts(['stripped-back bridge', 'beatless intro'], { drums: true, sections: [{ role: 'intro', drums: 0.1 }, { role: 'bridge', drums: 0.2 }] }), []);
+});
+
+test('写出来的所有提示词（示例和各种变体）里没有互相打架的词', async () => {
+  const outs = [];
+  await eachOutput((w, name, res) => outs.push([w, name, res]));
+  const a = await heard(0), b = await heard(1);
+  const vs = [drumless(a), drumless(b), variant(a, r => { r.d.key.clarity = 0.3; }), variant(a, r => { r.d.tempo = Object.assign({}, r.d.tempo, { free: true, reliable: false }); }),
+    variant(a, r => { r.d.tempo = Object.assign({}, r.d.tempo, { changing: [90, 140], free: true, reliable: false }); }),
+    variant(a, r => { r.f.lufs = -6; r.f.plr = 4; r.d.width = { low: 0.01, mid: 0.02, high: 0.02 }; r.f.width = 0.01; }),
+    variant(a, r => r.d.sections.forEach(s => { if (s.role === 'chorus') s.loud -= 6; })), variant(await heard(2), r => { r.d.texture.perc = 0.9; })];
+  for (const r of vs) outs.push([prompt.write(r), 'variant', r]);
+  for (const [w, name, res] of outs) {
+    const ctx = { sections: res.d.sections };
+    const full = w.tags.filter(t => t.group !== 'elevate').map(t => t.en);
+    assert.deepEqual(prompt.conflicts(full, ctx), [], `${name}: ${w.prompts.suno.full}`);
+    if (w.prompts.elevate) {
+      const up = w.tags.filter(t => w.prompts.elevate.en.includes(t.en)).map(t => t.en);
+      assert.deepEqual(prompt.conflicts(up, ctx), [], `${name}: ${w.prompts.elevate.en}`);
+    }
+  }
+});
+
+test('完整描述：按固定顺序分段、每段带标签，数字和测量一致；没测到的那段不写', async () => {
+  const LABELS = { overview: ['Overview:', '概览：'], groove: ['Groove & drums:', '律动与鼓：'], harmony: ['Harmony:', '和声：'], melody: ['Melody & vocal:', '旋律与人声：'], instruments: ['Instrumentation:', '配器：'], arrangement: ['Arrangement:', '编曲：'], mix: ['Mix & production:', '混音与制作：'] };
+  const ORDER = Object.keys(LABELS);
+  await eachOutput((w, name, res, vocal) => {
+    const B = w.prompts.brief, ids = B.parts.map(p => p.id);
+    assert.deepEqual(ids, ORDER.filter(id => ids.includes(id)), name);
+    for (const id of ['overview', 'groove', 'harmony', 'arrangement', 'mix']) assert.ok(ids.includes(id), `${name}: 缺 ${id}`);
+    for (const p of B.parts) {
+      assert.ok(p.en.startsWith(LABELS[p.id][0] + ' '), `${name}: ${p.en}`);
+      assert.ok(p.zh.startsWith(LABELS[p.id][1]), `${name}: ${p.zh}`);
+      assert.ok(!CJK.test(p.en), `${name}: 英文里有中文：${p.en}`);
+    }
+    assert.equal(B.en, B.parts.map(p => p.en).join('\n\n'));
+    assert.equal(B.zh, B.parts.map(p => p.zh).join('\n\n'));
+    if (!vocal && !res.d.melody && !w.tags.some(t => t.group === 'melody')) assert.ok(!ids.includes('melody'), `${name}: 没选人声、也没测旋律，不该写旋律段`);
+    if (vocal && vocal !== 'instrumental') assert.ok(ids.includes('melody'), name);
+    assert.ok(B.en.includes(Math.round(res.d.tempo.bpm) + ' BPM'), name);
+    assert.ok(B.zh.includes(res.d.key.name), name);
+    assert.ok(B.en.includes('−' + Math.abs(res.f.lufs).toFixed(1) + ' LUFS'), name);
+    assert.ok(B.en.length > 1200, `${name}: ${B.en.length}`);
+  });
+  // 没有鼓：律动段照实说没有鼓组，不报鼓位
+  const none = prompt.write(drumless(await heard(1)));
+  const g = none.prompts.brief.parts.find(p => p.id === 'groove');
+  assert.ok(!/kick|snare|hi-hat/.test(g.en), g.en);
+});
+
+test('升华版：只在量到短板时出现，每条改动都带原曲的数字，其余和完整版一样', async () => {
+  await eachOutput((w, name) => {
+    const E = w.prompts.elevate;
+    if (!E) return;
+    assert.ok(E.en.length <= 1000, name);
+    assert.ok(E.changes.length >= 1 && E.changes.length <= 4, name);
+    assert.deepEqual(Object.keys(E).sort(), ['changes', 'en', 'zh']);
+    for (const c of E.changes) {
+      assert.ok(E.en.includes(c.en) && E.zh.includes(c.zh), `${name}: ${c.en}`);
+      assert.match(c.why, /\d/);
+      assert.ok(w.tags.some(t => t.group === 'elevate' && t.en === c.en && t.why === c.why), `${name}: ${c.en} 不在依据表里`);
+      assert.ok(!w.prompts.suno.full.includes(c.en), `${name}: ${c.en} 不该出现在完整版`);
+    }
+    const kept = w.tags.filter(t => t.group !== 'elevate' && E.en.includes(t.en)).length;
+    assert.ok(kept >= w.tags.filter(t => t.group !== 'elevate').length - E.changes.length, name);
+  });
+  const a = await heard(0);
+  // 副歌只比主歌响 1 dB：不再说“大幅抬升”，升华版要更有爆发力
+  const flat = prompt.write(variant(a, r => r.d.sections.forEach(s => { if (s.role === 'chorus') s.loud -= 6; })));
+  assert.ok(!flat.prompts.suno.full.includes('big chorus lift'), flat.prompts.suno.full);
+  const ex = flat.prompts.elevate.changes.find(c => c.en === 'explosive drop lift');
+  assert.ok(ex, JSON.stringify(flat.prompts.elevate.changes));
+  assert.match(ex.why, /只比主歌响 1\.0 dB/);
+  // 声场够宽、抬升够大、动态也够：没有可升华的地方
+  const fine = prompt.write(variant(a, r => { r.f.width = 0.2; r.d.width = { low: 0, mid: 0.2, high: 0.25 }; }));
+  assert.equal(fine.prompts.elevate, null);
+  assert.ok(!fine.tags.some(t => t.group === 'elevate'));
+});
+
+test('人声提示：没有旋律测量就是 null；有旋律时一句话说音区和唱法，男女留给用户选', async () => {
+  const a = await heard(0);
+  assert.equal(prompt.write(variant(a, r => { delete r.d.melody; })).vocalHint, null);
+  assert.equal(prompt.write(variant(a, r => { r.d.melody = { present: false }; })).vocalHint, null);
+  const mel = { present: true, lo: 55, hi: 74, median: 69, vibrato: { share: 0.5, rate: 5.6, extent: 40 }, glide: 0.4, steady: 0.1, vocalLike: 0.7 };
+  const w = prompt.write(variant(a, r => { r.d.melody = mel; }));
+  assert.equal(w.vocalHint, '主旋律 G3–D5，中位 A4，带 5.6 Hz 颤音、滑音多：像人声（男女我分不出，你来选）');
+  const synth = prompt.write(variant(a, r => { r.d.melody = Object.assign({}, mel, { vibrato: { share: 0, rate: null, extent: null }, glide: 0, steady: 0.9, vocalLike: 0.1 }); }));
+  assert.match(synth.vocalHint, /^主旋律 G3–D5，中位 A4，音高很稳：更像乐器/);
+  // 提示不替用户选人声：提示词里照样不写人声
+  assert.ok(!/vocal/i.test(w.prompts.suno.full), w.prompts.suno.full);
+});
+
+test('编曲块：每段一列、每层一行，格子是 0–1 的活跃度；鼓型块的 summary 就是正文里那句鼓位', async () => {
+  for (let i = 0; i < demo.DEMOS.length; i++) {
+    const res = await heard(i), w = prompt.write(res), b = block(w, 'arrangement'), name = demo.DEMOS[i].name;
+    assert.equal(b.title, '编曲');
+    assert.ok(b.lead && b.body.length && b.stats.length, name);
+    assert.equal(b.grid.sections.length, res.d.sections.length, name);
+    b.grid.sections.forEach((s, j) => { assert.ok(s.label, name); assert.ok(Math.abs(s.start - res.d.sections[j].start) < 0.01 && Math.abs(s.end - res.d.sections[j].end) < 0.01, name); });
+    assert.deepEqual(b.grid.rows.map(r => r.id), ['loud', 'drums', 'low', 'mid', 'high', 'perc'], name);
+    b.grid.rows.forEach(r => { assert.ok(r.zh, name); assert.equal(r.cells.length, b.grid.sections.length); r.cells.forEach(c => assert.ok(c === null || (c >= 0 && c <= 1), `${name}: ${r.id} ${c}`)); });
+    const d = block(w, 'drums');
+    assert.ok(d.summary && d.body.some(t => t.includes(d.summary)), `${name}: ${d.summary}`);
+  }
+  // 示例 A：前奏和桥段没有鼓，格子里看得出来
+  const a = block(prompt.write(await heard(0)), 'arrangement');
+  const drums = a.grid.rows.find(r => r.id === 'drums').cells;
+  assert.ok(drums[0] < drums[1] && drums[5] < drums[4], drums.join(' '));
+  assert.match(a.lead, /桥段抽掉鼓/);
+  // 没有鼓组：没有鼓那一行，鼓型块的 summary 照实说
+  const none = prompt.write(drumless(await heard(1)));
+  assert.ok(!block(none, 'arrangement').grid.rows.some(r => r.id === 'drums'));
+  assert.equal(block(none, 'drums').summary, '没有成型的鼓');
+});
+
+test('歌词框：重复的段落带编号，和段落表一致；每段的描述不超过 90 个字符', async () => {
+  const w = prompt.write(await heard(0));
+  const heads = w.prompts.lyrics.rich.split('\n').map(l => l.match(/^\[([^:\]]+)/)[1]);
+  assert.deepEqual(heads, ['Intro', 'Verse 1', 'Drop 1', 'Verse 2', 'Drop 2', 'Bridge', 'Drop 3', 'End']);
+  assert.deepEqual(w.structure.list.map(s => s.label), heads.slice(0, -1));
+  for (let i = 0; i < demo.DEMOS.length; i++) {
+    prompt.write(await heard(i)).structure.list.forEach(s => {
+      assert.ok(s.desc.length <= 90, s.desc);
+      assert.ok(typeof s.descZh === 'string', s.tag);
+    });
+  }
+  // 桥段的描述说出鼓撤掉、低频撤掉、比上一段轻多少
+  const br = w.structure.list.find(s => s.role === 'bridge');
+  assert.match(br.desc, /drums drop out/);
+  assert.match(br.desc, /pulls back \(−\d+ dB\)/);
+});
+
+test('审查修正：桥段比较、打击乐为主、长音不说压过、留白、dembow、往下走的预副歌', async () => {
+  const a = await heard(0), form = w => block(w, 'form').body.join('\n');
+  // (a) 主歌的和弦不成循环：只拿副歌比；桥段自己不成循环：不说新不新
+  const noVerse = prompt.write(variant(a, r => { r.d.sections.forEach(s => { if (s.role === 'verse') s.chordRepeats = 0; }); r.d.sections.find(s => s.role === 'bridge').chords = [['Am'], ['B♭']]; }));
+  assert.match(form(noVerse), /其中 B♭ 在副歌里没出现过/);
+  const loose = prompt.write(variant(a, r => { const s = r.d.sections.find(s => s.role === 'bridge'); s.chords = [['Am'], ['B♭']]; s.chordRepeats = 0; }));
+  assert.ok(!/没出现过|用的还是/.test(form(loose)), form(loose));
+  assert.ok(!loose.tags.some(t => /^bridge moves/.test(t.en)));
+  // (b)(c) 几乎全是打击乐的循环：曲风依据不提和弦和大小调，低频不叫贝斯线，循环那句不提和弦
+  const perc = prompt.write(variant(await heard(2), r => { r.d.texture.perc = 0.9; }));
+  assert.ok(!/和弦|小调|大调/.test(block(perc, 'genre').body.join('')), block(perc, 'genre').body.join('\n'));
+  assert.ok(!/贝斯/.test(blockText(perc, 'low')), blockText(perc, 'low'));
+  assert.match(form(perc), /鼓型、响度都在同一个状态里/);
+  // (d) 没有鼓、起音稀的长音：峰值比小也不说“压过之后整体调小”
+  const pad = prompt.write(variant(drumless(a), r => { r.f.lufs = -22; r.f.plr = 6; r.f.onsetRate = 1; }));
+  assert.ok(!/压过之后/.test(blockText(pad, 'sound')), blockText(pad, 'sound'));
+  assert.match(blockText(pad, 'sound'), /说明不了压没压/);
+  // (e) “留白多”只给起音真的稀的
+  const why = w => w.tags.filter(t => t.group === 'mood').map(t => t.why).join('\n');
+  assert.match(why(pad), /留白多/);
+  const busy = prompt.write(variant(drumless(a), r => { r.f.lufs = -22; r.f.plr = 6; r.f.onsetRate = 2.5; }));
+  assert.ok(!/留白多/.test(why(busy)), why(busy));
+  // (f) dembow 每拍也有底鼓，不说“改成四踩”
+  const dem = prompt.write(variant(a, r => r.d.sections.forEach(s => { if (s.pattern && s.pattern.fourOnFloor) s.pattern.dembow = true; })));
+  assert.ok(!/改成四踩|换成了四踩/.test(blockText(dem, 'drums') + dem.quick), blockText(dem, 'drums'));
+  assert.match(blockText(dem, 'drums'), /副歌换成 dembow/);
+  // (g) 预副歌段内往下走：照实说往下走，不说“基本持平”
+  const neg = prompt.write(variant(a, r => { Object.assign(r.d.sections[3], { role: 'pre', slope: -3 }); }));
+  assert.match(form(neg), /段内响度反而往下走了 3\.0 dB/);
+  assert.ok(!/基本持平|一路抬/.test(form(neg)), form(neg));
 });

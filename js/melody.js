@@ -182,7 +182,7 @@
 
     var pkF = new Float32Array(nFr * KPK), pkA = new Float32Array(nFr * KPK), pkN = new Uint8Array(nFr);
     var spB = new Float32Array(nFr * NSP), spS = new Float32Array(nFr * NSP), spN = new Uint8Array(nFr);
-    var pitched = new Float32Array(nFr), level = new Float32Array(nFr);
+    var pitched = new Float32Array(nFr), level = new Float32Array(nFr), sumAll = new Float32Array(nFr);
     var topF = new Float64Array(KPK), topA = new Float64Array(KPK);
     var spTb = new Float64Array(NSP), spTs = new Float64Array(NSP);
     var gmax = 0;
@@ -245,9 +245,10 @@
       for (t = 0; t < ns; t++) { spB[fr * NSP + t] = spTb[t]; spS[fr * NSP + t] = spTs[t]; }
       // 有调性程度：最高显著度 / 全部峰幅度之和。单个谐波音接近 0.5–1，噪声很低
       pitched[fr] = sumA > 0 ? smax / sumA : 0;
+      sumAll[fr] = sumA;
       if ((fr & 1023) === 1023) { if (onProgress) onProgress(0.75 * fr / nFr); await tick(); }
     }
-    return { nFr: nFr, fps: esr / HOP, t0: N / 2 / esr, binHz: binHz, pkF: pkF, pkA: pkA, pkN: pkN, spB: spB, spS: spS, spN: spN, pitched: pitched, level: level, gmax: gmax };
+    return { nFr: nFr, fps: esr / HOP, t0: N / 2 / esr, binHz: binHz, pkF: pkF, pkA: pkA, pkN: pkN, spB: spB, spS: spS, spN: spN, pitched: pitched, level: level, sumAll: sumAll, gmax: gmax };
   }
 
   // ---------- 第二步：显著度峰连成音高轮廓 ----------
@@ -286,8 +287,7 @@
           if (c.ext) continue;
           if (!plus && c.minus >= MINUS) continue;
           var d = Math.abs(c.pitch[c.pitch.length - 1] - b);
-          // 跨过空帧时按空了几帧放宽
-          if (d < bd * Math.max(1, (fr - c.last) * 0.75)) { bd = d; best = c; }
+          if (d < bd) { bd = d; best = c; }
         }
         if (best) {
           // 补上中间的空帧（线性插值、显著度记 0）
@@ -313,6 +313,18 @@
       var rd = 0;
       for (i = 1; i < L; i++) rd += Math.abs(c.pitch[i] - c.pitch[i - 1]);
       c.rough = L > 1 ? rd / (L - 1) * 10 : 0;
+      // 局部起伏：音高减去 0.25 s 滑动平均后的均方根（音分）。颤音、人声的抖动在这里；音和音之间的移动不算
+      var hw = Math.round(0.125 * fps), cum = new Float64Array(L + 1), dv = 0;
+      for (i = 0; i < L; i++) cum[i + 1] = cum[i] + c.pitch[i];
+      for (i = 0; i < L; i++) {
+        var a0 = Math.max(0, i - hw), a1 = Math.min(L, i + hw + 1), ma = (cum[a1] - cum[a0]) / (a1 - a0);
+        dv += (c.pitch[i] - ma) * (c.pitch[i] - ma);
+      }
+      c.dev = Math.sqrt(dv / L) * 10;
+      // 自身的“有调性”程度：这条轮廓的显著度占该帧全部频谱峰幅度的比例（噪声、镲片里随机连起来的峰很低）
+      var pt = 0, pn = 0;
+      for (i = 0; i < L; i++) if (c.sal[i] > 0 && SA.sumAll[c.start + i] > 0) { pt += c.sal[i] / SA.sumAll[c.start + i]; pn++; }
+      c.pit = pn ? pt / pn : 0;
       c.end = c.start + L - 1;
       c.total = ss; c.mean = sn ? ss / sn : 0; c.pmean = pm; c.pstd = Math.sqrt(pv / L);
       c.vib = L >= 0.3 * fps ? vibratoOf(c.pitch.map(function (x) { return x * 10; }), fps).ok : false;
@@ -363,8 +375,12 @@
     if (v <= 1e-9) return { ok: false, rate: 0, extent: 0, share: 0 };
     var bestP = 0, bestF = 0;
     for (var f = 3.5; f <= 9.001; f += 0.1) {
-      var w = 2 * Math.PI * f / fps, re = 0, im = 0;
-      for (i = 0; i < L; i++) { re += x[i] * Math.cos(w * i); im -= x[i] * Math.sin(w * i); }
+      // 逐点旋转代替逐点三角函数
+      var w = 2 * Math.PI * f / fps, cw = Math.cos(w), sw = Math.sin(w), c = 1, sn = 0, re = 0, im = 0;
+      for (i = 0; i < L; i++) {
+        re += x[i] * c; im -= x[i] * sn;
+        var c2 = c * cw - sn * sw; sn = sn * cw + c * sw; c = c2;
+      }
       var p = re * re + im * im;
       if (p > bestP) { bestP = p; bestF = f; }
     }
@@ -377,19 +393,20 @@
 
   /**
    * 轮廓的选择分：平均显著度（不按总显著度：长时间铺着的和弦、低音会压过一个个短音符的旋律），
-   * 短于 0.25 s 的按长度开方打折；再按音高每高一个八度 ×√2（“高声部优势”：几个声部差不多响时，耳朵把最高的那个听成旋律）
+   * 短于 0.15 s 的按长度开方打折；再按音高每高一个八度 ×1.27（到 C7 为止；“高声部优势”：几个声部差不多响时，耳朵把最高的那个听成旋律）；
+   * 音高有起伏（滑音、颤音、换气）的加分，长时间纹丝不动的（铺底和弦的一个声部）减分，C3 以下逐步减分
    */
-  var ENV = typeof process !== 'undefined' && process.env ? process.env : {};
-  var TILT = +(ENV.MEL_TILT || 0.35), TILT_TOP = 660;
-  var VARB = +(ENV.MEL_VARB || 0.8), SUST = +(ENV.MEL_SUST || 0.6), LOWP = +(ENV.MEL_LOWP || 1);
+  var TILT = 0.35, TILT_TOP = 660;
+  var VARB = 0.8, SUST = 0.6;
   function scoreOf(c, fps) {
-    var sdC = c.pstd * 10, len = c.pitch.length / fps;
-    var vb = 1 + VARB * clamp((sdC - 3) / 12, 0, 1) + (c.vib ? 0.3 * VARB : 0);
+    var len = c.pitch.length / fps;
+    // 音高有“活气”（颤音、抖动）的轮廓加分：人声优势（耳朵先把人声当旋律）
+    var vb = 1 + VARB * clamp((c.dev - 2) / 10, 0, 1) + (c.vib ? 0.3 * VARB : 0);
     // 很长、音高纹丝不动的音：铺底、持续和弦、长音吉他，多半是伴奏
-    var sus = len >= 1.5 && sdC < 4 ? SUST : 1;
+    var sus = len >= 1.5 && c.dev < 3 ? SUST : 1;
     // 低音区：C3 以下逐渐压低，到 C2 只剩一半（低音线不当旋律）
-    var midi = 33 + c.pmean / 10, low = LOWP ? clamp(1 - 0.5 * (48 - midi) / 12, 0.5, 1) : 1;
-    return c.mean * Math.sqrt(Math.min(1, len / 0.25)) * Math.pow(2, TILT * (Math.min(c.pmean, TILT_TOP) - 360) / 120) * vb * sus * low;
+    var midi = 33 + c.pmean / 10, low = clamp(1 - 0.5 * (48 - midi) / 12, 0.5, 1);
+    return c.mean * Math.sqrt(Math.min(1, len / LREF)) * Math.pow(2, TILT * (Math.min(c.pmean, TILT_TOP) - 360) / 120) * vb * sus * low;
   }
 
   /** 逐帧取分最高的轮廓；再把胜出的音高做 5 秒滑动平均，得到“旋律大致在哪个音区”的参考线 */
@@ -424,27 +441,53 @@
   }
 
   /**
-   * 一对相差八度、时间重叠的轮廓，删哪个：看低的那个在重叠帧里奇次谐波（3、5、7 次）和偶次谐波（2、4、6、8 次）的平均强度。
-   * 基频不算（等响度加权把低音的基频压得很低）。真实的乐音频谱包络是平滑的，奇偶差不多（比值≈1）：
-   * 高的那个只是它的偶次谐波凑出来的影子，删高的；奇次明显弱（< 0.45）：偶次谐波上另有一个独立的、更响的音
-   * （低八度只是它的“次谐波影子”，或者是被盖住的伴奏），删低的
+   * 一对音高比是 k 倍（k = 2 八度、3 十二度、4 两个八度、5、6）、时间重叠、一起移动的轮廓，删哪个。
+   * 高的那个的谐波（k·f、2k·f……）全落在低的那个的谐波上，谐波求和会在 k·f 上凑出一个“影子”。
+   * 看低的那个在重叠帧里：不是 k 的倍数的谐波（八度时就是 3、5、7 次）和 k 的倍数的谐波（2、4、6、8 次）平均有多强。
+   * 基频不算（等响度加权把低音的基频压得很低）。真实乐音的频谱包络是平滑的，两组差不多（比值≈1）：高的是影子，删高的；
+   * 非倍数那组明显弱（< 0.45）：倍数位置上另有一个独立的、更响的音（低的只是它的“次谐波影子”，或被盖住的伴奏），删低的
    */
-  function octaveLoser(lo, hi, SA) {
-    var o0 = Math.max(lo.start, hi.start), o1 = Math.min(lo.end, hi.end), odd = 0, even = 0, nOdd = 0, nEven = 0;
+  function ghostLoser(lo, hi, k, SA) {
+    var o0 = Math.max(lo.start, hi.start), o1 = Math.min(lo.end, hi.end), acc = new Float64Array(9), slots = new Float64Array(9);
     for (var fr = o0; fr <= o1; fr++) {
       var f0 = FMIN * Math.pow(2, lo.pitch[fr - lo.start] / 120), base = fr * KPK, n = SA.pkN[fr];
       for (var t = 0; t < n; t++) {
         var f = SA.pkF[base + t], h = Math.round(f / f0);
         if (h < 2 || h > 8 || Math.abs(1200 * Math.log2(f / (h * f0))) > 40) continue;
-        if (h & 1) odd += SA.pkA[base + t]; else even += SA.pkA[base + t];
+        acc[h] += SA.pkA[base + t];
       }
-      // 带内有几个奇 / 偶次谐波位置（分母）
-      for (var hh = 2; hh <= 8; hh++) if (hh * f0 < PEAK_HI) { if (hh & 1) nOdd++; else nEven++; }
+      for (var hh = 2; hh <= 8; hh++) if (hh * f0 < PEAK_HI) slots[hh]++;
     }
-    if (!nOdd || !nEven) return hi;
-    var ratio = (odd / nOdd) / (even / nEven + 1e-12);
-    return ratio < 0.45 ? lo : hi;
+    if (k === 2) {
+      var other = 0, mult = 0, nO = 0, nM = 0;
+      for (var h = 2; h <= 8; h++) { if (h & 1) { other += acc[h]; nO += slots[h]; } else { mult += acc[h]; nM += slots[h]; } }
+      if (!nO || !nM || mult <= 0) return hi;
+      return (other / nO) / (mult / nM) >= 0.45 ? hi : lo;
+    }
+    // k ≥ 3：第 k 次谐波要是比左右两个邻居（k−1、k+1 次）的平均高出 2.5 倍以上，就是另有一个独立的音恰好落在这里
+    // （低音的 5 次谐波上正好是旋律音，这种协和音程很常见），两个都留；否则高的只是低的一个被共振峰抬起来的谐波，删高的
+    // 还要“同步起伏”：谐波跟着基频一起颤、一起抖（去掉 0.25 s 滑动平均后的音高起伏相关 ≥ 0.7，且确实有起伏）。
+    // 两个音高纹丝不动的独立音（合成器、钢琴）不满足这一条，就不当影子删
+    if (!slots[k] || !slots[k - 1] || !comodulated(lo, hi, o0, o1)) return null;
+    var nb = slots[k + 1] ? 0.5 * (acc[k - 1] / slots[k - 1] + acc[k + 1] / slots[k + 1]) : acc[k - 1] / slots[k - 1];
+    return acc[k] / slots[k] <= 2.5 * nb && nb > 0 ? hi : null;
   }
+  function comodulated(a, b, o0, o1) {
+    var L = o1 - o0 + 1;
+    if (L < 12) return false;
+    var hw = 10, ca = new Float64Array(L + 1), cb = new Float64Array(L + 1), i;
+    for (i = 0; i < L; i++) { ca[i + 1] = ca[i] + a.pitch[o0 + i - a.start]; cb[i + 1] = cb[i] + b.pitch[o0 + i - b.start]; }
+    var sxy = 0, sxx = 0, syy = 0;
+    for (i = 0; i < L; i++) {
+      var u = Math.max(0, i - hw), v = Math.min(L, i + hw + 1);
+      var x = a.pitch[o0 + i - a.start] - (ca[v] - ca[u]) / (v - u), y = b.pitch[o0 + i - b.start] - (cb[v] - cb[u]) / (v - u);
+      sxy += x * y; sxx += x * x; syy += y * y;
+    }
+    // 起伏至少 3 音分（网格单位是 10 音分）
+    if (Math.sqrt(sxx / L) < 0.3 || Math.sqrt(syy / L) < 0.3) return false;
+    return sxy / Math.sqrt(sxx * syy) >= 0.7;
+  }
+  var GHOST = [[2, 120], [3, 190.2], [4, 240], [5, 278.6], [6, 310.2]];
 
   /**
    * 突出程度：这条轮廓在它存在的每一帧里，比同时在场的“别的声部”（音高差 1.5 个半音以上、又不是八度关系的轮廓）
@@ -465,8 +508,10 @@
         for (var b = 0; b < list.length; b++) {
           if (a === b) continue;
           var cb = cs[list[b]], d = Math.abs(cb.pitch[fr - cb.start] - pa);
-          if (d < 15 || Math.abs(d - 120) < 5 || Math.abs(d - 240) < 5 || Math.abs(d - 190) < 5) continue;
-          if (cb.score > comp) comp = cb.score;
+          if (d < 15) continue;
+          // 八度 / 两个八度 / 十二度关系的对手只算一半：谐波求和让它们彼此“借”了一部分显著度
+          var sc = Math.abs(d - 120) < 5 || Math.abs(d - 240) < 5 || Math.abs(d - 190) < 5 ? OCTW * cb.score : cb.score;
+          if (sc > comp) comp = sc;
         }
         ratios[list[a]].push(comp > 0 ? ca.score / comp : 10);
       }
@@ -474,7 +519,7 @@
     cs.forEach(function (c, ci) { c.pred = ratios[ci].length ? median(ratios[ci]) : 10; });
   }
 
-  var PRED = 1.5;
+  var PRED = 1.3, OCTW = 0.5, LREF = 0.15, LOCF = 0.35;
   function selectMelody(cs, nFr, fps, SA) {
     if (!cs.length) return { cs: [], owner: new Int32Array(nFr).fill(-1) };
     cs.forEach(function (c) { c.score = scoreOf(c, fps); });
@@ -482,8 +527,9 @@
     var w0 = winners(cs, nFr, fps).owner, ws = [];
     for (var f = 0; f < nFr; f += 2) if (w0[f] >= 0) ws.push(cs[w0[f]].mean);
     var level = percentile(ws, 0.75);
-    var keep = cs.filter(function (c) { return c.mean >= 0.1 * level; });
-    // 2. 八度重影
+    // 噪声、镲片里随机连起来的峰：自身有调性程度 < 0.065（白噪声≈0.05，真实旋律的 10 分位≈0.08 以上）
+    var keep = cs.filter(function (c) { return c.mean >= 0.1 * level && c.pit >= PIT_MIN; });
+    // 2. 谐波重影（八度、十二度、两个八度，以及 5、6 倍：低沉人声被共振峰抬起来的单个谐波）
     keep.sort(function (a, b) { return a.start - b.start; });
     var drop = new Set();
     for (var i = 0; i < keep.length; i++) {
@@ -494,19 +540,39 @@
         if (o1 - o0 + 1 < 0.5 * Math.min(a.pitch.length, b.pitch.length)) continue;
         var dsum = 0;
         for (var t = o0; t <= o1; t++) dsum += a.pitch[t - a.start] - b.pitch[t - b.start];
-        var dm = dsum / (o1 - o0 + 1);
-        if (Math.abs(Math.abs(dm) - 120) > 5) continue;
-        drop.add(dm < 0 ? octaveLoser(a, b, SA) : octaveLoser(b, a, SA));
+        var dm = dsum / (o1 - o0 + 1), adm = Math.abs(dm);
+        for (var g = 0; g < GHOST.length; g++) {
+          if (Math.abs(adm - GHOST[g][1]) > 5) continue;
+          var lo = dm < 0 ? a : b, hi = dm < 0 ? b : a, loser = ghostLoser(lo, hi, GHOST[g][0], SA);
+          // 影子总是贴着真音出现的：输的那条大半都在重叠里才删；它远远长出重叠部分，说明是另一个独立的声部
+          if (loser && o1 - o0 + 1 >= 0.5 * loser.pitch.length) drop.add(loser);
+          break;
+        }
       }
     }
     keep = keep.filter(function (c) { return !drop.has(c); });
     // 3. 有声判定：要比同时在场的别的声部突出（带颤音的放宽）
     predominance(keep, nFr);
-    keep = keep.filter(function (c) { return c.pred >= PRED || (c.vib && c.pred >= 1.1); });
+    keep = keep.filter(function (c) {
+      var sustained = c.pitch.length / fps >= 1.5 && c.dev < 3;
+      if (sustained && c.pred < 2.5) return false; // 长而纹丝不动、又不够突出：铺底 / 持续和弦
+      return c.pred >= PRED || (c.vib && c.pred >= 1.1);
+    });
     // 4. 离旋律参考线（胜出音高的 5 秒滑动平均）一个八度以外的轮廓不要，迭代两次
     for (var it = 0; it < 2 && keep.length; it++) {
       var P = winners(keep, nFr, fps).P;
       keep = keep.filter(function (c) { return distTo(c, P) <= 120; });
+    }
+    // 5. 比附近（前后 6 秒）旋律的平均显著度低 9 dB 以上的不要：多半是主旋律换气、休止时露出来的伴奏声部。
+    // 用局部而不是全曲的响度，安静的主歌不会因为副歌响而整段被删
+    if (LOCF > 0 && keep.length) {
+      var ow = winners(keep, nFr, fps).owner, half = Math.round(6 * fps);
+      var cn = new Float64Array(nFr + 1), cd = new Float64Array(nFr + 1);
+      for (f = 0; f < nFr; f++) { var o = ow[f]; cn[f + 1] = cn[f] + (o >= 0 ? keep[o].mean : 0); cd[f + 1] = cd[f] + (o >= 0 ? 1 : 0); }
+      keep = keep.filter(function (c) {
+        var a = Math.max(0, c.start - half), b = Math.min(nFr, c.end + 1 + half), dd = cd[b] - cd[a];
+        return !(dd > 0) || c.mean >= LOCF * (cn[b] - cn[a]) / dd;
+      });
     }
     return { cs: keep, owner: winners(keep, nFr, fps).owner };
   }
@@ -539,7 +605,7 @@
       vibrato: { share: 0, rate: null, extent: null }, glide: 0, steady: 0,
       scale: null, contour: 'flat', repeat: 0,
       vocalLike: 0, vocalWhy: { vibrato: 0, glide: 0, phrase: 0, register: 0 },
-      peak: null, sections: secs, confidence: 0
+      peak: null, sections: secs, confidence: 0, pitched: 0
     };
   }
 
@@ -672,15 +738,40 @@
       sd = vals.length ? Math.sqrt(sd / vals.length) * 100 : 0;
       return { fa: nt.fa, fb: nt.fb, ia: a, ib: b, t0: tAt(nt.fa) - 0.5 / fps, t1: tAt(nt.fb) + 0.5 / fps, midi: midi, cents: Math.round((med - midi) * 100), sd: sd };
     });
-    // 起点补偿：93 ms 的窗在音头之前就“听到”了新音，起点整体偏早；用示例校准过的固定偏移
-    notes.forEach(function (nt) { nt.t0 += ONSET_BIAS; if (nt.t1 < nt.t0 + 0.02) nt.t1 = nt.t0 + 0.02; });
+    // 起点：在三首示例的已知音符上量过，检出的起点比真实音头中位只晚 4–11 ms，不做补偿。
+    // 有没有真正的“音头”：这个音高上的能量在起点之后明显比之前高（≥ 1.5 倍）。
+    // 伴奏里本来就在响的音在主旋律休止时被接上，起点不是真音头，不拿来算节奏位置
+    // 音头时刻取音符开头 150 ms 内能量跳得最猛的那一帧（伴奏接上来的音，真正的主旋律音头常在稍后）
+    notes.forEach(function (nt) {
+      var a = attackOf(SA, nt.fa, nt.fb, nt.midi + nt.cents / 100);
+      nt.att = a.rise >= 1.5; nt.ta = tAt(a.fr) - 0.5 / fps;
+    });
+    // 滑音经过的中间音：很短（≤ 120 ms）、前后都连着、音高夹在两边之间、自己又没有音头的，并进后一个音
+    for (i = notes.length - 2; i >= 1; i--) {
+      var pa = notes[i - 1], pn = notes[i], pb = notes[i + 1];
+      if (pn.att || pn.t1 - pn.t0 > 0.12 || pn.fa - pa.fb > 1 || pb.fa - pn.fb > 1) continue;
+      if (!(pn.midi > Math.min(pa.midi, pb.midi) && pn.midi < Math.max(pa.midi, pb.midi))) continue;
+      pb.fa = pn.fa; pb.t0 = pn.t0; pb.ta = pn.ta;
+      notes.splice(i, 1);
+    }
 
+    if (DEBUG) DEBUG.notes = notes;
     var vCount = 0;
     for (i = 0; i < nFr; i++) vCount += voiced[i];
     var voicedSec = vCount / fps;
     var res = emptyMelody(secs.length);
     res.voiced = r3(clamp(voicedSec / Math.max(duration, 1e-6), 0, 1));
-    if (notes.length < 3) return res;
+    function outNotes() { return notes.map(function (n) { return { t0: r3(n.t0), t1: r3(n.t1), midi: n.midi, cents: n.cents }; }); }
+    if (notes.length < 3) {
+      // 不到三个音：只是一两个长音（或一段持续音），谈不上旋律线；音还是如实给出
+      res.notes = outNotes();
+      if (notes.length) {
+        res.lo = res.min = Math.min.apply(null, notes.map(function (n) { return n.midi; }));
+        res.hi = res.max = Math.max.apply(null, notes.map(function (n) { return n.midi; }));
+        res.median = notes[0].midi; res.span = res.hi - res.lo;
+      }
+      return res;
+    }
 
     // 音域
     var items = notes.map(function (n) { return { v: n.midi, w: n.t1 - n.t0 }; });
@@ -718,11 +809,12 @@
     res.bigLeap = ivs.length ? Math.round(percentile(ivs, 0.95)) : 0;
     res.density = r2(notes.length / Math.max(voicedSec, 1e-6));
 
-    // 和拍子网格的关系
-    var rh = rhythmOf(notes, ctx);
+    // 和拍子网格的关系：只看起点能定准的音——有真音头、又不是滑进来的（滑音的“起点”前后差半个十六分音符）
+    res.glide = r3(glideOf(notes, pitch, voiced, fps));
+    var rh = rhythmOf(notes.filter(function (n) { return n.att && !n.gl; }), ctx);
     res.offbeat = rh.offbeat; res.anticip = rh.anticip;
 
-    // 颤音 / 稳定 / 滑音
+    // 颤音 / 稳定
     var longN = notes.filter(function (n) { return n.t1 - n.t0 >= 0.3; });
     var vibN = [], steadyN = 0;
     longN.forEach(function (n) {
@@ -738,7 +830,6 @@
       extent: vibN.length ? Math.round(median(vibN.map(function (v) { return v.extent; }))) : null
     };
     res.steady = longN.length ? r3(steadyN / longN.length) : 0;
-    res.glide = r3(glideOf(notes, pitch, voiced, fps));
 
     // 音阶
     res.scale = scaleOf(notes, ctx.key);
@@ -775,29 +866,55 @@
       };
     });
 
-    // 像不像人声
-    var why = vocalWhy(res, phrases, plens);
-    res.vocalWhy = why;
-    res.vocalLike = r3(0.35 * why.vibrato + 0.3 * why.glide + 0.15 * why.phrase + 0.2 * why.register);
-
-    // 置信度与“有没有旋律线”：有声时长、音符数、音高种类、帧的“有调性”程度
+    // 置信度与“有没有旋律线”：有声时长占比和有调性程度（旋律帧的显著度占全部频谱峰的比例，中位数）。
+    // 两项都低的是鼓为主、没有清楚旋律的曲子（实测语料里 techno / dnb / house / metal 的置信度 0.01–0.2，带旋律的 0.6 以上）
     var pv = [];
     for (i = 0; i < nFr; i++) if (voiced[i]) pv.push(SA.pitched[i]);
     var pitchedMed = pv.length ? median(pv) : 0;
     var distinct = {};
     notes.forEach(function (n) { if (n.t1 - n.t0 >= 0.1) distinct[n.midi] = 1; });
     var nDistinct = Object.keys(distinct).length;
-    res.confidence = r3(clamp(Math.min(res.voiced / 0.4, 1) * Math.min(pitchedMed / 0.3, 1) * Math.min(nDistinct / 5, 1), 0, 1));
     res.pitched = r3(pitchedMed);
-    res.present = res.voiced >= 0.2 && notes.length >= Math.max(8, 0.1 * duration) && nDistinct >= 3 && pitchedMed >= PITCHED_MIN;
+    res.confidence = r3(clamp((res.voiced - 0.3) / 0.3, 0, 1) * clamp((pitchedMed - 0.06) / 0.12, 0, 1) * clamp(nDistinct / 5, 0, 1));
+    res.present = res.confidence >= 0.3 && notes.length >= Math.max(8, 0.05 * duration);
 
-    res.notes = notes.map(function (n) { return { t0: r3(n.t0), t1: r3(n.t1), midi: n.midi, cents: n.cents }; });
+    // 像不像人声：四项依据照实给出；总分再乘上“确实有一条旋律线”的把握（鼓为主的曲子里零碎的高频轮廓也会抖、也会滑）
+    var why = vocalWhy(res, phrases, plens);
+    res.vocalWhy = why;
+    res.vocalLike = r3((0.35 * why.vibrato + 0.3 * why.glide + 0.15 * why.phrase + 0.2 * why.register) * clamp(res.confidence / 0.6, 0, 1));
+    res.notes = outNotes();
     return res;
   }
 
   var DEBUG = null;
-  var ONSET_BIAS = 0.0;     // 校准后再定
-  var PITCHED_MIN = 0.15;   // 校准后再定
+  var PIT_MIN = 0.065;
+
+  /** 某一帧里、某个音高（MIDI 小数）的前 6 个谐波上的频谱峰幅度之和 */
+  function pitchEnergy(SA, fr, m) {
+    if (fr < 0 || fr >= SA.nFr) return 0;
+    var f0 = 440 * Math.pow(2, (m - 69) / 12), base = fr * KPK, acc = 0;
+    for (var t = 0; t < SA.pkN[fr]; t++) {
+      var f = SA.pkF[base + t], h = Math.round(f / f0);
+      if (h < 1 || h > 6) continue;
+      if (Math.abs(1200 * Math.log2(f / (h * f0))) > 50) continue;
+      acc += SA.pkA[base + t] * Math.pow(ALPHA, h - 1);
+    }
+    return acc;
+  }
+  /** 在 [fa−2, fa+12] 里找能量跳得最猛的一帧：之后（+2..+8 帧的中位）比之前（−8..−3 帧的最大）高多少倍 */
+  function attackOf(SA, fa, fb, m) {
+    var c0 = fa - 2, c1 = Math.max(c0, Math.min(fb - 4, fa + 12)), e0 = c0 - 8, n = c1 + 8 - e0 + 1;
+    var E = new Float64Array(n), k, best = 0, bestFr = fa, tmp = new Float64Array(7);
+    for (k = 0; k < n; k++) E[k] = pitchEnergy(SA, e0 + k, m);
+    for (var c = c0; c <= c1; c++) {
+      var before = 0;
+      for (k = c - 8; k <= c - 3; k++) if (E[k - e0] > before) before = E[k - e0];
+      for (k = 0; k < 7; k++) tmp[k] = E[c + 2 + k - e0];
+      var r = medianOf(tmp, 7) / (before + 1e-9);
+      if (r > best) { best = r; bestFr = c; }
+    }
+    return { rise: best, fr: bestFr };
+  }
 
   function medianOf(buf, n) {
     var a = Array.prototype.slice.call(buf, 0, n).sort(function (x, y) { return x - y; }), h = n >> 1;
@@ -820,7 +937,7 @@
     if (!(fin(ctx.bpm, 0) > 0) || beats.length < 8) return { offbeat: null, anticip: null };
     var off = 0, ant = 0, n = 0, bi = 0;
     notes.forEach(function (nt) {
-      var t = nt.t0;
+      var t = nt.ta !== undefined ? nt.ta : nt.t0;
       while (bi + 1 < beats.length && beats[bi + 1] <= t) bi++;
       if (t < beats[0] || bi + 1 >= beats.length) return;
       var b0 = beats[bi], b1 = beats[bi + 1], len = b1 - b0;
@@ -852,7 +969,7 @@
         if (k > f0 && Math.abs(pitch[k] - pitch[k - 1]) > 0.8) { cont = false; break; }
         if (pitch[k] > mid0 && pitch[k] < mid1) inMid++;
       }
-      if (cont && inMid >= 2) glides++;
+      if (cont && inMid >= 2) { glides++; b.gl = true; }
     }
     return trans ? glides / trans : 0;
   }
