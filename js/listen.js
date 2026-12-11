@@ -589,7 +589,7 @@
       var ts = gridTimes(beats, bar.i0, meter, sw);
       ['kick', 'snare', 'hat'].forEach(function (k) { raw[k].push(ts.map(function (t) { return maxNear(A[k], A, t, 2); })); });
     });
-    // 每一路按它自己的 95 分位归一，让三路可以放在一张图上比（归一之前的 95 分位留在 level 里，判断有没有鼓组用）
+    // 每一路按它自己的 95 分位归一，让三路可以放在一张图上比
     var scale = {};
     ['kick', 'snare', 'hat'].forEach(function (k) {
       var all = [];
@@ -600,16 +600,16 @@
     // 小节的鼓量：三路的平均，再和全曲比
     var act = bars.map(function (_, i) { return (mean(raw.kick[i]) + mean(raw.snare[i]) + mean(raw.hat[i])) / 3; });
     var ref = percentile(act, 0.8) || 1;
-    return { steps: steps, rows: raw, activity: act.map(function (a) { return a / ref; }), level: scale };
+    return { steps: steps, rows: raw, activity: act.map(function (a) { return a / ref; }) };
   }
 
   /**
    * 有没有鼓组：镲片、军鼓、拍手都是宽带噪声，6 kHz 以上一定有起音。
-   * 踩镲这一路的绝对量连全频段起音的十分之一都不到（真实的鼓 0.4–0.9，钢琴 0.03 以下），
-   * 底鼓、军鼓那两路里的起音就是琴、贝斯的音头，按各自的 95 分位一归一就会冒充成鼓型
+   * 踩镲这一路最响的那 1% 帧还不到全频段起音 95 分位的三成（真实的鼓 0.9–2.5，独奏钢琴 0.12 以下），就是没有鼓组：
+   * 底鼓、军鼓那两路里的起音只是琴、贝斯的音头，按各自的 95 分位一归一就会冒充成鼓型
    */
-  function hasKit(G, onsetRef) {
-    return G.level.hat >= 0.1 * onsetRef;
+  function hasKit(A, onsetRef) {
+    return percentile(A.hat, 0.99) >= 0.3 * onsetRef;
   }
 
   /** 若干小节的平均鼓型，以及从中读出的特征 */
@@ -1097,7 +1097,7 @@
         for (var pi = pre.phase; pi + 4 < beats.length; pi += 4) preBars.push({ i0: pi, t0: beats[pi], t1: beats[pi + 4] });
         var G0 = drumGrid(preBars, beats, 4, A), act0 = [];
         G0.activity.forEach(function (a, i) { if (a >= 0.35) act0.push(i); });
-        var p0 = act0.length >= 8 && hasKit(G0, onsetRef) ? patternOf(G0, act0) : null;
+        var p0 = act0.length >= 8 && hasKit(A, onsetRef) ? patternOf(G0, act0) : null;
         if (p0 && p0.halfTime && (p0.hatDiv === 4 || p0.hatDiv === 8) && bpm / 2 >= 55) {
           beats = beats.filter(function (_, i) { return mod(i - pre.phase, 2) === 0; });
           bpm = bpm / 2; halved = true;
@@ -1122,7 +1122,7 @@
     var seventh = seventhColor(seq, db0.tc);
 
     // 鼓型（逐小节），以及每小节用于分段的特征
-    var G = drumGrid(bars, beats, meter, A), kit = hasTempo && hasKit(G, onsetRef);
+    var G = drumGrid(bars, beats, meter, A), kit = hasTempo && hasKit(A, onsetRef);
 
     // 摇摆：只在有鼓的小节里看。先在平直的网格上量出来；摇得明显（56% 起反拍就跑出 ±2 帧的读数窗口），
     // 就把反拍的格子挪到摇摆的位置上重新读一遍鼓型，免得摇摆的踩镲和底鼓从图上消失
