@@ -567,20 +567,26 @@
 
   // ---------- 鼓型 ----------
 
-  /** 一小节里 4×拍数 个十六分位置的时间 */
-  function gridTimes(beats, i0, meter) {
+  /**
+   * 一小节里 4×拍数 个十六分位置的时间。
+   * sw：量出来的摇摆。八分摇摆把 & 拖到 ratio 处（e、a 跟着落在两边的正中）；十六分摇摆把每半拍里的 e、a 往后拖
+   */
+  function gridTimes(beats, i0, meter, sw) {
+    var pos = [0, 0.25, 0.5, 0.75];
+    if (sw && sw.level === 16) pos = [0, sw.ratio / 2, 0.5, 0.5 + sw.ratio / 2];
+    else if (sw) pos = [0, sw.ratio / 2, sw.ratio, sw.ratio + (1 - sw.ratio) / 2];
     var out = [];
     for (var j = 0; j < meter; j++) {
       var a = beats[i0 + j], b = beats[i0 + j + 1];
-      for (var q = 0; q < 4; q++) out.push(a + (b - a) * q / 4);
+      for (var q = 0; q < 4; q++) out.push(a + (b - a) * pos[q]);
     }
     return out;
   }
 
-  function drumGrid(bars, beats, meter, A) {
+  function drumGrid(bars, beats, meter, A, sw) {
     var steps = meter * 4, raw = { kick: [], snare: [], hat: [] };
     bars.forEach(function (bar) {
-      var ts = gridTimes(beats, bar.i0, meter);
+      var ts = gridTimes(beats, bar.i0, meter, sw);
       ['kick', 'snare', 'hat'].forEach(function (k) { raw[k].push(ts.map(function (t) { return maxNear(A[k], A, t, 2); })); });
     });
     // 每一路按它自己的 95 分位归一，让三路可以放在一张图上比
@@ -710,7 +716,11 @@
 
   // ---------- 侧链泵感 ----------
 
-  /** 中频（300 Hz–3 kHz）能量在一拍里的形状：拍头之后先凹下去、拍尾再回来，就是被底鼓压的 */
+  /**
+   * 持续音（铺底 / 和弦，200 Hz–10.5 kHz 里去掉瞬态的那部分）在一拍里的形状：
+   * 拍头之后马上凹下去、拍尾再回来，就是被底鼓压的。
+   * 只看持续音：军鼓、踩镲、沙锤落在拍子后半，会把“拍尾”抬高，冒充出一个凹陷来
+   */
   function pumpOf(beats, kickBeat, A) {
     var B = 24, prof = new Float64Array(B), cnt = new Float64Array(B), used = 0;
     for (var i = 0; i + 1 < beats.length; i++) {
@@ -718,16 +728,21 @@
       var ta = beats[i], tb = beats[i + 1], fa = Math.ceil(frameOf(A, ta)), fb = Math.ceil(frameOf(A, tb));
       for (var f = Math.max(0, fa); f < Math.min(A.n, fb); f++) {
         var pos = ((f / A.fps + A.t0) - ta) / (tb - ta), bin = clamp(Math.floor(pos * B), 0, B - 1);
-        prof[bin] += db(A.pad[f]); cnt[bin]++;
+        prof[bin] += db(A.harmE[f]); cnt[bin]++;
       }
       used++;
     }
     if (used < 16) return null;
-    var pr = [];
-    for (var b = 0; b < B; b++) pr.push(cnt[b] ? prof[b] / cnt[b] : 0);
+    var raw = [];
+    for (var b = 0; b < B; b++) raw.push(cnt[b] ? prof[b] / cnt[b] : 0);
+    // 1-2-1 平滑（一拍首尾相接），免得单个格子的抖动被“取最小值”放大成凹陷
+    var pr = raw.map(function (_, j) { return (raw[mod(j - 1, B)] + 2 * raw[j] + raw[(j + 1) % B]) / 4; });
     var early = Math.min.apply(null, pr.slice(1, Math.round(0.4 * B))), late = mean(pr.slice(Math.round(0.6 * B), Math.round(0.95 * B)));
-    var dip = pr.indexOf(early);
-    return { db: late - early, dipAt: dip / B, profile: pr.map(function (v) { return Math.round((v - Math.max.apply(null, pr)) * 10) / 10; }) };
+    var dip = pr.indexOf(early), top = Math.max.apply(null, pr);
+    var out = { db: late - early, dipAt: dip / B, profile: pr.map(function (v) { return Math.round((v - top) * 10) / 10; }) };
+    // 侧链的形状：拍头之后很快压到最低（前 30% 拍以内），然后一路回升到拍尾。凹在别处、或者拍尾不比凹处高，都不算
+    if (dip / B > 0.3 || late <= early) out.db = 0;
+    return out;
   }
 
   // ---------- 和弦 ----------
@@ -1071,6 +1086,21 @@
 
     // 鼓型（逐小节），以及每小节用于分段的特征
     var G = drumGrid(bars, beats, meter, A);
+
+    // 摇摆：只在有鼓的小节里看。先在平直的网格上量出来；摇得明显（56% 起反拍就跑出 ±2 帧的读数窗口），
+    // 就把反拍的格子挪到摇摆的位置上重新读一遍鼓型，免得摇摆的踩镲和底鼓从图上消失
+    var activeBeat = new Array(nb).fill(false), kickBeat = new Array(nb).fill(false);
+    var kRef = percentile(db0.K, 0.75) || 1;
+    bars.forEach(function (bar, i) {
+      if (G.activity[i] < 0.35) return;
+      for (var j = bar.i0; j < bar.i0 + meter; j++) { activeBeat[j] = true; if (db0.K[j] >= 0.5 * kRef) kickBeat[j] = true; }
+    });
+    var activeBars0 = [];
+    G.activity.forEach(function (a, i) { if (a >= 0.35) activeBars0.push(i); });
+    var pat0 = hasTempo && activeBars0.length ? patternOf(G, activeBars0) : null;
+    var hatsOn = pat0 && pat0.levels.hat >= 0.35 && pat0.hatDiv > 0;
+    var swing = hasTempo ? swingOf(beats, activeBeat, hatsOn ? A.hat : A.onset, A) : null;
+    if (swing && swing.clear && swing.ratio >= 0.53 && swing.ratio <= 0.75) G = drumGrid(bars, beats, meter, A, swing);
     var lufs = f.lufs;
     var barF = bars.map(function (bar, i) {
       var ch = new Float64Array(12), bs = new Float64Array(12);
@@ -1144,15 +1174,7 @@
       : mainSec ? mainSec.pattern : null;
     var songPattern = hasTempo && activeBars.length ? patternOf(G, activeBars) : null;
 
-    // 摇摆、泵感：只在有鼓的小节里看
-    var activeBeat = new Array(nb).fill(false), kickBeat = new Array(nb).fill(false);
-    var kRef = percentile(db0.K, 0.75) || 1;
-    bars.forEach(function (bar, i) {
-      if (G.activity[i] < 0.35) return;
-      for (var j = bar.i0; j < bar.i0 + meter; j++) { activeBeat[j] = true; if (db0.K[j] >= 0.5 * kRef) kickBeat[j] = true; }
-    });
-    var hatsOn = songPattern && songPattern.levels.hat >= 0.35 && songPattern.hatDiv > 0;
-    var swing = hasTempo ? swingOf(beats, activeBeat, hatsOn ? A.hat : A.onset, A) : null;
+    // 泵感：只在有底鼓的拍里看
     var pump = hasTempo ? pumpOf(beats, kickBeat, A) : null;
 
     // 低频
