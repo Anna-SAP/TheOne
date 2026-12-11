@@ -13,12 +13,15 @@
 <body>
 <header class="mast">
   <div class="wrap mast-row">
-    <span class="wordmark">THE ONE</span>
-    <span class="mast-note">爆款试听室 · 只选一首</span>
+    <nav class="mast-nav" aria-label="模块">
+      <a class="wordmark" href="#" data-view="one">THE ONE</a>
+      <a class="mast-mod" href="#song2prompt" data-view="s2p"><span class="mast-slash" aria-hidden="true">/</span> Song2Prompt</a>
+    </nav>
+    <span id="mast-note" class="mast-note">爆款试听室 · 只选一首</span>
   </div>
 </header>
 
-<main>
+<main id="view-one">
   <section id="stage-upload" class="stage">
     <div class="wrap">
       <div class="hero">
@@ -55,9 +58,45 @@
   <section id="stage-verdict" class="stage" hidden></section>
 </main>
 
+<main id="view-s2p" hidden>
+  <section id="s2p-upload" class="stage">
+    <div class="wrap">
+      <div class="hero">
+        <h1>放一首歌给我听。<br>我把它写成提示词。</h1>
+        <p class="lede">扒带是制作人的基本功：速度、鼓型、低频、和弦、段落、混音，一层一层拆开听。听完我写两样东西给你——一份只属于这首歌的专业解读，和一串能直接贴进 Suno、Udio、Musicful 的英文描述词，每个词都附中文释义，和它是从哪个测量里来的。</p>
+      </div>
+
+      <div class="desk">
+        <div class="desk-main">
+          <label id="s2p-drop" class="drop" for="s2p-input">
+            <input id="s2p-input" type="file" accept="audio/*,.mp3,.wav,.m4a,.aac,.flac,.ogg,.opus,.aif,.aiff">
+            <span class="drop-title">把一首歌拖到这里，或点击选择</span>
+            <span class="drop-sub">一次一首，mp3 / wav / m4a / flac / ogg。音频只在你的浏览器里分析，不会上传。</span>
+          </label>
+
+          <div id="s2p-file" class="s2p-file" hidden></div>
+          <p id="s2p-note" class="queue-note" role="status" aria-live="polite"></p>
+
+          <div id="s2p-demos" class="actions">
+            <span class="actions-label">手边没有歌？听一首合成示例：</span>
+          </div>
+        </div>
+
+        <aside class="criteria" aria-labelledby="s2p-criteria-title">
+          <h2 id="s2p-criteria-title">我听这几层</h2>
+          <ul id="s2p-criteria" class="criteria-list"></ul>
+        </aside>
+      </div>
+    </div>
+  </section>
+
+  <section id="s2p-result" class="stage" hidden></section>
+</main>
+
 <footer class="foot">
   <div class="wrap">
-    <p><strong>判断是怎么来的。</strong>每首歌在你的浏览器里解码，然后测量 K 计权响度（近似 ITU-R BS.1770）、节拍、调性和频段分布，并用自相似分析找出全曲反复出现的段落。另外在开头和 hook 段各挑出最好用的 5–10 秒，按短视频切片单独打分。九个维度加权后，总分最高的就是 the one。这是一套基于音频特征的经验模型：它不听歌词，不看歌手是谁，也不能保证市场结果。</p>
+    <p data-for="one"><strong>判断是怎么来的。</strong>每首歌在你的浏览器里解码，然后测量 K 计权响度（近似 ITU-R BS.1770）、节拍、调性和频段分布，并用自相似分析找出全曲反复出现的段落。另外在开头和 hook 段各挑出最好用的 5–10 秒，按短视频切片单独打分。九个维度加权后，总分最高的就是 the one。这是一套基于音频特征的经验模型：它不听歌词，不看歌手是谁，也不能保证市场结果。</p>
+    <p data-for="s2p" hidden><strong>描述词是怎么来的。</strong>歌在你的浏览器里解码，先用和“只选一首”同一套引擎测响度、速度、调性和 hook，再细听三遍：瞬态（分出底鼓、军鼓、踩镲，跟拍、找强拍、把鼓叠到十六分网格上，量摇摆和侧链泵感）、色度（逐拍识别和弦）、低频（超低频占比和持续度），最后按小节自相似把全曲切成段落。描述词只从这些测量里挑：有没有人声、男声女声、具体是什么乐器、唱的什么词都听不出来，不会出现在描述词里，人声标签只用你自己选的。速度、调、和弦都是估计值，这是一套基于音频特征的经验模型。</p>
   </div>
 </footer>
 
@@ -65,6 +104,9 @@
 <script src="js/judge.js"></script>
 <script src="js/demo.js"></script>
 <script src="js/sniff.js"></script>
+<script src="js/listen.js"></script>
+<script src="js/prompt.js"></script>
 <script src="js/app.js"></script>
+<script src="js/s2p.js"></script>
 </body>
 </html>
