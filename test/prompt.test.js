@@ -53,7 +53,12 @@ test('Suno Style 里的每个词都在依据表里，没有凭空的套话', asy
     const words = w.tags.map(t => t.en);
     assert.equal(leftover(w.prompts.suno.full, words), '', `${name}: 完整版里有表外的词`);
     assert.equal(leftover(w.prompts.suno.short, words), '', `${name}: 精简版里有表外的词`);
-    for (const t of w.tags) assert.ok(w.prompts.suno.full.includes(t.en), `${name}: 表里的 ${t.en} 没写进完整版`);
+    // 升华版自己加的词（group 'elevate'）只进升华版，其余每个词都写进完整版
+    for (const t of w.tags) {
+      if (t.group === 'elevate') assert.ok(w.prompts.elevate && w.prompts.elevate.en.includes(t.en), `${name}: 升华版的 ${t.en} 没写进升华版`);
+      else assert.ok(w.prompts.suno.full.includes(t.en), `${name}: 表里的 ${t.en} 没写进完整版`);
+    }
+    if (w.prompts.elevate) assert.equal(leftover(w.prompts.elevate.en, words), '', `${name}: 升华版里有表外的词`);
     // 曲风打头，速度紧跟
     assert.ok(w.prompts.suno.full.startsWith(w.genre.primary.en), name);
   });
@@ -127,7 +132,8 @@ test('歌词框的段落标签跟着听到的结构走，以 [End] 收尾', asyn
 
 test('解读分八块，每块有标题和正文；和声只报稳定的循环', async () => {
   await eachOutput((w, name) => {
-    assert.deepEqual(w.blocks.map(b => b.id), ['tempo', 'drums', 'form', 'low', 'harmony', 'sound', 'genre', 'limits'], name);
+    // 原来的八块都在、意思不变；编曲块插在段落和低频之间
+    assert.deepEqual(w.blocks.map(b => b.id), ['tempo', 'drums', 'form', 'arrangement', 'low', 'harmony', 'sound', 'genre', 'limits'], name);
     for (const b of w.blocks) {
       assert.ok(b.title && b.lead && b.body.length, `${name}: ${b.id}`);
       b.body.forEach(t => assert.ok(typeof t === 'string' && t.length > 4, `${name}: ${b.id}`));
@@ -141,7 +147,10 @@ test('解读分八块，每块有标题和正文；和声只报稳定的循环',
 
 test('中文文案：中英文之间有空格，全角标点两边没有空格', async () => {
   await eachOutput((w, name) => {
-    const zh = [w.prompts.suno.zh, w.prompts.udio.zh, w.prompts.musicful.zh, w.quick]
+    const P = w.prompts;
+    const zh = [P.suno.zh, P.suno.shortZh, P.udio.zh, P.musicful.zh, w.quick, P.brief.zh].concat(P.brief.parts.map(x => x.zh))
+      .concat(P.elevate ? [P.elevate.zh].concat(P.elevate.changes.map(c => c.zh), P.elevate.changes.map(c => c.why)) : [])
+      .concat(w.structure.list.map(x => x.descZh || ''), block(w, 'drums').summary || '')
       .concat(w.tags.map(t => t.zh), w.tags.map(t => t.why))
       .concat(...w.blocks.map(b => [b.lead].concat(b.body, b.stats.map(s => s.join(' ')))));
     for (const t of zh) {
@@ -189,10 +198,12 @@ test('和弦进行的名字：只用核实过的叫法，轮换也认得出', ()
 function variant(res, fn) { const r = structuredClone(res); fn(r); return r; }
 /** 输出里所有给人看的字符串 */
 function texts(w) {
-  const P = w.prompts, out = [P.suno.full, P.suno.short, P.suno.zh, P.udio.en, P.udio.zh, P.musicful.en, P.musicful.zh, P.lyrics.bare, P.lyrics.rich, w.quick];
+  const P = w.prompts, out = [P.suno.full, P.suno.short, P.suno.zh, P.suno.shortZh, P.udio.en, P.udio.zh, P.musicful.en, P.musicful.zh, P.lyrics.bare, P.lyrics.rich, w.quick, P.brief.en, P.brief.zh];
+  if (P.elevate) { out.push(P.elevate.en, P.elevate.zh); P.elevate.changes.forEach(c => out.push(c.en, c.zh, c.why)); }
+  if (w.vocalHint) out.push(w.vocalHint);
   w.tags.forEach(t => out.push(t.en, t.zh, t.why));
   w.blocks.forEach(b => { out.push(b.lead); out.push(...b.body); b.stats.forEach(s => out.push(...s)); });
-  w.structure.list.forEach(s => out.push(s.desc, s.zh));
+  w.structure.list.forEach(s => out.push(s.desc, s.zh, s.descZh || ''));
   return out;
 }
 const block = (w, id) => w.blocks.find(b => b.id === id);
@@ -329,7 +340,8 @@ test('转调：按各段自己的调数级数，写出转调；一段到底但�
   const mod = prompt.write(variant(a, r => r.d.sections.forEach(s => {
     if (s.role === 'chorus') { s.key = E; s.chords = [['A'], ['B'], ['C♯m'], ['C♯m']]; }
   })));
-  assert.ok(mod.tags.some(t => t.en === 'key change' && t.zh === '中途转调'), mod.prompts.suno.full);
+  // 转调的描述词现在写出转到哪个调（全部副歌都转，不是只有最后一遍）
+  assert.ok(mod.tags.some(t => t.en === 'key change to E major' && t.zh === '中途转调到 E 大调'), mod.prompts.suno.full);
   const h = block(mod, 'harmony').body.join('\n');
   assert.match(h, /这一段在 E 大调，按它数：IV–V–vi/);
   assert.match(h, /中途转调/);
