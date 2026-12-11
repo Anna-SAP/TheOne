@@ -830,7 +830,7 @@
     // 底鼓的低频会漏进军鼓频段：和底鼓重合的位置，军鼓要够响才算；反拍型的 2、4 拍一定算
     var s = p.snareHits.filter(function (x) { return p.kickHits.indexOf(x) < 0 || p.grid.snare[x] >= 0.8; });
     if (p.backbeat) s = uniq(s.concat([4, 12])).sort(function (a, b) { return a - b; });
-    var hat = p.hatDiv === 16 ? '铺满十六分' : p.hatDiv === 8 ? (p.offbeatHats ? '只在反拍（每拍的 &）' : '走八分') : p.hatDiv === 4 ? '只打四分' : '几乎没有';
+    var hat = p.hatDiv === 16 ? (p.offbeatHats ? '铺满十六分，每拍的 & 最响（反拍开镲）' : '铺满十六分') : p.hatDiv === 8 ? (p.offbeatHats ? '只在反拍（每拍的 &）' : '走八分') : p.hatDiv === 4 ? '只打四分' : '几乎没有';
     return { kick: k, snare: s.length ? posList(s) : '没有固定落点', hat: hat };
   }
 
