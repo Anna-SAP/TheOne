@@ -589,7 +589,7 @@
       var ts = gridTimes(beats, bar.i0, meter, sw);
       ['kick', 'snare', 'hat'].forEach(function (k) { raw[k].push(ts.map(function (t) { return maxNear(A[k], A, t, 2); })); });
     });
-    // 每一路按它自己的 95 分位归一，让三路可以放在一张图上比
+    // 每一路按它自己的 95 分位归一，让三路可以放在一张图上比（归一之前的 95 分位留在 level 里，判断有没有鼓组用）
     var scale = {};
     ['kick', 'snare', 'hat'].forEach(function (k) {
       var all = [];
@@ -600,7 +600,16 @@
     // 小节的鼓量：三路的平均，再和全曲比
     var act = bars.map(function (_, i) { return (mean(raw.kick[i]) + mean(raw.snare[i]) + mean(raw.hat[i])) / 3; });
     var ref = percentile(act, 0.8) || 1;
-    return { steps: steps, rows: raw, activity: act.map(function (a) { return a / ref; }) };
+    return { steps: steps, rows: raw, activity: act.map(function (a) { return a / ref; }), level: scale };
+  }
+
+  /**
+   * 有没有鼓组：镲片、军鼓、拍手都是宽带噪声，6 kHz 以上一定有起音。
+   * 踩镲这一路的绝对量连全频段起音的十分之一都不到（真实的鼓 0.4–0.9，钢琴 0.03 以下），
+   * 底鼓、军鼓那两路里的起音就是琴、贝斯的音头，按各自的 95 分位一归一就会冒充成鼓型
+   */
+  function hasKit(G, onsetRef) {
+    return G.level.hat >= 0.1 * onsetRef;
   }
 
   /** 若干小节的平均鼓型，以及从中读出的特征 */
@@ -740,8 +749,10 @@
     var early = Math.min.apply(null, pr.slice(1, Math.round(0.4 * B))), late = mean(pr.slice(Math.round(0.6 * B), Math.round(0.95 * B)));
     var dip = pr.indexOf(early), top = Math.max.apply(null, pr);
     var out = { db: late - early, dipAt: dip / B, profile: pr.map(function (v) { return Math.round((v - top) * 10) / 10; }) };
-    // 侧链的形状：拍头之后很快压到最低（前 30% 拍以内），然后一路回升到拍尾。凹在别处、或者拍尾不比凹处高，都不算
-    if (dip / B > 0.3 || late <= early) out.db = 0;
+    // 侧链的形状：拍头之后很快压到最低（前 30% 拍以内），到半拍之前已经回来一截，再一路回到拍尾。
+    // 前半拍一直平着、到后半拍才被别的鼓点抬起来（dembow 的军鼓、摇摆的踩镲、反拍的和弦），不是泵感
+    var rec = late > early ? (mean(pr.slice(Math.round(0.33 * B), Math.round(0.45 * B))) - early) / (late - early) : 0;
+    if (dip / B > 0.3 || late <= early || rec < 0.3) out.db = 0;
     return out;
   }
 
@@ -757,10 +768,25 @@
 
   function chordName(c) { return c < 0 ? 'N' : CHORDS[c].name; }
 
+  /** 色度有多“平”：和十二个半音一样响的向量的余弦。白噪声 ≈ 0.98，三和弦 ≈ 0.5，真实歌曲多在 0.55–0.9 */
+  function flatCos(t) {
+    var s = 0, n2 = 0;
+    for (var q = 0; q < 12; q++) { s += t[q]; n2 += t[q] * t[q]; }
+    return n2 > 0 ? s / Math.sqrt(12 * n2) : 1;
+  }
+  /** 哪些拍的色度平得没有音高可言：本身几乎全平，或者整首都偏平（噪声、只有鼓）时稍平一点也算 */
+  function flatBeats(tc, n) {
+    var fl = [];
+    for (var i = 0; i < n; i++) fl.push(flatCos(tc[i]));
+    var trackFlat = percentile(fl, 0.5) >= 0.93;
+    return fl.map(function (v) { return v >= 0.97 || (trackFlat && v >= 0.9); });
+  }
+
   /** 逐拍认和弦：上方色度对三和弦模板的余弦 + 低音落在根音上的加分，再用 Viterbi 压掉一拍一换的抖动 */
   function recognizeChords(beats, tc, bc, tonalE) {
     var nb = beats.length - 1, NS = CHORDS.length + 1, N_ID = CHORDS.length;
     var eRef = percentile(tonalE.filter(function (e) { return e > 0; }), 0.6) || 1;
+    var flat = flatBeats(tc, nb);
     var emit = [];
     for (var i = 0; i < nb; i++) {
       var row = new Float64Array(NS), t = tc[i], b = bc[i], bmax = Math.max.apply(null, b) || 1;
@@ -768,8 +794,8 @@
         var ch = CHORDS[c];
         row[c] = cos(t, ch.tpl) + 0.35 * (b[ch.root] / bmax) + 0.1 * (b[(ch.root + 7) % 12] / bmax);
       }
-      // 几乎没有音高能量的拍记作“无和弦”
-      row[N_ID] = tonalE[i] < 0.15 * eRef ? 2 : 0.45;
+      // 几乎没有音高能量、或者色度平得像噪声的拍记作“无和弦”
+      row[N_ID] = tonalE[i] < 0.15 * eRef || flat[i] ? 2 : 0.45;
       emit.push(row);
     }
     var CHANGE = 0.22, score = new Float64Array(NS), back = [], next = new Float64Array(NS);
@@ -797,15 +823,24 @@
     });
   }
 
-  /** 七和弦色彩：认出的和弦上，七音（大七 / 小七）有多响 */
+  /**
+   * 七和弦色彩：认出的和弦上，七音（大七 / 小七）有多响。
+   * 七音要比和弦外的其余七个音明显高出一截才算：平的色度（噪声、鼓）上七音和别的音一样响，不是颜色。
+   * 平得像噪声的拍算进分母（那里没有七音），所以几乎只有鼓的歌不会因为剩下零星几拍就显得“全是七和弦”
+   */
   function seventhColor(seq, tc) {
-    var hit = 0, tot = 0;
+    var hit = 0, tot = 0, flat = flatBeats(tc, seq.length);
     seq.forEach(function (c, i) {
-      if (c < 0) return;
+      if (flat[i]) { tot++; return; }
+      if (c < 0 || flatCos(tc[i]) >= 0.9) return;
       var ch = CHORDS[c], t = tc[i], tones = QUAL[ch.q].map(function (iv) { return t[(ch.root + iv) % 12]; });
-      var base = mean(tones), s7 = Math.max(t[(ch.root + 10) % 12], t[(ch.root + 11) % 12]);
+      var base = mean(tones), s7 = Math.max(t[(ch.root + 10) % 12], t[(ch.root + 11) % 12]), rest = 0;
+      for (var q = 0; q < 12; q++) {
+        var iv = mod(q - ch.root, 12);
+        if (QUAL[ch.q].indexOf(iv) < 0 && iv !== 10 && iv !== 11) rest += t[q];
+      }
       tot++;
-      if (base > 0 && s7 >= 0.7 * base) hit++;
+      if (base > 0 && s7 >= 0.7 * base && s7 >= 1.5 * rest / 7) hit++;
     });
     return tot ? hit / tot : 0;
   }
@@ -1034,7 +1069,9 @@
     // 和 The One 测的差不到 3%，就沿用 The One 的数，两个模块报同一个速度；差得多（常见的是 2/3、3/2），用这里的
     var O = beatOnset(A);
     var est = estimateTempo(O, A.fps);
-    var hasTempo = !!est && f.pulse >= 0.08;
+    // 起音包络要有起伏：噪声的起音包络是平的（95 分位只比中位数高一成多），哪怕自相关凑出一点周期也不算有拍子
+    var onsetRef = percentile(A.onset, 0.95), onsetPeak = onsetRef / (percentile(A.onset, 0.5) || 1e-12);
+    var hasTempo = !!est && f.pulse >= 0.08 && onsetPeak >= 1.5;
     var bpm = 120, tempoSource = 'none';
     if (hasTempo) {
       var ratio = est.bpm / (f.bpm || est.bpm);
@@ -1060,7 +1097,7 @@
         for (var pi = pre.phase; pi + 4 < beats.length; pi += 4) preBars.push({ i0: pi, t0: beats[pi], t1: beats[pi + 4] });
         var G0 = drumGrid(preBars, beats, 4, A), act0 = [];
         G0.activity.forEach(function (a, i) { if (a >= 0.35) act0.push(i); });
-        var p0 = act0.length >= 8 ? patternOf(G0, act0) : null;
+        var p0 = act0.length >= 8 && hasKit(G0, onsetRef) ? patternOf(G0, act0) : null;
         if (p0 && p0.halfTime && (p0.hatDiv === 4 || p0.hatDiv === 8) && bpm / 2 >= 55) {
           beats = beats.filter(function (_, i) { return mod(i - pre.phase, 2) === 0; });
           bpm = bpm / 2; halved = true;
@@ -1085,7 +1122,7 @@
     var seventh = seventhColor(seq, db0.tc);
 
     // 鼓型（逐小节），以及每小节用于分段的特征
-    var G = drumGrid(bars, beats, meter, A);
+    var G = drumGrid(bars, beats, meter, A), kit = hasTempo && hasKit(G, onsetRef);
 
     // 摇摆：只在有鼓的小节里看。先在平直的网格上量出来；摇得明显（56% 起反拍就跑出 ±2 帧的读数窗口），
     // 就把反拍的格子挪到摇摆的位置上重新读一遍鼓型，免得摇摆的踩镲和底鼓从图上消失
@@ -1097,7 +1134,7 @@
     });
     var activeBars0 = [];
     G.activity.forEach(function (a, i) { if (a >= 0.35) activeBars0.push(i); });
-    var pat0 = hasTempo && activeBars0.length ? patternOf(G, activeBars0) : null;
+    var pat0 = kit && activeBars0.length ? patternOf(G, activeBars0) : null;
     var hatsOn = pat0 && pat0.levels.hat >= 0.35 && pat0.hatDiv > 0;
     var swing = hasTempo ? swingOf(beats, activeBeat, hatsOn ? A.hat : A.onset, A) : null;
     if (swing && swing.clear && swing.ratio >= 0.53 && swing.ratio <= 0.75) G = drumGrid(bars, beats, meter, A, swing);
@@ -1152,7 +1189,7 @@
       var idx = [];
       for (var i = s.b0; i < s.b1; i++) idx.push(i);
       var active = idx.filter(function (i) { return G.activity[i] >= 0.35; });
-      var pat = hasTempo && active.length ? patternOf(G, active) : null;
+      var pat = kit && active.length ? patternOf(G, active) : null;
       return {
         role: s.role, letter: s.letter, start: bars[s.b0].t0, end: s.b1 < bars.length ? bars[s.b1].t0 : bars[bars.length - 1].t1,
         b0: s.b0, b1: s.b1, bars: s.b1 - s.b0, loud: s.loud, drums: s.drums, slope: s.slope, hook: s.hook, match: s.match,
@@ -1172,7 +1209,7 @@
     var chorusSecs = sections.filter(function (s) { return (s.role === 'chorus' || s.role === 'loop') && s.pattern; });
     var mainPattern = chorusSecs.length ? patternOf(G, [].concat.apply([], chorusSecs.map(function (s) { var a = []; for (var i = s.b0; i < s.b1; i++) if (G.activity[i] >= 0.35) a.push(i); return a; })))
       : mainSec ? mainSec.pattern : null;
-    var songPattern = hasTempo && activeBars.length ? patternOf(G, activeBars) : null;
+    var songPattern = kit && activeBars.length ? patternOf(G, activeBars) : null;
 
     // 泵感：只在有底鼓的拍里看
     var pump = hasTempo ? pumpOf(beats, kickBeat, A) : null;
