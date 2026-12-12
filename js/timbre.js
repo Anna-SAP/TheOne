@@ -4,6 +4,7 @@
  * listen.js 量的是节拍、鼓型、和声、段落；melody.js 听主旋律。这里回答“是什么在响”：
  *   乐器家族   钢琴（琴弦的非谐和）、失真吉他（中频、音箱高频滚降、闷音和放响的五度和弦）、铺底（整小节撑住的和弦音）、
  *              合成器领奏（要 melody：音高平、长音撑得住、电平不动）
+ *   短音音色   方波感的电子短句（奇次谐波突出、音高呈阶梯变化），以及再次出现的位置
  *   贝斯       超低频长音 / 合成器贝斯 / 拨弦式贝斯，滑音多不多，跟不跟和弦根音，是不是行走低音、持续低音，音区
  *   打击乐细节 拍手还是军鼓、段落开头有没有镲片、段落结尾有没有加花、踩镲有没有比十六分更密的滚奏
  *
@@ -1478,6 +1479,127 @@
     return { n: n, sustained: n ? sus / n : 0, still: n ? still / n : 0 };
   }
 
+  /**
+   * 方波的三、五次谐波约比基频低 9.5、14 dB，二、四次很弱。混音中先收紧基频范围，
+   * 再要求两个奇次分音突出于周围的谱底，排除噪声、正弦、锯齿波和低音的高次泛音。
+   * 只描述音色；谐波不能证明具体合成器、游戏机或采样位深。
+   */
+  function chipLead(env) {
+    var SP = env.SP, S = SP.S, NB = SP.NB, tune = env.tuning / 100;
+    var ref = Math.max(-85, percentile(SP.fmax, 0.9) - 23), notes = [], last;
+    function peak(row, hz, radius) {
+      var k = Math.round(hz / HBIN), rad = radius || Math.max(1, Math.round(0.01 * hz / HBIN)), v = -200;
+      for (var j = k - rad; j <= k + rad; j++) v = Math.max(v, S[row + j]);
+      return v;
+    }
+    function prominence(row, hz, level) {
+      return level - 0.5 * (peak(row, hz - 75, 2) + peak(row, hz + 75, 2));
+    }
+    for (var t = 0; t < SP.n; t++) {
+      if (SP.fmax[t] < ref) continue;
+      var row = t * NB, best = null;
+      for (var k = Math.ceil(270 / HBIN); k < 900 / HBIN; k++) {
+        var v = S[row + k], l = S[row + k - 1], r = S[row + k + 1];
+        if (v < SP.fmax[t] - 12 || v < l || v <= r) continue;
+        var midi = midiOf((k + 0.5 * (l - r) / (l + r - 2 * v)) * HBIN) - tune;
+        var m = Math.round(midi), cents = 100 * Math.abs(midi - m);
+        if (cents > 33) continue;
+        var f = 440 * Math.pow(2, (m + tune - 69) / 12);
+        // 方波低音自身的奇次分音也会组成一列奇次峰，排除基频明显更强的子谐波。
+        if (peak(row, 0.5 * f) > v - 4 || peak(row, f / 3) > v + 5 ||
+            peak(row, f / 5) > v + 9 || peak(row, f / 7) > v + 12) continue;
+        var h3 = peak(row, 3 * f), h5 = peak(row, 5 * f);
+        if (v - h3 < 0 || v - h3 > 17 || v - h5 < 2 || v - h5 > 22) continue;
+        var h2 = peak(row, 2 * f), h4 = peak(row, 4 * f);
+        var gap = (h3 + h5 - h2 - h4) / 2, margin = (h3 + h5) / 2 - Math.max(h2, h4);
+        if (gap < 7 || margin < 1) continue;
+        var prom = (prominence(row, 3 * f, h3) + prominence(row, 5 * f, h5)) / 2;
+        if (prom < 7) continue;
+        var score = gap + 0.5 * (prom - Math.abs(v - h3 - 9.5) - Math.abs(v - h5 - 14));
+        if (!best || score > best.score) best = { m: m, score: score, gap: gap, cents: cents, level: v, strong: gap >= 10 && margin >= 4 && prom >= 10 };
+      }
+      if (!best) continue;
+      // 一帧只认一个音，允许中间缺一帧。短暂撞上谐波的单帧、持续长音均不作为短句证据。
+      if (!last || last.m !== best.m || t - last.end > 2) {
+        last = { m: best.m, start: t, frames: 0, strong: 0, cents: 0, gap: 0, level: -200 };
+        notes.push(last);
+      }
+      last.end = t; last.frames++; last.gap += best.gap; last.cents += best.cents;
+      last.level = Math.max(last.level, best.level);
+      if (best.strong) last.strong++;
+    }
+    var bars = env.bars.map(function () { return { notes: [], strong: 0, frames: 0 }; });
+    notes.forEach(function (q) {
+      if (q.frames < 2 || q.end - q.start > SP.fps * 0.4) return;
+      var ts = SP.t0 + (q.start + q.end) / (2 * SP.fps), i = barIndexAt(env.bars, ts);
+      if (i < 0) return;
+      var bar = env.bars[i], b = bars[i];
+      q.pos = (ts - bar.t0) / (bar.t1 - bar.t0);
+      b.notes.push(q); b.frames += q.frames; b.strong += q.strong;
+    });
+    var active = bars.map(function (b) { return b.notes.length >= 2 && b.frames >= 5 && b.strong >= 1; });
+    var gaps = [], centsAll = [], pitches = {}, nBars = 0, gated = 0;
+    var perBar = bars.map(function (b, i) {
+      if (!active[i] || !(active[i - 1] || active[i + 1])) return 0;
+      nBars++;
+      b.notes.forEach(function (q) {
+        gaps.push(q.gap / q.frames); centsAll.push(q.cents / q.frames); pitches[q.m] = true;
+        // 鼓或人声遮住部分泛音时，长音也会被切成短片段。另查基频前后约 140 ms 是否各有一次低谷。
+        var f = 440 * Math.pow(2, (q.m + tune - 69) / 12), before = false, after = false;
+        for (var d = 1; d <= 6; d++) {
+          if (q.start >= d && peak((q.start - d) * NB, f) < q.level - 6) before = true;
+          if (q.end + d < SP.n && peak((q.end + d) * NB, f) < q.level - 6) after = true;
+        }
+        if (before && after) gated++;
+      });
+      return r2(clamp((b.frames + b.strong) / 12, 0, 1));
+    });
+    if (nBars < 3 || gaps.length < 10 || gated < gaps.length * 0.5 || Object.keys(pitches).length < 3 || median(centsAll) > 13) return null;
+    var gapDb = r1(median(gaps));
+    if (gapDb < 9) return null;
+    return {
+      conf: r2(clamp(0.65 + 0.02 * (nBars - 3) + 0.01 * (gapDb - 9), 0.65, 0.88)),
+      why: nBars + ' 个小节中有 ' + gaps.length + ' 个音高分明的短音，三、五次谐波平均电平比二、四次高 ' +
+        gapDb + ' dB（逐音中位数），听感接近方波合成器',
+      perBar: perBar, matches: env.hasGrid ? chipMatches(bars, perBar) : [],
+      evidence: { bars: nBars, notes: gaps.length, pitches: Object.keys(pitches).length, oddGapDb: gapDb, gated: gated }
+    };
+  }
+
+  // 比较四小节短句。音高和小节内位置都要接近，逐音一对一匹配，避免只凭音色相同就说旋律回归。
+  function chipMatches(bars, perBar) {
+    var windows = [], matches = [];
+    for (var i = 0; i + 4 <= bars.length; i++) {
+      if (perBar[i] < 0.5) continue;
+      var notes = [], count = 0;
+      for (var j = 0; j < 4; j++) {
+        if (perBar[i + j] < 0.5) continue;
+        count++;
+        bars[i + j].notes.forEach(function (q) { notes.push({ m: q.m, t: j + q.pos }); });
+      }
+      if (count >= 3 && notes.length >= 7) windows.push({ start: i, notes: notes });
+    }
+    // 长录音限制回看数量，保留开头的候选来找相隔很远的回归。
+    windows.forEach(function (b, bi) {
+      for (var ai = 0; ai < bi; ai++) {
+        if (ai >= 4 && ai < bi - 64) ai = bi - 64;
+        var a = windows[ai];
+        if (b.start - a.start < 4) break;
+        var pos = 0, hits = 0, pitches = {};
+        a.notes.forEach(function (q) {
+          while (pos < b.notes.length && b.notes[pos].t < q.t - 0.04) pos++;
+          for (var k = pos; k < b.notes.length && b.notes[k].t <= q.t + 0.04; k++) {
+            if (q.m !== b.notes[k].m) continue;
+            hits++; pitches[q.m] = true; pos = k + 1; break;
+          }
+        });
+        var score = 2 * hits / (a.notes.length + b.notes.length);
+        if (hits >= 7 && score >= 0.55 && Object.keys(pitches).length >= 3) matches.push({ a: a.start, b: b.start, score: r2(score) });
+      }
+    });
+    return matches.sort(function (a, b) { return b.score - a.score; }).slice(0, 64);
+  }
+
   function detect(env) {
     var ctx = env.ctx, bars = env.bars, nBar = bars.length, SP = env.SP;
     var layers = [], perBar = {};
@@ -1613,7 +1735,7 @@
     }
 
     return {
-      layers: layers, perBar: perBar, bass: bass, perc: perc,
+      layers: layers, perBar: perBar, bass: bass, perc: perc, chip: chipLead(env) || undefined,
       _evidence: { inharm: { n: inh.n, hi: r2(inh.hi), lo: r2(inh.lo), diff: r2(inh.diff), med: r3(inh.med * 1e4) },
         dist: { share: r2(dShare), bars: distN, flat: r2(dFlat), cliff: r1(dCliff), flatAll: r2(median(dist.map(function (d) { return d.flat; }).filter(function (v) { return v !== null; }))), cliffAll: r1(median(dist.map(function (d) { return d.cliff; }).filter(function (v) { return v !== null; }))) },
         pad: { bars: padN, share: r2(padShare) } }
