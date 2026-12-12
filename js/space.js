@@ -886,11 +886,25 @@
     return c;
   }
 
+  // 短音本身可能占去最后起音后的大部分时间。只检验低于峰值 10 dB 之后
+  // 的包络，要求连续走低，排除硬切被平滑窗拖长、先降一级再保持的底噪。
+  function shortDecay(F, Ls, lastOn, e, pk) {
+    var a = e;
+    while (a > lastOn && Ls[a - 1] <= pk - 10) a--;
+    var sec = (e - a) / F.fps;
+    if (sec < 0.22 || Ls[a] - Ls[e] < 14) return null;
+    var xs = [], ys = [];
+    for (var t = a; t <= e; t++) { xs.push(t - a); ys.push(Ls[t]); }
+    var fit = linfit(xs, ys), mid = Math.round((a + e) / 2);
+    if (fit.k >= 0 || fit.r2 < 0.8 || Ls[a] - Ls[mid] < 3 || Ls[mid] - Ls[e] < 3) return null;
+    return { sec: r2(sec), drop: Math.round(Ls[a] - Ls[e]) };
+  }
+
   /**
    * 结尾：
    *   fade   最后 ≥ 4 秒电平一路往下、掉 15 dB 以上，中间还在不断有新的起音（音乐在继续，只是被推小）
-   *   ringout 最后一下响完就没有新的起音了，自然衰减 ≥ 1.5 秒
-   *   cold   最后一下之后 1.5 秒内就没声了（急停）
+   *   ringout 最后一下响完就没有新的起音了，延响 ≥ 1.5 秒或能测出更短的连续衰减
+   *   cold   最后一下之后 1.5 秒内就没声了，无明确衰减段（急停）
    *   loop   文件结束时还在正常电平上（没有收尾，直接截断）
    */
   var LOW_A = 10, LOW_B = 28;    // 淡出的“小声段”：比起点低 10–28 dB
@@ -970,6 +984,12 @@
         + (fastStop ? '，收住后 0.25–0.5 秒的电平已比收住前低 ' + Math.round(before - after) + ' dB' : '')
         + (decay > 6 ? '（这么长的尾巴可能是延音、长混响，也可能是对最后一个长音做了淡出，分不清）' : '') };
     }
+    var tail = shortDecay(F, Ls, lastOn, e, pk);
+    if (tail) {
+      return { kind: 'ringout', sec: r1(decay), level: lvl, fastStop: false, shortTail: true, tailSec: tail.sec,
+        why: '最后一下在 ' + tL.toFixed(1) + ' 秒' + soft + '，之后没有新的起音，低于峰值 10 dB 后又用 ' +
+          tail.sec + ' 秒衰减了 ' + tail.drop + ' dB，留下短余响' };
+    }
     return { kind: 'cold', sec: r1(decay), level: lvl, why: '最后一下' + soft + '之后 ' + decay.toFixed(1) + ' 秒内就没声了：干脆收住' };
   }
 
@@ -1035,6 +1055,10 @@
       if (lowEnd !== null && lowEnd <= -8) thin.push('低频低 ' + Math.round(-lowEnd) + ' dB');
       if (p0.levels.high !== null && p0.levels.high <= -8) thin.push('高频低 ' + Math.round(-p0.levels.high) + ' dB');
       if (thin.length) return { kind: 'sparse', why: '第一段比全曲' + thin.join('、') + '：开头编配更空' };
+    }
+    // 合成器起音也会抬高打击乐频带。总电平接近正文时，仍须尊重已辨明的主鼓入口。
+    if (s0.role === 'intro' && s0.drums < 0.35 && sections.some(function (s) { return s.drums >= 0.65; })) {
+      return { kind: 'sparse', why: '前奏鼓活跃度只有 ' + r2(s0.drums) + '，主鼓在后续段落才进入' };
     }
     var firstLoud = -1;
     for (var t = s; t < Math.min(n, s + Math.round(1.5 * F.fps)); t++) if (Ls[t] >= body - 4) { firstLoud = t; break; }

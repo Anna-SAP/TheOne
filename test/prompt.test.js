@@ -1490,3 +1490,107 @@ test('制作人描述与 Suno 都区分选择与测量，未选、纯音乐、�
   assert.deepEqual(prompt.write(res, { vocal: 'male', voiceDetails: { tone: 'unknown', language: '<input>' } }),
     prompt.write(res, { vocal: 'male' }));
 });
+
+// 改速度、调、段长与动机位置。仅向文案层提供分析字段，音频检测另有波形用例。
+async function electronicMix() {
+  const r = structuredClone(await heard(1)), { d, f } = r;
+  const [intro, verse, pre, , hook, outro] = d.sections;
+  Object.assign(d.tempo, { bpm: 139, reliable: true, drift: 0.0002 });
+  Object.assign(f, { lra: 4, plr: 10, lufs: -9, pulse: 0.75 });
+  d.low.subShare = 0.32; d.texture.perc = 0.28;
+  d.chords.loop = { chords: ['Bm', 'G', 'D', 'A'], bass: ['B', 'G', 'D', 'A'], lengths: [1, 1, 1, 1],
+    bars: 4, repeats: 8, confidence: 0.84, cover: 0.91 };
+  const beat = structuredClone(verse.pattern);
+  Object.assign(beat, { fourOnFloor: true, backbeat: true, halfTime: false, dembow: false, hatDiv: 8,
+    kickHits: [0, 4, 8, 12], snareHits: [4, 12], offbeatHats: false });
+  beat.grid.kick = Array.from({length: 16}, (_, i) => i % 4 ? 0 : 1);
+  d.pattern = d.songPattern = beat;
+  d.sections = [];
+  let bar = 0;
+  function part(src, role, bars, drums) {
+    const s = structuredClone(src);
+    Object.assign(s, { role, bars, b0: bar, b1: bar + bars, start: bar * 240 / 139, end: (bar + bars) * 240 / 139,
+      drums: drums ? 0.95 : 0.09, pattern: drums ? beat : null, key: null });
+    s.arr.act = {}; s.arr.lead = { median: 63, voiced: 0.8 };
+    s.bands = { lo: role === 'outro' ? -19 : 0, md: 0, hi: 0 };
+    d.sections.push(s); bar += bars;
+    return s;
+  }
+  part(intro, 'intro', 4, false);
+  const matches = [];
+  for (let i = 0; i < 2; i++) {
+    part(verse, 'verse', 12, true);
+    part(pre, 'breakdown', 4, false);
+    const drop = part(hook, 'chorus', 8, true);
+    matches.push({ a: 0, b: drop.b0, score: 0.72 });
+  }
+  f.duration = part(outro, 'outro', 2, false).end;
+  const perBar = Array.from({length: bar}, (_, b) => b < 4 || matches.some(m => b >= m.b && b < m.b + 6) ? 1 : 0);
+  d.instruments.layers = [];
+  d.instruments.chip = { conf: 0.81, why: '短音奇次谐波高 13 dB', perBar, matches };
+  d.melody.context = { mixed: true, fast: { time: 55, duration: 0.14, concentration: 0.79 },
+    singalong: { time: 80, side: 0.71, bars: 4, repeats: 3 } };
+  d.space.ending = { kind: 'ringout', shortTail: true, sec: 1.1, tailSec: 0.4, why: '末音衰减 0.4 秒' };
+  return r;
+}
+
+test('电子流行：速度带以外也用主鼓重入、动机回归和循环和声判断，跨格式不再互相否定', async () => {
+  const r = await electronicMix();
+  const w = prompt.write(r, { vocal: 'male' }), p = w.prompts;
+  assert.equal(w.genre.primary.id, 'dancepop');
+  for (const text of [p.producer.en, p.suno.full, p.udio.en, p.brief.en]) {
+    for (const word of [/2010s-style dance-pop/i, /139 BPM/, /four-on-the-floor/, /8-bit/, /Bm–G–D–A/]) assert.match(text, word);
+    assert.doesNotMatch(text, /cinematic|beatless|no drum pattern|no instrument family|instrumental lead line|alto range|tenor range|cold ending|undefined|NaN/i);
+  }
+  assert.match(p.producer.en, /first two drops/);
+  assert.match(p.producer.en, /short tail/);
+  assert.match(p.producer.zh, /合成器动机/);
+  assert.match(p.lyrics.rich, /opening synth hook returns/);
+  assert.match(blockText(w, 'instruments'), /13 dB/);
+  assert.doesNotMatch(blockText(w, 'tempo'), /量化过|跟着节拍器|程序化鼓/);
+  assert.doesNotMatch(p.brief.en, /locked to the grid|1[.]00 chord changes/);
+  assert.ok(w.tags.every(t => t.why && !t.zh.includes('，')));
+  // 绝对响度标签应随电平改变。曲风、乐句和编曲则应完全一致。
+  const quiet = prompt.write(variant(r, t => t.f.lufs -= 10), { vocal: 'male' });
+  assert.doesNotMatch(quiet.prompts.producer.en, /loud modern master/i);
+  assert.equal(quiet.prompts.producer.en, p.producer.en.replace(/Loud modern master, d/, 'D'));
+});
+
+test('方波音色、旋律重现、风格类比各有门槛；混合主线不替歌手定音域', async () => {
+  const r = await electronicMix();
+  const plain = prompt.write(r);
+  assert.doesNotMatch(plain.prompts.producer.en, /vocals|Mandarin|rap verses|singing/i);
+  const v = prompt.write(r, { vocal: 'male', voiceDetails: { language: 'mandarinEnglish', delivery: 'singAndRap', layers: 'unison' } });
+  assert.match(v.prompts.producer.en, /Mandarin and English.*rap verses.*unison/);
+  assert.equal(v.tags.filter(t => t.user).length, 4);
+  const inst = prompt.write(r, { vocal: 'instrumental' });
+  assert.doesNotMatch(inst.prompts.producer.en, /vocal|speech|chant|singing/i);
+  assert.doesNotMatch(blockText(inst, 'melody'), /近口语|齐唱|说唱|人数/);
+  assert.match(blockText(inst, 'melody'), /短促的重复音/);
+  for (const change of [
+    x => x.d.instruments.chip.conf = 0.41, x => x.d.instruments.chip.matches = [],
+    x => x.d.instruments.chip.matches.forEach(m => m.score = 0.31),
+    x => x.d.instruments.chip.perBar.fill(0), x => x.d.tempo.free = true
+  ]) {
+    const w = prompt.write(variant(r, change));
+    assert.doesNotMatch(w.prompts.producer.en, /2010s|opening synth hook returns/i);
+    assert.doesNotMatch(w.prompts.suno.full, /opening synth hook reprised/);
+  }
+  const weak = prompt.write(variant(r, x => x.d.instruments.chip.conf = 0.29));
+  assert.doesNotMatch(weak.prompts.producer.en, /8-bit|square-wave/);
+  const noBreak = prompt.write(variant(r, x => x.d.sections.forEach(s => s.drums = 1)));
+  assert.doesNotMatch(noBreak.prompts.producer.en, /2010s|kick drops out/);
+});
+
+test('稳定脉冲与无鼓分开：最响段未分类时先看全曲，两者都不清楚时保留不确定性', async () => {
+  const r = await electronicMix();
+  const p = { ...r.d.pattern, fourOnFloor: false, backbeat: false };
+  r.d.pattern = p;
+  assert.match(prompt.write(r).prompts.producer.en, /four-on-the-floor/);
+  r.d.songPattern = p;
+  const w = prompt.write(r);
+  assert.notEqual(w.genre.primary.id, 'cinematic');
+  assert.match(w.prompts.producer.en, /pulse is steady/);
+  assert.doesNotMatch(w.prompts.suno.full, /beatless|four-on-the-floor/);
+  assert.doesNotMatch(w.quick, /没有固定的鼓型|推进靠持续的和声/);
+});

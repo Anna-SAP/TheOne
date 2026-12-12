@@ -625,9 +625,10 @@
   // 声像和短音型，不能凭它分辨具体乐器、歌手人数或语言。
   function phrasingProbe(mono, ctx, D, esr) {
     var secs = ctx.sections, chans = ctx.chans;
-    if (!Array.isArray(secs) || !chans || chans.length < 2 || !(ctx.bpm > 0) ||
-        !secs.some(function (s) { return s.role === 'verse'; }) ||
-        !secs.some(function (s) { return s.role === 'chorus'; })) return null;
+    if (!Array.isArray(secs) || !secs.length || !chans || chans.length < 2 || !(ctx.bpm > 0)) return null;
+    var compareBars = Array.isArray(ctx.bars) && ctx.bars.length >= 16;
+    if (!compareBars && (!secs.some(function (s) { return s.role === 'verse'; }) ||
+        !secs.some(function (s) { return s.role === 'chorus'; }))) return null;
     // analysis 会单独归一化 mono，侧声道须用同一增益才能比较。
     var L = chans[0], R = chans[1], mid = 0, ref = 0, side = 0, i;
     if (!L || !R || L.length !== mono.length || R.length !== mono.length) return null;
@@ -670,7 +671,7 @@
       if (fr % 3) return;
       var t = (fr * HOP + M) / esr;
       while (si < secs.length && secs[si].end <= t) si++;
-      if (si >= secs.length || (secs[si].role !== 'verse' && secs[si].role !== 'chorus' && secs[si].role !== 'pre')) return;
+      if (si >= secs.length) return;
       var avg = 0, k;
       for (k = k0; k <= k1; k++) avg += mag[k];
       avg /= k1 - k0 + 1;
@@ -729,20 +730,22 @@
       return first.length >= 4 && wins >= first.length * 0.6 && y >= 0.4 && y - x >= 0.25 ?
         { section: index, first: r2(x), last: r2(y) } : null;
     }
-    function finish() {
-      var byRole = { verse: [], chorus: [] };
+    function finish(mel) {
+      var byRole = { verse: [], chorus: [] }, groups = [];
       for (var i = 0; i < frames.length;) {
         var j = i + 1, a = frames[i];
         while (j < frames.length && frames[j].si === a.si && frames[j].t - frames[j - 1].t < 0.11 &&
                Math.abs(frames[j].m - a.m) < 1) j++;
         var dur = step * (j - i);
-        if (dur >= 0.09 && byRole[secs[a.si].role]) {
+        if (dur >= 0.09) {
           var group = frames.slice(i, j);
-          byRole[secs[a.si].role].push({
-            dur: dur, m: median(group.map(function (f) { return f.m; })),
+          var segment = {
+            t: a.t, dur: dur, m: median(group.map(function (f) { return f.m; })),
             score: median(group.map(function (f) { return f.score; })),
             side: median(group.map(function (f) { return f.side; }))
-          });
+          };
+          groups.push(segment);
+          if (byRole[secs[a.si].role]) byRole[secs[a.si].role].push(segment);
         }
         i = j;
       }
@@ -761,6 +764,7 @@
           side: r2(notes.filter(paired).length / n)
         };
       }
+      mel.context = leadContext(mel, ctx.bars, groups, paired, frames);
       var v = profile('verse'), c = profile('chorus');
       if (!v || !c || Math.abs(c.median - v.median) > 12) return null;
       return {
@@ -774,11 +778,105 @@
     return { frame: frame, finish: finish };
   }
 
+  // 同一段里，最突出的音和中置谐波线可能不是同一声部。按四小节比两条线，
+  // 不用“主歌 / 副歌”标签反推唱法；高声部、节奏念唱、合唱也不凭音高猜来源。
+  function leadContext(mel, bars, groups, paired, frames) {
+    if (!mel.present || !Array.isArray(bars) || bars.length < 16 || !groups.length) return null;
+    var notes = mel.notes, ni = 0, gi = 0, fi = 0;
+    // 强三次谐波会使前景音突然跳高十二度（约 19 半音）。若该音持续期间
+    // 多帧中置基频支持低十二度，且比原音更常见，只在比较动机时按低音算。
+    var motifPitches = notes.map(function (nt) {
+      while (fi < frames.length && frames[fi].t < nt.t0) fi++;
+      var start = fi, lower = 0, direct = 0;
+      while (fi < frames.length && frames[fi].t < nt.t1) {
+        var delta = nt.midi - frames[fi++].m;
+        if (Math.abs(delta - 19) < 1) lower++;
+        if (Math.abs(delta) < 1) direct++;
+      }
+      return lower > direct && lower >= Math.max(3, (fi - start) / 4) ? nt.midi - 19 : nt.midi;
+    });
+    var cells = bars.map(function (bar) {
+      // 各小节等分 16 格，空拍不算重合，跨小节的延音算进下一小节。
+      var grid = [], line = [], contour = [];
+      for (var k = 0; k < 16; k++) {
+        var t = bar.t0 + (bar.t1 - bar.t0) * (k + 0.5) / 16;
+        while (ni < notes.length && notes[ni].t1 <= t) ni++;
+        var m = ni < notes.length && notes[ni].t0 <= t ? notes[ni].midi : 0;
+        grid.push(m);
+        contour.push(m ? motifPitches[ni] : 0);
+      }
+      while (gi < groups.length && groups[gi].t < bar.t1) {
+        if (groups[gi].t >= bar.t0) line.push(groups[gi]);
+        gi++;
+      }
+      return { grid: grid, line: line, contour: contour };
+    });
+    function windowAt(i) {
+      var grid = [], line = [], contour = [];
+      for (var j = i; j < i + 4; j++) {
+        grid.push.apply(grid, cells[j].grid);
+        line.push.apply(line, cells[j].line);
+        contour.push.apply(contour, cells[j].contour);
+      }
+      var center = line.map(function (g) { return g.m; }), lead = grid.filter(Boolean);
+      if (center.length < 8 || lead.length < grid.length * 0.45) return null;
+      var pitch = median(center), motif = contour.filter(Boolean);
+      return {
+        grid: contour, lead: median(lead), register: median(motif), range: percentile(motif, 0.9) - percentile(motif, 0.1),
+        density: line.length / (bars[i + 3].t1 - bars[i].t0),
+        profile: {
+          time: r2(bars[i].t0), median: Math.round(pitch),
+          duration: r3(median(line.map(function (g) { return g.dur; }))),
+          side: r2(line.filter(paired).length / line.length),
+          concentration: r2(center.filter(function (m) { return Math.abs(m - pitch) <= 1.25; }).length / center.length)
+        }
+      };
+    }
+    var windows = [], close = [], far = [], fast = null, singalong = null;
+    for (var i = 0; i + 4 <= bars.length; i++) {
+      var x = windowAt(i);
+      windows.push(x);
+      if (!x) continue;
+      var p = x.profile;
+      if (i % 4 === 0) {
+        if (Math.abs(x.lead - p.median) <= 2) close.push(x.lead);
+        if (x.lead - p.median >= 9) far.push(x.lead);
+      }
+      // 找紧凑的同音短句。音高集中只是线索，不足以认定是说唱或乐器。
+      if (x.density >= 2 && p.concentration >= 0.7 && p.duration <= 0.19 && p.side < 0.5 &&
+          (!fast || p.duration < fast.duration || (p.duration === fast.duration && p.concentration > fast.concentration))) fast = p;
+    }
+    var mixed = close.length >= 2 && far.length >= 2 && median(far) - median(close) >= 7;
+    function repeats(a, b) {
+      if (!b || b.profile.side < 0.5 || Math.abs(b.register - b.profile.median) > 2) return false;
+      var same = 0;
+      for (var k = 0; k < a.grid.length; k++) if (a.grid[k] && a.grid[k] === b.grid[k]) same++;
+      return same >= 0.6 * a.grid.length;
+    }
+    // 尾段要同一轮廓至少连续三次、两侧有同音跟随、前景和中置音高一致。
+    // 同音持续、相同和弦上另奏一条线，不能算可跟唱的反复动机。
+    for (i = Math.floor(bars.length * 0.6); fast && i + 8 < windows.length; i++) {
+      if (singalong && i + 4 * singalong.repeats >= windows.length) break;
+      x = windows[i];
+      if (!x || x.profile.time <= fast.time || x.profile.median < fast.median + 2 ||
+          x.profile.duration < 1.25 * fast.duration || x.profile.side < fast.side + 0.2) continue;
+      if (!repeats(x, x) || x.range < 3 || x.range > 12 || new Set(x.grid.filter(Boolean)).size < 3) continue;
+      var n = 1;
+      while (repeats(x, windows[i + 4 * n])) n++;
+      if (n >= 3 && (!singalong || n > singalong.repeats)) {
+        singalong = x.profile;
+        singalong.repeats = n; singalong.bars = 4;
+      }
+    }
+    if (!singalong && !mixed) return null;
+    return { mixed: mixed, fast: singalong ? fast : null, singalong: singalong };
+  }
+
   function emptyMelody(nSec) {
     var secs = [];
     for (var i = 0; i < nSec; i++) secs.push({ voiced: 0, lo: null, hi: null, median: null, density: 0 });
     return {
-      present: false, phrasing: null, voiced: 0, notes: [], lo: null, hi: null, min: null, max: null, median: null, span: 0,
+      present: false, phrasing: null, context: null, voiced: 0, notes: [], lo: null, hi: null, min: null, max: null, median: null, span: 0,
       stepwise: 0, leap: 0, same: 0, bigLeap: 0, density: 0, offbeat: null, anticip: null,
       phrase: 0, phraseBars: null, phrases: 0,
       vibrato: { share: 0, rate: null, extent: null }, glide: 0, steady: 0,
@@ -846,7 +944,7 @@
     if (onProgress) onProgress(0.88);
     await tick();
     var result = describe(pitch, voiced, owner, SA, ctx, duration, frameRivals(SA, sel));
-    if (probe) result.phrasing = probe.finish();
+    if (probe) result.phrasing = probe.finish(result);
     return result;
   }
 
