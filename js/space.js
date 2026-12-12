@@ -368,7 +368,11 @@
       + (oneBand ? '；' + (oneBand.band === 'mid' ? '中频' : '高频') + '的尾巴露出 ' + Math.round(oneBand.late) + ' dB、左右不相干（侧声道占比高 ' + Math.round(oneBand.decor * 100) + ' 个百分点），'
         + (oneBand.band === 'mid' ? '高频' : '中频') + '读短是长尾巴把底子垫高、只看得到原声的陡降，按读得长的算' : '');
     var decTxt = decor === null ? '' : '；尾巴的侧声道占比比原声高 ' + Math.round(decor * 100) + ' 个百分点';
-    if (classOK) {
+    // 短衰减也可能只是乐器制音。读数分散时不据此断言整首是干声。
+    if (cls.id === 'dry' && out.conf < 0.5 && classOK) {
+      out.class = null;
+      out.why = '常见的衰减时间约为 ' + rt.toFixed(2) + ' 秒，置信度 ' + out.conf.toFixed(2) + '，无法据此确定全曲的干湿程度';
+    } else if (classOK) {
       out.why = '从 ' + all.n + ' 处“声音停下后的自由衰减”里量尾巴的斜率，最集中的是衰减 60 dB 约 ' + rt.toFixed(2) + ' 秒（' + Math.round(share * 100) + '% 落在它前后半个八度内，' + halfTxt + '）';
       out.why += decTxt + (cls.id === 'dry' ? '：尾巴在 ' + Math.round(lateMed) + ' dB 的可见范围内掉得很快，几乎没有混响，干声'
         : '：' + cls.zh + '级的混响' + (early !== null ? '，整段停下时尾巴比原声低约 ' + Math.round(early) + ' dB' : '')
@@ -957,7 +961,13 @@
     for (var u = lastOn; u < Math.min(n, lastOn + Math.round(0.2 * F.fps)); u++) pk = Math.max(pk, Ls[u]);
     var lvl = r1(pk - body), soft = pk < body - 12 ? '（最后一下本身就轻，比正常低 ' + Math.round(body - pk) + ' dB）' : '';
     if (decay >= 1.5) {
-      return { kind: 'ringout', sec: r1(decay), level: lvl, why: '最后一下在 ' + tL.toFixed(1) + ' 秒' + soft + '，之后不再有新的起音，余音衰减了 ' + decay.toFixed(1) + ' 秒'
+      // 区分“长音延响”和“突然收住、只剩很轻的尾巴”。不据此猜混响器类型。
+      var span = Math.round(0.25 * F.fps);
+      var before = db(meanOf(F.tot, Math.max(0, lastOn - span), lastOn));
+      var after = db(meanOf(F.tot, lastOn + span, lastOn + 2 * span));
+      var fastStop = before >= body - 6 && lvl >= -6 && before - after >= 15 && decay <= 4;
+      return { kind: 'ringout', sec: r1(decay), level: lvl, fastStop: fastStop, why: '最后一下在 ' + tL.toFixed(1) + ' 秒' + soft + '，之后不再有新的起音，余音衰减了 ' + decay.toFixed(1) + ' 秒'
+        + (fastStop ? '，收住后 0.25–0.5 秒的电平已比收住前低 ' + Math.round(before - after) + ' dB' : '')
         + (decay > 6 ? '（这么长的尾巴可能是延音、长混响，也可能是对最后一个长音做了淡出，分不清）' : '') };
     }
     return { kind: 'cold', sec: r1(decay), level: lvl, why: '最后一下' + soft + '之后 ' + decay.toFixed(1) + ' 秒内就没声了：干脆收住' };

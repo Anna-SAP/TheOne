@@ -2,7 +2,7 @@
  * THE ONE — Song2Prompt 配器听写
  *
  * listen.js 量的是节拍、鼓型、和声、段落；melody.js 听主旋律。这里回答“是什么在响”：
- *   乐器家族   钢琴（琴弦的非谐和）、失真吉他（中频被填满 + 音箱高频断崖）、铺底（整小节撑住的和弦音）、
+ *   乐器家族   钢琴（琴弦的非谐和）、失真吉他（中频、音箱高频滚降、闷音和放响的五度和弦）、铺底（整小节撑住的和弦音）、
  *              合成器领奏（要 melody：音高平、长音撑得住、电平不动）
  *   贝斯       超低频长音 / 合成器贝斯 / 拨弦式贝斯，滑音多不多，跟不跟和弦根音，是不是行走低音、持续低音，音区
  *   打击乐细节 拍手还是军鼓、段落开头有没有镲片、段落结尾有没有加花、踩镲有没有比十六分更密的滚奏
@@ -643,8 +643,118 @@
       for (var g = ga; g < gb; g++) if (eTot[g] >= eRef - 6) cl.push(H[g * nb + 6] - H[g * nb + 3]);
       var flat = vals.length >= 4 ? median(vals) : null, cliff = cl.length >= 4 ? median(cl) : null;
       var act = flat === null || cliff === null ? 0 : Math.min(clamp((flat - 0.25) / 0.15, 0, 1), clamp((-12 - cliff) / 6, 0, 1));
+      // 低通噪声同样可能中频平坦、高频滚降。还要常有清楚的低音谱峰（约 75–640 Hz）。
+      if (act >= 0.5) {
+        var pitched = 0;
+        for (var fr = fa; fr < fb; fr++) {
+          if (hf[fr] < 0) continue;
+          var row = fr * NB;
+          for (var k2 = 7; k2 < 60; k2++) {
+            var x = row + k2, lv = S[x];
+            if (lv < SP.fmax[fr] - 12 || lv < S[x - 1] || lv < S[x + 1]) continue;
+            if (lv - 0.5 * (Math.max(S[x - 3], S[x - 2]) + Math.max(S[x + 2], S[x + 3])) >= 14) { pitched++; break; }
+          }
+        }
+        if (pitched < vals.length * 0.2) act = 0;
+      }
       return { flat: flat, cliff: cliff, act: act };
     });
+  }
+
+  /**
+   * 镲片盖住音箱的高频滚降时，另找短促闷音和持续强力和弦成段交替的证据。
+   * 根音 f、五度 1.5f、八度 2f、共用分音 3f 要同时成峰。过载互调还会在 2.5f、3.5f
+   * 产生分音，干净的五度和弦通常没有。低八度贝斯也有这些泛音，所以只在 f/2 很弱、
+   * 起音时高频已滚降、低音还在而上中频迅速消退的地方认闷音，不从整首的平坦度推断奏法。
+   */
+  function guitarRiff(env, dist) {
+    var SP = env.SP, S = SP.S, NB = SP.NB, E = env.BS.E, H = env.H, nb = env.BS.nb;
+    var ref = percentile(SP.fmax, 0.9), tune = (env.tuning || 0) / 100;
+    var lastBin = Math.ceil(170 * 3.5 / HBIN) + 2, freq = new Float64Array(lastBin + 1);
+    function peak(row, hz) {
+      var k = Math.round(hz / HBIN);
+      for (var j = k - 1; j <= k + 1; j++) {
+        if (Math.abs(freq[j] - hz) <= Math.max(3, hz * 0.015)) return S[row + j];
+      }
+      return -200;
+    }
+    var info = env.bars.map(function (bar) {
+      var a = clamp(Math.ceil(frameOf(SP, bar.t0)), 0, SP.n), b = clamp(Math.ceil(frameOf(SP, bar.t1)), 0, SP.n);
+      var notes = {}, best = { n: 0, inter: 0, hits: 0 }, low = [], mid = [];
+      for (var t = a; t < b; t++) {
+        // 两套频谱帧移相同，短窗中心约晚一帧才和长窗对齐。
+        var g = (t + 1) * nb, row = t * NB, mx = SP.fmax[t];
+        low.push(H[g]); mid.push(Math.max(H[g + 2], H[g + 3]));
+        if (mx < ref - 30 || mx < -85) continue;
+        // 只对低频谱峰插值，避开相邻的 FFT 格子重复计数。
+        for (var j = 5; j <= lastBin; j++) {
+          var v = S[row + j], l = S[row + j - 1], r = S[row + j + 1];
+          freq[j] = v >= mx - 30 && v >= l && v > r ? (j + 0.5 * (l - r) / (l + r - 2 * v)) * HBIN : 0;
+        }
+        for (var k = 6; k <= 16; k++) {
+          if (freq[k] < 66 || freq[k] > 170 || S[row + k] < mx - 16) continue;
+          var midi = midiOf(freq[k]) - tune, m = Math.round(midi);
+          if (Math.abs(midi - m) > 0.42) continue;
+          var f = 440 * Math.pow(2, (m + tune - 69) / 12);
+          if (peak(row, 1.5 * f) < mx - 18 || peak(row, 2 * f) < mx - 18 || peak(row, 3 * f) < mx - 20) continue;
+          var note = notes[m] || (notes[m] = { m: m, n: 0, inter: 0, hits: 0, last: -10 });
+          note.n++;
+          if (note.n > best.n) best = note;
+          var i5 = peak(row, 2.5 * f), i7 = peak(row, 3.5 * f);
+          if (Math.max(i5, i7) < mx - 23) break;
+          note.inter++;
+          var sub = row + Math.round(0.5 * f / HBIN);
+          if (Math.max(S[sub - 1], S[sub], S[sub + 1]) >= mx - 18) break;
+          // 约 93 ms 内 700 Hz–3.2 kHz 至少掉 10 dB，且不是一次鼓或镲片的起音。
+          var end = Math.max(E[g + 2], E[g + 3]), attack = end, at = g;
+          for (var p = g - nb; p >= Math.max(0, g - 4 * nb); p -= nb) {
+            var level = Math.max(E[p + 2], E[p + 3]);
+            if (level > attack) { attack = level; at = p; }
+          }
+          if (attack - end >= 10 && attack >= mx - 15 && end <= mx - 12 &&
+              E[at + 6] <= E[at + 3] - 16 && E[at + 5] <= E[at + 3] - 9) {
+            if (t - note.last >= 6) note.hits++;
+            note.last = t;
+          }
+          break;
+        }
+      }
+      // 小节里重复证据最多的同一个根音，不能用散落在不同音高的偶合凑数。
+      var floor = percentile(mid, 0.2);
+      return { note: best, frames: b - a, rel: floor - median(low), spread: percentile(mid, 0.8) - floor };
+    });
+    var muted = [], open = [], hits = 0, roots = {}, common = {}, art = info.map(function () { return null; });
+    info.forEach(function (b, i) {
+      var q = b.note;
+      if (q.hits && q.n >= 6 && q.inter >= 3 && b.rel < -20) {
+        art[i] = 'muted'; muted.push(b.rel); hits += q.hits; roots[q.m] = true;
+      }
+    });
+    if (muted.length < 3 || hits < 5 || Object.keys(roots).length < 2) return null;
+    var base = median(muted);
+    info.forEach(function (b, i) {
+      var q = b.note, d = dist[i];
+      // 放响段允许镲片抬高 8 kHz 以上，仍须中频有厚度、稳定，且同一组五度分音多次出现。
+      if (art[i] || q.n < 5 || q.inter < 3 || b.rel < base + 8 || b.spread > 9 ||
+          d.cliff === null || d.cliff > -4 || d.flat < 0.1 || d.flat > 0.7) return;
+      if (d.flat < 0.24 && q.inter < b.frames * 0.15) return;
+      art[i] = 'open'; open.push(b.rel);
+      if (roots[q.m]) common[q.m] = true;
+    });
+    if (open.length < 4 || Object.keys(common).length < 2) return null;
+    // 混音里能复认五度和弦，但奏法被人声或鼓盖掉的小节，只记乐器活跃，不猜闷音或放响。
+    var act = info.map(function (b, i) {
+      if (art[i]) return 1;
+      var q = b.note;
+      return Math.max(dist[i].act, roots[q.m] && q.n >= Math.max(4, b.frames * 0.06) ? 0.6 : 0);
+    });
+    // 保留原先的频谱读数，按放响小节统计；镲片混入后这些小节的滚降本身并不强。
+    var ringing = dist.filter(function (d, i) { return art[i] === 'open'; });
+    return { act: act, evidence: {
+      flatness: r2(median(ringing.map(function (d) { return d.flat; }))),
+      cliffDb: r1(median(ringing.map(function (d) { return d.cliff; }))),
+      mutedRiff: true, articulation: art, mutedBars: muted.length, openBars: open.length,
+      mutedHits: hits, midLiftDb: r1(median(open) - base) } };
   }
 
   // ---------- 铺底：整小节撑住、不衰减、中途不再起音的和弦音 ----------
@@ -1398,7 +1508,18 @@
     var distN = distAct.filter(function (v) { return v >= 0.5; }).length;
     // 整首要有四分之一以上的小节够格：只在零星几个小节冒头的（Trance 的超级锯齿、Techno 的噪声合成器）不算
     var distConf = distN >= 8 && dShare >= 0.25 ? clamp(0.6 + 0.5 * (dShare - 0.25), 0, 0.9) : 0;
-    if (distConf >= 0.45) {
+    var riff = guitarRiff(env, dist);
+    if (riff) {
+      var ge = riff.evidence;
+      distAct = riff.act;
+      ge.share = r2(shareOf(distAct));
+      ge.bars = distAct.filter(function (v) { return v >= 0.5; }).length;
+      var riffConf = clamp(0.65 + 0.01 * Math.min(ge.mutedHits - 5, 6) + 0.005 * Math.min(ge.openBars - 4, 12), 0.65, 0.77);
+      add('distorted_guitar', Math.max(distConf, riffConf), distAct,
+        ge.mutedBars + ' 个小节有 ' + ge.mutedHits + ' 次短促闷音，约 0.1 秒内上中频掉了至少 10 dB，低音仍在。' +
+        ge.openBars + ' 个小节有持续的五度和弦，700 Hz–3.2 kHz 相对低音抬高 ' + ge.midLiftDb +
+        ' dB。两处都有根音、五度、八度和互调分音，符合过载电吉他的特征', ge);
+    } else if (distConf >= 0.45) {
       add('distorted_guitar', distConf, distAct,
         pct(dShare) + ' 的小节中频（400 Hz–3 kHz）的持续部分平坦度 ' + r2(dFlat) + '（干净的琴和人声在 0.1 以下），8 kHz 以上比 1.5–3 kHz 低 ' + Math.round(-dCliff) + ' dB：谐波之间被失真填满，高频是音箱式的断崖',
         { bars: distN, share: r2(dShare), flatness: r2(dFlat), cliffDb: r1(dCliff) });
@@ -1420,8 +1541,8 @@
     var bass = bassAnalysis(env);
 
     // 铺底
-    var pads = padBars(env, bass.kind !== 'none' ? env.bassLine || env.bnotes : null), padAct = pads.map(function (p, i) { return dist[i].act >= 0.5 ? 0 : p.act; });
-    var padN = pads.filter(function (p, i) { return p.pcs >= 3 && dist[i].act < 0.5; }).length, padShare = nBar ? padN / nBar : 0;
+    var pads = padBars(env, bass.kind !== 'none' ? env.bassLine || env.bnotes : null), padAct = pads.map(function (p, i) { return distAct[i] >= 0.5 ? 0 : p.act; });
+    var padN = pads.filter(function (p, i) { return p.pcs >= 3 && distAct[i] < 0.5; }).length, padShare = nBar ? padN / nBar : 0;
     // 真实曲目里拨弦吉他踩着延音也能凑到两成多的小节（原声吉他 0.24），所以要三成以上才报
     var padConf = padN >= 8 && padShare >= 0.3 ? clamp(0.5 + (padShare - 0.3), 0, 0.9) : 0;
     if (padConf >= 0.45) {

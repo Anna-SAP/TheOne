@@ -245,16 +245,22 @@
   }
 
   /**
-   * 提示词卡片的先后和宽窄：Suno 完整版 → 精简版（选了纯音乐时旁边是 Exclude）→ 升华版 → 完整描述 → Udio → Musicful →
+   * 提示词卡片的先后和宽窄：制作人描述 → Suno 完整版 → 精简版（选了纯音乐时旁边是 Exclude）→ 升华版 → 完整描述 → Udio → Musicful →
    * 歌词框两版并排。精简版旁边没有 Exclude 时占满一行，免得右边空一块
    */
   function cardPlan(P) {
     var exclude = !!(P && P.suno && P.suno.exclude);
     var plan = [{ id: 'full', wide: true }, { id: 'short', wide: !exclude }];
+    if (P && P.producer && P.producer.en && P.producer.zh) plan.unshift({ id: 'producer', wide: true });
     if (exclude) plan.push({ id: 'exclude', wide: false });
     if (P && P.elevate && P.elevate.en && P.elevate.changes && P.elevate.changes.length) plan.push({ id: 'elevate', wide: true });
     if (P && P.brief && P.brief.en) plan.push({ id: 'brief', wide: true });
     return plan.concat([{ id: 'udio', wide: true }, { id: 'musicful', wide: true }, { id: 'lyricsRich', wide: false }, { id: 'lyricsBare', wide: false }]);
+  }
+
+  // 同一首歌可以改选主唱。退出人声模式时清空人工校对，避免下次打开时带回旧描述。
+  function voiceDetailsFor(vocal, current) {
+    return vocal === 'male' || vocal === 'female' || vocal === 'duet' ? current || {} : null;
   }
 
   /**
@@ -300,8 +306,8 @@
     ['段落与能量', '前奏、主歌、副歌、桥段从哪一小节开始，各响多少'],
     ['编曲', '每一段有哪些声部、谁进谁出，鼓什么时候进来，响度和高中低频在哪一段撑满、哪一段抽空'],
     ['低频', '60 Hz 以下的超低频占多少，是长音还是短促，是不是单声道'],
-    ['和声', '调、每段的和弦循环，罗马数字和简谱级数'],
-    ['旋律与人声', '主旋律从哪个音到哪个音、每段在哪个音区，级进还是大跳，颤音和滑音多不多；男声女声听不出，你来选'],
+    ['和声', '调、段内和跨段的和弦循环、低音走向，罗马数字和简谱级数'],
+    ['旋律与人声', '主旋律的音域、音区、音程、颤音和滑音，以及主副歌的差别。主唱和演唱语言由你确认'],
     ['配器', '从起音、衰减和泛音推断乐器家族（只认钢琴、失真吉他、Pad、合成器主音四类），贝斯是超低频长音、合成器还是拨弦，有没有拍手、镲和加花'],
     ['音色与混音', '响度、动态、亮度、各频段的声场宽度、侧链泵感'],
     ['空间与效果', '混响长短和干湿、底噪和 lo-fi 质感、段落交界的上扬音效和骤停，开头怎么进、结尾怎么收'],
@@ -346,7 +352,7 @@
     chooseFile: chooseFile, plainClick: plainClick, sectionNamer: sectionNamer, ROLE_ZH: ROLE_ZH, ROLE_ZH_EDM: ROLE_ZH_EDM,
     noteName: noteName, arrCellText: arrCellText, arrangementModel: arrangementModel, arrangementCaption: arrangementCaption,
     melodyModel: melodyModel, melodyLabel: melodyLabel, markPhrases: markPhrases, splitStyle: splitStyle, elevateDiff: elevateDiff, stageText: stageText, GROUP_ZH: GROUP_ZH, LAYERS: LAYERS,
-    chartDensity: chartDensity, cardPlan: cardPlan
+    chartDensity: chartDensity, cardPlan: cardPlan, voiceDetailsFor: voiceDetailsFor
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = pure;
   if (typeof document === 'undefined') return;
@@ -364,7 +370,7 @@
   var NOTES = { one: '爆款试听室 · 只选一首', s2p: '扒带室 · 一首歌，一串提示词' };
   var TITLES = { one: 'THE ONE 爆款试听室', s2p: 'Song2Prompt · THE ONE' };
 
-  var state = { busy: false, seq: 0, track: null, res: null, vocal: '', hosts: null, briefOpen: false };
+  var state = { busy: false, seq: 0, track: null, res: null, vocal: '', voiceDetails: null, hosts: null, briefOpen: false };
 
   // ---------- 两个模块之间切换（#song2prompt） ----------
 
@@ -445,6 +451,7 @@
     extraNote = extraNote || '';
     setBusy(true);
     state.vocal = '';  // 人声是给这一首选的，换歌就清空
+    state.voiceDetails = null;
     state.briefOpen = false;
     ui.stopPlayback();
     el.result.hidden = true;
@@ -551,7 +558,7 @@
     var count = (o.countPrefix || '') + o.text.length + ' 字符' + (o.limit ? ' / 上限 ' + o.limit : '');
     var copies = o.copies || [{ name: name, get: function () { return o.text; } }];
     var body = [
-      o.pre || h('pre', { class: 'prompt-text', text: o.text }),
+      o.pre || h('pre', { class: 'prompt-text', lang: 'en', text: o.text }),
       o.zh ? (typeof o.zh === 'string' ? h('p', { class: 'prompt-zh', text: o.zh }) : o.zh) : null
     ];
     var box = h('div', { class: 'prompt-card' + (o.wide ? ' is-wide' : '') });
@@ -619,6 +626,20 @@
     });
   }
 
+  function bilingualCopies(name, text) {
+    var en = { base: text.zh ? '复制英文' : '复制', name: name + '（英文）', get: function () { return text.en; } };
+    return text.zh ? [en, { base: '复制中文', name: name + '（中文）', get: function () { return text.zh; } }] : [en];
+  }
+
+  function producerCard(P) {
+    var box = card({
+      tool: 'Song2Prompt', label: '制作人描述', text: P.en, zh: P.zh, wide: true, countPrefix: '英文 ',
+      copies: bilingualCopies('Song2Prompt · 制作人描述', P)
+    });
+    box.classList.add('prompt-producer');
+    return box;
+  }
+
   /** 完整描述：英文放 pre（复制它），中文逐段放在下面；两份各有一个复制按钮。全文很长，先收起，按钮展开 */
   function briefCard(B) {
     var paras = B.parts && B.parts.length ? B.parts.map(function (p) { return p.zh; }) : String(B.zh || '').split(/\n{2,}/);
@@ -633,13 +654,14 @@
       tool: 'Song Brief', label: '完整描述（复刻用）', text: B.en, wide: true, zh: zh, countPrefix: B.zh ? '英文 ' : '',
       // 换人声会重画卡片：展开过的就保持展开
       fold: long ? { open: '展开完整描述', close: '收起完整描述', expanded: state.briefOpen, onToggle: function (v) { state.briefOpen = v; } } : null,
-      copies: [{ base: B.zh ? '复制英文' : '复制', name: name + '（英文）', get: function () { return B.en; } }].concat(B.zh ? [{ base: '复制中文', name: name + '（中文）', get: function () { return B.zh; } }] : [])
+      copies: bilingualCopies(name, B)
     });
   }
 
   function promptsSection(w) {
     var P = w.prompts, box = h('div', { class: 'prompts' });
     var make = {
+      producer: function () { return producerCard(P.producer); },
       full: function (wide) { return promptCard('Suno', 'Style 完整版（v4.5 及以后）', P.suno.full, '中文释义：' + P.suno.zh, 1000, wide); },
       short: function (wide) { return promptCard('Suno', 'Style 精简版（v4 等 200 字符上限的版本）', P.suno.short, P.suno.shortZh ? '中文释义：' + P.suno.shortZh : null, 200, wide); },
       exclude: function (wide) { return promptCard('Suno', 'Exclude Styles（排除）', P.suno.exclude, '你选了纯音乐：把人声排除掉。', null, wide); },
@@ -664,26 +686,60 @@
       ]);
     });
     return h('div', { class: 'table-scroll' }, [h('table', { class: 'tags' }, [
-      h('thead', {}, [h('tr', {}, [h('th', { scope: 'col', text: '描述词' }), h('th', { scope: 'col', text: '中文' }), h('th', { scope: 'col', text: '类别' }), h('th', { scope: 'col', text: '依据（量到的）' })])]),
+      h('thead', {}, [h('tr', {}, [h('th', { scope: 'col', text: '描述词' }), h('th', { scope: 'col', text: '中文' }), h('th', { scope: 'col', text: '类别' }), h('th', { scope: 'col', text: '依据与来源' })])]),
       h('tbody', {}, rows)
     ])]);
   }
 
-  /** 人声选择：男女听不出来，由你选；量到了主旋律就在下面给一句音区读数做参考，但不替你选 */
+  /** 选项和输出共用 prompt 的词表。没有确认的项目留空。 */
+  function voicePanel() {
+    var summary = h('summary', { text: '补充人声细节（可选）' });
+    var fields = prompt.VOICE_DETAILS.map(function (field) {
+      var select = h('select', { name: field.id }, [h('option', { value: '', text: '不指定' })].concat(
+        field.choices.map(function (c) { return h('option', { value: c.id, text: c.zh }); })
+      ));
+      select.addEventListener('change', function () {
+        if (select.value) state.voiceDetails[field.id] = select.value;
+        else delete state.voiceDetails[field.id];
+        var count = Object.keys(state.voiceDetails).length;
+        summary.textContent = '补充人声细节（' + (count ? '已选 ' + count + ' 项' : '可选') + '）';
+        renderPrompts();
+      });
+      return h('label', {}, [h('span', { text: field.label }), select]);
+    });
+    return h('details', { class: 'voice-details' }, [
+      summary, h('p', { text: '只选你能确认的细节。下方依据表会标明哪些词来自你的选择。' }),
+      h('div', { class: 'voice-fields' }, fields)
+    ]);
+  }
+
   function vocalPicker(hint) {
     var box = h('div', { class: 'vocal-pick', role: 'group', 'aria-label': '人声' });
-    box.appendChild(h('span', { class: 'vocal-label', text: '唱的是谁我听不出来，你来选：' }));
-    VOCAL_CHOICES.forEach(function (c) {
-      var on = state.vocal === c[0];
-      box.appendChild(h('button', {
-        class: 'chip', type: 'button', 'aria-pressed': on ? 'true' : 'false', text: c[1],
-        onclick: function () { if (state.vocal !== c[0]) { state.vocal = c[0]; renderPrompts(); } }
-      }));
+    box.appendChild(h('span', { class: 'vocal-label', text: '人声（手动确认）' }));
+    var panel = null;
+    var buttons = VOCAL_CHOICES.map(function (c) {
+      return h('button', {
+        class: 'chip', type: 'button', 'aria-pressed': String(state.vocal === c[0]), text: c[1],
+        onclick: function () {
+          if (state.vocal === c[0]) return;
+          state.vocal = c[0];
+          state.voiceDetails = voiceDetailsFor(state.vocal, state.voiceDetails);
+          buttons.forEach(function (btn, i) { btn.setAttribute('aria-pressed', String(state.vocal === VOCAL_CHOICES[i][0])); });
+          if (state.voiceDetails && !panel && prompt.VOICE_DETAILS && prompt.VOICE_DETAILS.length) {
+            panel = voicePanel();
+            box.appendChild(panel);
+          } else if (!state.voiceDetails && panel) {
+            panel.remove();
+            panel = null;
+          }
+          renderPrompts();
+        }
+      });
     });
-    if (hint) {
-      box.setAttribute('aria-describedby', 's2p-vocal-hint');
-      box.appendChild(h('p', { id: 's2p-vocal-hint', class: 'vocal-hint', text: hint }));
-    }
+    buttons.forEach(function (btn) { box.appendChild(btn); });
+    box.setAttribute('aria-describedby', 's2p-vocal-hint');
+    box.appendChild(h('p', { id: 's2p-vocal-hint', class: 'vocal-hint',
+      text: '按主唱选择。同一人叠唱或加和声时，仍选单人主唱。' + (hint || '') }));
     return box;
   }
 
@@ -846,9 +902,13 @@
     ]);
   }
 
+  function writePrompts() {
+    return prompt.write(state.res, { vocal: state.vocal || undefined, voiceDetails: state.voiceDetails || undefined });
+  }
+
   function render() {
     var res = state.res, track = state.track, f = res.f, d = res.d;
-    var w = prompt.write(res, { vocal: state.vocal || undefined });
+    var w = writePrompts();
     var roleName = sectionNamer(w.blocks, prompt.ROLE_ZH, prompt.ROLE_ZH_EDM);
     var root = el.result;
     root.textContent = '';
@@ -874,13 +934,13 @@
     root.appendChild(body);
 
     // 2. 提示词
-    var promptHost = h('div', { id: 's2p-prompts' });
+    var promptHost = h('div');
     body.appendChild(h('section', { class: 'block', 'aria-labelledby': 's2p-h-prompts' }, [
       h('div', { class: 'block-head' }, [
         h('h2', { id: 's2p-h-prompts', text: '提示词' }),
-        h('p', { text: 'Suno 完整版的顺序按它推荐的写法：曲风 → 速度与律动 → 调与和声 → 情绪 → 人声或主旋律 → 配器 → 鼓 → 编曲 → 混音与空间。「完整描述」把量到的全部写成一份长文，不受字数上限，复刻时当说明书用。没写歌手名字：这些工具不认，也不该认。BPM 和调只是方向，生成出来的歌不一定严格照做。' })
+        h('p', { text: '先看「制作人描述」，再按需要复制 Suno、Udio 或 Musicful 提示词。想逐段核对编曲，可以展开「完整描述」。' })
       ]),
-      promptHost,
+      h('div', { id: 's2p-prompts' }, [vocalPicker(w.vocalHint), promptHost]),
       h('p', { class: 's2p-live', role: 'status', 'aria-live': 'polite' })
     ]));
 
@@ -932,21 +992,17 @@
     if (moveFocus) root.querySelector('.one-name').focus({ preventScroll: true });
   }
 
-  /** 换人声只重写提示词和标签表，解读和图不动 */
+  /** 只重写卡片和依据表，保留人声控件的焦点与折叠状态 */
   function renderPrompts(w) {
     if (!state.res || !state.hosts) return;
-    if (!w) w = prompt.write(state.res, { vocal: state.vocal || undefined });
+    if (!w) { w = writePrompts(); announce('提示词和依据表已更新'); }
     var promptHost = state.hosts.prompt, tagHost = state.hosts.tag, tagNote = state.hosts.tagNote;
-    var focusIdx = -1;
-    var oldPick = promptHost.querySelector('.vocal-pick');
-    if (oldPick && oldPick.contains(document.activeElement)) focusIdx = Array.prototype.indexOf.call(oldPick.querySelectorAll('.chip'), document.activeElement);
     promptHost.textContent = '';
-    promptHost.appendChild(vocalPicker(w.vocalHint));
     promptHost.appendChild(promptsSection(w));
-    if (focusIdx >= 0) promptHost.querySelectorAll('.vocal-pick .chip')[focusIdx].focus();
     tagHost.textContent = '';
     tagHost.appendChild(tagTable(w));
-    tagNote.textContent = '提示词里的每一个描述词，以及它背后量到的数。人声那一行是你选的，不是听出来的。' +
+    tagNote.textContent = '下表列出 Suno Style 的描述词和依据。' +
+      (w.tags.some(function (t) { return t.user; }) ? '斜体行来自你的手动选择。' : '') +
       (w.tags.some(function (t) { return t.group === 'elevate'; }) ? '类别写着「升华版」的几行只在升华版里：不是原曲的样子，是照着原曲量到的数往前推一步的建议。' : '');
   }
 

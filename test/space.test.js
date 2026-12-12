@@ -334,6 +334,13 @@ test('结尾：最后一下和弦自然响 3 秒 → ringout', async () => {
   const r = await run(B, ctxOf(cut(copy(BASE), 40)));
   assert.equal(r.ending.kind, 'ringout', r.ending.why);
   assert.ok(r.ending.sec >= 1.2 && r.ending.sec <= 4.5, '余音 ' + r.ending.sec);
+  assert.equal(r.ending.fastStop, false, r.ending.why);
+
+  // 同一和弦，起音后很快收住，只剩一条低电平的尾巴。
+  gain(B, t => t >= 39.5 && t < 40 ? 2 : t < 40.12 ? 1 : 0.15);
+  const stopped = await run(B, ctxOf(cut(copy(BASE), 40)));
+  assert.equal(stopped.ending.kind, 'ringout', stopped.ending.why);
+  assert.equal(stopped.ending.fastStop, true, stopped.ending.why);
 });
 
 // ---------- 段落之间：上升音效、断点 ----------
