@@ -235,6 +235,51 @@ test('音域图：全曲音域用块里的稳健音域（和正文一致），�
   assert.match(s2p.melodyLabel({ lo: 61, hi: 80, sections: [{ label: '副歌', lo: 61, hi: 85, median: 70 }] }), /^主旋律音域图，全曲 C♯4–A♭5。按段落：副歌 C♯4–C♯6，中位 B♭4$/);
 });
 
+// 和 prompt.js 给旋律块的 range.notes 一样的两张表
+const SHARP = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'];
+const FLAT = ['C', 'D♭', 'D', 'E♭', 'E', 'F', 'G♭', 'G', 'A♭', 'A', 'B♭', 'B'];
+
+test('音域图按这首歌的拼法写音名：升号调全是 ♯、降号调全是 ♭，刻度、条上的音名、读屏文字都一样', () => {
+  const secs = [{ label: '主歌 1', lo: 60, hi: 80, median: 66 }, { label: '副歌 1', lo: 60, hi: 85, median: 68 }];
+  // C♯ 大调：正文写 C♯4–G♯5，图上不能冒出 A♭5
+  const sharp = { lo: 61, hi: 80, notes: SHARP, flat: false, sections: secs };
+  const label = s2p.melodyLabel(sharp);
+  assert.equal(label, '主旋律音域图，全曲 C♯4–G♯5。按段落：主歌 1 C4–G♯5，中位 F♯4；副歌 1 C4–C♯6，中位 G♯4');
+  assert.ok(!/♭/.test(label), label);
+  const m = s2p.melodyModel(sharp);
+  assert.deepEqual([m.loName, m.hiName], ['C♯4', 'G♯5']);
+  assert.deepEqual(m.cols.map(c => c.hiName), ['G♯5', 'C♯6']);
+  for (const c of m.cols.concat(m.ticks)) assert.ok(!/♭/.test(c.text || c.name), c.text || c.name);
+  // 降号调：同一组音高全写成 ♭
+  const flat = s2p.melodyLabel({ lo: 61, hi: 80, notes: FLAT, flat: true, sections: secs });
+  assert.equal(flat, '主旋律音域图，全曲 D♭4–A♭5。按段落：主歌 1 C4–A♭5，中位 G♭4；副歌 1 C4–D♭6，中位 A♭4');
+  assert.ok(!/♯/.test(flat), flat);
+  // 没给音名表或给的不像一张表：退回中性拼法，照样能画
+  for (const notes of [undefined, null, SHARP.slice(0, 11), SHARP.map((n, i) => (i === 3 ? 'Dis' : n)), SHARP.map((n, i) => (i === 3 ? 4 : n))]) {
+    assert.equal(s2p.melodyLabel({ lo: 61, hi: 80, notes, sections: secs }), '主旋律音域图，全曲 C♯4–A♭5。按段落：主歌 1 C4–A♭5，中位 F♯4；副歌 1 C4–C♯6，中位 A♭4', String(notes));
+  }
+});
+
+test('示例：音域图上的每个音名都是这首歌那套拼法，全曲音域和旋律块的“音域”一模一样（升号调、降号调都试）', async () => {
+  const keyed = (res, tonic, mode) => { const r = structuredClone(res); Object.assign(r.d.key, { tonic, mode }); return r; };
+  let checked = 0;
+  for (const { spec, res } of await runs()) {
+    // 示例自己的调，再强行改成 C♯ 大调（升号）和 E♭ 大调（降号）：音高一样，拼法跟着调走
+    for (const [r, why] of [[res, '原调'], [keyed(res, 1, 'major'), 'C♯ 大调'], [keyed(res, 3, 'major'), 'E♭ 大调']]) {
+      const mel = prompt.write(r, {}).blocks.find(b => b.id === 'melody');
+      if (!mel || !mel.range || !s2p.melodyModel(mel.range)) continue;
+      const tag = spec.name + ' · ' + why, notes = mel.range.notes, label = s2p.melodyLabel(mel.range);
+      assert.equal(notes.length, 12, tag);
+      for (const n of label.match(/[A-G][♯♭]?(?=-?\d)/g)) assert.ok(notes.includes(n), `${tag}: 图上的 ${n} 不是这首歌的拼法（${notes.join(' ')}）`);
+      assert.ok(!(/♯/.test(label) && /♭/.test(label)), `${tag}: 一张图里 ♯ ♭ 混用：${label}`);
+      const range = (mel.stats.find(x => x[0] === '音域') || [])[1];
+      if (range && /–/.test(range)) assert.ok(label.startsWith('主旋律音域图，全曲 ' + range + '。'), `${tag}: 图 ${label.slice(0, 30)} ≠ 正文 ${range}`);
+      checked++;
+    }
+  }
+  assert.ok(checked >= 6, '至少两首示例有主旋律：' + checked);
+});
+
 test('音域图的读屏文字：全曲音域，再逐段说', () => {
   assert.equal(s2p.melodyLabel(MEL), '主旋律音域图，全曲 A3–E5。按段落：前奏 几乎没有主旋律；主歌 1 A3–C5，中位 E4；副歌 1 C4–E5，中位 A4；桥段 只有 D4 一个音');
 });

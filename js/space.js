@@ -150,7 +150,7 @@
       if (hasS) for (var i = 0; i < N; i++) { re[i] = m[off + i] * win[i]; im[i] = s[off + i] * win[i]; }
       else for (var i2 = 0; i2 < N; i2++) { re[i2] = m[off + i2] * win[i2]; im[i2] = 0; }
       fft(re, im, T);
-      var row = fr * NB, lsum = 0, bsum = 0, asum = 0, mb = 0, sb = 0, sa = 0, ma = 0, body = 0, lgA = 0;
+      var row = fr * NB, lsum = 0, bsum = 0, asum = 0, mb = 0, sb = 0, sa = 0, ma = 0, body = 0, lgA = 0, doFl = (fr & 3) === 0;
       for (var b = 1; b < KTOP; b++) {
         var j = N - b, ar = re[b], ai = im[b], br = re[j], bi = im[j];
         var pm = ((ar + br) * (ar + br) + (ai - bi) * (ai - bi)) * 0.25 * norm;
@@ -161,13 +161,14 @@
         if (b >= K150) {
           body += pm;
           var ps = ((ai + bi) * (ai + bi) + (ar - br) * (ar - br)) * 0.25 * norm;
-          if (b < K4k) { mb += pm; sb += ps; } else { ma += pm; sa += ps; lgA += Math.log(pm + 1e-20); }
+          if (b < K4k) { mb += pm; sb += ps; } else { ma += pm; sa += ps; if (doFl) lgA += Math.log(pm + 1e-20); }
           if (bk >= 0) { bands[row + bk] += pm; sBands[row + bk] += ps; }
         } else if (bk >= 0) bands[row + bk] += pm;
       }
       lo[fr] = lsum; below[fr] = bsum; above[fr] = asum; tot[fr] = bsum + asum; air[fr] = ma;
-      // 4 kHz 以上的谱平坦度（几何均值 / 算术均值）：噪声接近 1，泛音一根根的乐音接近 0
-      airFlat[fr] = ma > 1e-16 * (KTOP - K4k) ? Math.min(1, Math.exp(lgA / (KTOP - K4k)) / (ma / (KTOP - K4k))) : 0;
+      // 4 kHz 以上的谱平坦度（几何均值 / 算术均值）：噪声接近 1，泛音一根根的乐音接近 0。
+      // 只拿来取一段时间的中位数，每 4 帧（46 ms）算一次就够，省下逐频点的对数；没算的帧记 −1
+      airFlat[fr] = !doFl ? -1 : ma > 1e-16 * (KTOP - K4k) ? Math.min(1, Math.exp(lgA / (KTOP - K4k)) / (ma / (KTOP - K4k))) : 0;
       mBody[fr] = mb; sBody[fr] = sb; sAir[fr] = sa;
       // 85% 滚降点（150 Hz 以上），记 log2(Hz)
       var cum = 0, rk = KTOP - 1, lim = 0.85 * body;
@@ -784,7 +785,9 @@
    */
   var RISER_TILT = 6;   // 高频比 2 kHz 以下多抬 6 dB 以上
   var RISER_FLOOR = 25; // 高频底子低于全曲中位 25 dB 的一律按 −25 dB 算：近乎数字静音的底子随便动一下就是几十 dB，不能当“抬升”
-  var RISER_NOISE = +(typeof process !== 'undefined' && process.env.RISER_NOISE || 0); // TMP 标定
+  // 上升音效要像噪声：抬到顶的那半段 4 kHz 以上平坦度的中位数。语料里真的噪声上升音效 0.31–0.47
+  // （house 两处、techno、synthwave、cinematic），扫弦 / 人声（male-folk）、弦乐、古风、dnb 的渐强乐句只有 0.04–0.06
+  var RISER_NOISE = 0.2;
   var RISER_BODY = 4;   // 2 kHz 以下最多跟着抬 4 dB：上升音效是叠在一层稳定的底子上的效果声，整体一起变响的是渐强 / 推子
   function risersOf(F, sections, beats, meter, airMed, isLp, fades) {
     var out = [];
@@ -801,6 +804,8 @@
     function inFade(ta, tb) { return (fades || []).some(function (f) { return Math.min(f[1], tb) - Math.max(f[0], ta) > 0.5 * (tb - ta); }); }
     function beatBody(k) { var a = frameAt(F, beats[k]), b = frameAt(F, beats[k + 1]); return b > a ? db(meanOf(F.below, a, b)) : NaN; }
     for (var i = 1; i < sections.length; i++) {
+      // 前后两段是同一种段落（主歌接主歌）：写出来的曲式里是同一段，中间不算进入新段落，不找上升音效
+      if (sections[i].role && sections[i].role === sections[i - 1].role) continue;
       var st = sections[i].start, kb = -1;
       for (var k = 0; k < beats.length; k++) if (Math.abs(beats[k] - st) < 0.5 * (beats[Math.min(k + 1, beats.length - 1)] - beats[Math.max(0, k - 1)]) / 2 + 0.03) { kb = k; break; }
       if (kb < 4) continue;
@@ -853,7 +858,7 @@
       // 扫弦、人声、弦乐一句一句渐强时高频也会单独往上走，可那是一根根泛音，平坦度只有噪声的几分之一
       if (best) {
         var fa = frameAt(F, 0.5 * (best.t0 + best.t1)), fb = frameAt(F, best.t1), fl = [];
-        for (var q3 = fa; q3 < fb; q3++) if (airDb[q3] > floorMin) fl.push(F.airFlat[q3]);
+        for (var q3 = fa; q3 < fb; q3++) if (F.airFlat[q3] >= 0 && airDb[q3] > floorMin) fl.push(F.airFlat[q3]);
         best.noise = fl.length ? median(fl) : 0;
         if (best.noise < RISER_NOISE) best = null;
       }

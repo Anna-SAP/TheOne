@@ -815,6 +815,32 @@
     return tot >= 5 ? close / tot : null;
   }
 
+  /** 一组低音区音符的衰减（0.2 s 以上、量得出衰减的音按时长加权的中位数，dB/s）；不到 6 个音返回 null */
+  function decayOf(notes) {
+    var it = notes.filter(function (nt) { return nt.dur >= 0.2 && nt.decay !== null && nt.decay !== undefined; }).map(function (nt) { return { v: nt.decay, w: nt.dur }; });
+    return it.length >= 6 ? wPercentile(it, 0.5) : null;
+  }
+  /**
+   * 钢琴自己的音怎么衰减：起音簇里 400 Hz 以下、够响（离这一帧最响的谱峰 15 dB 以内）、跟得住 12 帧（0.28 s）以上的音，
+   * 整段直线拟合的斜率取中位（dB/s）；不到 20 个返回 null。钢琴分音拉得宽才报得出钢琴，这时候起音簇里大半是钢琴的音
+   */
+  function pianoDecay(env) {
+    if (env.pianoDec !== undefined) return env.pianoDec;
+    var sl = [];
+    env.clusters.forEach(function (c) {
+      c.notes.forEach(function (e) { if (e.f < 400 && e.len >= 12 && e.lv >= env.SP.fmax[e.tp] - 15) sl.push(e.slope); });
+    });
+    env.pianoDec = sl.length >= 20 ? median(sl) : null;
+    return env.pianoDec;
+  }
+  /**
+   * 低音线比钢琴自己的音掉得快得多（每秒多掉 DEC_APART dB 以上、而且是两倍以上）：不是同一件乐器。
+   * 合成场景里钢琴的音（同一套击弦包络）每秒掉 13–15 dB，钢琴左手的低音也是 15–16 dB，一下一下短促地拨的贝斯是 62–64 dB；
+   * 真实的钢琴独奏：萨蒂左手 23 dB 对钢琴的音 18 dB，肖邦圆舞曲左手 5 dB 对 28 dB。差不多快、或者量不出来的一律当成钢琴左手
+   */
+  var DEC_APART = 25;
+  function fasterThan(dLow, dRef) { return dLow !== null && dRef !== null && dLow <= dRef - DEC_APART && dLow <= 2 * dRef; }
+
   /** 钢琴的低音区下沿：起音簇里最低那个音（190 Hz 以上才看得见）的 10 分位，MIDI */
   function clusterLow(env) {
     var lows = [];
@@ -1046,23 +1072,48 @@
     out.evidence.chordVoice = cv === null ? null : r2(cv);
     // 两条线混在一起：真贝斯一下一下拨（或者断奏），掉下去以后最低的谱峰换成了铺底、扫弦的最低音。
     // 低音区里没被判成和弦音、又比和弦音的中位低五度以上的那些音单独拿出来再判一次，够成一条低音线就报它
-    var splitOff = function (minShare) {
+    // samePiano：有钢琴的时候，分出来的这条线还要比钢琴自己起音的音掉得快得多才算另一件乐器——
+    // 独奏钢琴的“嘭–嚓–嚓”（左手第一拍一个低音、后面几拍弹和弦）分出来的低音和钢琴一样起音后每秒掉 15 dB，那是钢琴左手，不能凭空多报一条贝斯
+    var splitOff = function (minShare, samePiano) {
       if (split || cv === null || cv < 0.25) return null;
-      var cvItems = notes.filter(function (nt) { return nt.cv === true; }).map(function (nt) { return { v: nt.midi, w: nt.dur }; });
+      var cvNotes = notes.filter(function (nt) { return nt.cv === true; });
+      var cvItems = cvNotes.map(function (nt) { return { v: nt.midi, w: nt.dur }; });
       var cvMed = cvItems.length ? wPercentile(cvItems, 0.5) : medMidi;
       var lower = notes.filter(function (nt) { return nt.cv !== true && nt.midi <= cvMed - 7; });
       var lowT = 0;
       lower.forEach(function (nt) { lowT += nt.dur; });
       if (lower.length < 12 || lowT < minShare * tot) return null;
-      var res = bassAnalysis(env, { notes: lower });
+      var dLow = samePiano ? decayOf(lower) : null, dRef = samePiano ? pianoDecay(env) : null;
+      if (samePiano && !fasterThan(dLow, dRef)) return null;
+      var res = bassAnalysis(env, { notes: lower, notPiano: !!samePiano });
       if (res.kind === 'none' || !(res.conf >= 0.45)) { env.bassLine = notes; return null; }
       res.evidence.split = { all: notes.length, kept: lower.length, chordVoice: r2(cv), chordMedian: Math.round(cvMed) };
       res.why += '；低音区里另有一条和弦的最低声部（中位 ' + noteName(cvMed) + '，' + pct(cv) + ' 的时长正上方三到五度有和弦音），已经分开，只算它下面这条';
+      if (samePiano) {
+        res.evidence.split.pianoDecay = r1(dRef); res.evidence.split.lineDecay = r1(dLow);
+        res.why += '（钢琴自己起音的音每秒只衰减 ' + Math.abs(Math.round(dRef)) + ' dB，这条线掉得快得多：不是钢琴左手）';
+      }
+      return res;
+    };
+    // 钢琴之外另有一条掉得快得多的低音：钢琴起音最低音下面一个八度以外的那些音（至少占三成时长），和钢琴自己起音的音比衰减。
+    // 分解和弦的钢琴一直在低音区里，整条线的中位被它拉高、和弦音也不到两成半，上面两条路都分不出来
+    var belowPiano = function (pl) {
+      if (split || pl === null) return null;
+      var lower = notes.filter(function (nt) { return nt.midi <= pl - 12; });
+      var lowT = 0;
+      lower.forEach(function (nt) { lowT += nt.dur; });
+      if (lower.length < 12 || lowT < 0.3 * tot) return null;
+      var dLow = decayOf(lower), dRef = pianoDecay(env);
+      if (!fasterThan(dLow, dRef)) return null;
+      var res = bassAnalysis(env, { notes: lower, notPiano: true });
+      if (res.kind === 'none' || !(res.conf >= 0.45)) { env.bassLine = notes; return null; }
+      res.evidence.split = { all: notes.length, kept: lower.length, pianoDecay: r1(dRef), lineDecay: r1(dLow) };
+      res.why += '；钢琴自己起音的音每秒只衰减 ' + Math.abs(Math.round(dRef)) + ' dB，这条线掉得快得多：不是钢琴左手，是钢琴之外单独的一条低音';
       return res;
     };
     var sp;
     if (cv !== null && (cv >= 0.6 || (medMidi >= 52 && cv >= 0.3))) {
-      if ((sp = splitOff(0))) return sp;
+      if ((sp = splitOff(0, env.pianoConf >= 0.45))) return sp;
       out.kind = 'none'; out.conf = 0; out.glide = 0;
       out.why = '低音区 ' + range + ' 的音' + (medMidi >= 52 ? '（中位 ' + noteName(medMidi) + '，比一般的贝斯高）' : '') + '，' + pct(cv) +
         ' 的时长正上方三到五度就有和它一起撑着的和弦音：最低的稳定声部是' + (env.pianoConf >= 0.45 ? '钢琴和弦的低音声部（左手）' : '和弦的低音声部') + '，没有单独的贝斯';
@@ -1080,8 +1131,9 @@
     // 有钢琴：低音区的音多半是钢琴左手。除非低音线在钢琴起音簇的最低音下面一个八度加五度以上（单独的一条低音线）
     var pLow = env.pianoConf >= 0.65 && kind !== 'sub' ? clusterLow(env) : null;
     if (pLow !== null) out.evidence.pianoLow = Math.round(pLow);
-    var apart = pLow !== null && medMidi <= pLow - 19;
-    if (env.pianoConf >= 0.65 && kind !== 'sub' && !apart) {
+    var apart = pLow !== null && medMidi <= pLow - 19, notPiano = !!(split && split.notPiano);
+    if (env.pianoConf >= 0.65 && kind !== 'sub' && !apart && !notPiano) {
+      if ((sp = belowPiano(pLow))) return sp;
       // 独奏钢琴：低音区的音就是钢琴左手
       out.kind = 'none'; out.conf = r2(env.pianoConf);
       out.why = '低音区 ' + range + ' 的音和钢琴一样起音后衰减（' + hrTxt.replace('2–6 次谐波比基频', '谐波比基频') + decTxt + '）：是钢琴左手，没有单独的贝斯';
@@ -1099,7 +1151,7 @@
       out.en = 'synth bass'; out.zh = '合成器贝斯';
       out.why = '低音 ' + range + '，' + hrTxt + '（泛音丰富）' + decTxt + '：音头之后电平基本撑住，像合成器' + glTxt;
     }
-    if (apart) out.why += '；钢琴起音最低的音在 ' + noteName(pLow) + ' 左右，低音线比它低一个八度加五度以上：是钢琴之外单独的一条低音';
+    if (apart && !notPiano) out.why += '；钢琴起音最低的音在 ' + noteName(pLow) + ' 左右，低音线比它低一个八度加五度以上：是钢琴之外单独的一条低音';
     out.enSoft = out.glide >= 0.3 ? 'gliding bass line' : 'bass line';
     out.zhSoft = out.glide >= 0.3 ? '带滑音的低音线' : '低音线';
     return out;

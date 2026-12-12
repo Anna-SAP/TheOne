@@ -45,9 +45,20 @@
 
   // ---------- 图上的数和字 ----------
 
+  // 中性拼法：数据里没给这首歌的拼法时才用
   var NOTE = ['C', 'C♯', 'D', 'E♭', 'E', 'F', 'F♯', 'G', 'A♭', 'A', 'B♭', 'B'];
-  /** MIDI 音高 → 音名（C4 是中央 C），和解读正文同一套写法 */
-  function noteName(m) { m = Math.round(m); return NOTE[((m % 12) + 12) % 12] + (Math.floor(m / 12) - 1); }
+  /**
+   * 这首歌的音名表：旋律块的 range.notes 是按调号拼好的 C 到 B 十二个音名（升号调全用 ♯，降号调全用 ♭），
+   * 有就照它写，图上的音名才和正文、人声提示一致；没给或不像一张音名表才退回中性拼法
+   */
+  function spelling(range) {
+    var t = range && range.notes;
+    if (!Array.isArray(t) || t.length !== 12) return NOTE;
+    for (var i = 0; i < 12; i++) if (typeof t[i] !== 'string' || !/^[A-G][♯♭]?$/.test(t[i])) return NOTE;
+    return t;
+  }
+  /** MIDI 音高 → 音名（C4 是中央 C）；names 是这首歌的音名表，不给就用中性拼法 */
+  function noteName(m, names) { m = Math.round(m); return (names || NOTE)[((m % 12) + 12) % 12] + (Math.floor(m / 12) - 1); }
   function clock(sec) { sec = Math.max(0, Math.round(sec || 0)); return Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0'); }
   function finite(x) { return typeof x === 'number' && isFinite(x); }
   function clamp01(x) { return finite(x) ? Math.max(0, Math.min(1, x)) : 0; }
@@ -109,10 +120,12 @@
 
   /**
    * 主旋律音域图：每段一根竖条，从这一段的最低音画到最高音，横线是中位音高；纵轴标出每个 C。
-   * range 来自旋律块：{lo, hi, sections:[{label, lo, hi, median}]}，都是 MIDI 音高；某段没有主旋律时 lo / hi 是 null
+   * range 来自旋律块：{lo, hi, notes, sections:[{label, lo, hi, median}]}，都是 MIDI 音高；某段没有主旋律时 lo / hi 是 null；
+   * notes 是这首歌的音名表，刻度、条上的音名和读屏文字都照它拼
    */
   function melodyModel(range) {
     if (!range || !range.sections || !range.sections.length) return null;
+    var names = spelling(range), nm = function (m) { return noteName(m, names); };
     var ok = function (s) { return s && finite(s.lo) && finite(s.hi); };
     var have = range.sections.filter(ok);
     if (!have.length) return null;
@@ -127,7 +140,7 @@
     var span = max - min;
     var pos = function (m) { return Math.round(1000 * (m - min) / span) / 10; };
     var ticks = [];
-    for (var c = Math.ceil(min / 12) * 12; c <= max; c += 12) if (c > min && c < max) ticks.push({ midi: c, name: noteName(c), pos: pos(c) });
+    for (var c = Math.ceil(min / 12) * 12; c <= max; c += 12) if (c > min && c < max) ticks.push({ midi: c, name: nm(c), pos: pos(c) });
     var top = Math.round(hi);
     var cols = range.sections.map(function (s, j) {
       var label = (s && s.label) || String(j + 1);
@@ -137,21 +150,21 @@
         label: label, lo: s.lo, hi: s.hi, median: med,
         // 每个音占一个半音的高度：只有一个音的段落也看得见
         bottom: pos(s.lo - 0.5), top: pos(s.hi + 0.5), med: med != null ? pos(med) : null,
-        hiName: noteName(s.hi), peak: Math.round(s.hi) === top,
-        text: Math.round(s.lo) === Math.round(s.hi) ? '只有 ' + noteName(s.lo) + ' 一个音' : noteName(s.lo) + '–' + noteName(s.hi) + (med != null ? '，中位 ' + noteName(med) : '')
+        hiName: nm(s.hi), peak: Math.round(s.hi) === top,
+        text: Math.round(s.lo) === Math.round(s.hi) ? '只有 ' + nm(s.lo) + ' 一个音' : nm(s.lo) + '–' + nm(s.hi) + (med != null ? '，中位 ' + nm(med) : '')
       };
     });
     // 段落多、柱子窄时只给最高的那几段标音名；相邻两段都到顶只标前一段，两个音名才不会挤在一起
     var prevKey = false;
     cols.forEach(function (c) { c.key = !!c.peak && !prevKey; prevKey = c.key; });
-    return { min: min, max: max, lo: songLo, hi: songHi, ticks: ticks, cols: cols };
+    return { min: min, max: max, lo: songLo, hi: songHi, loName: nm(songLo), hiName: nm(songHi), names: names, ticks: ticks, cols: cols };
   }
 
   /** 音域图的读屏文字：全曲音域，再逐段说从哪个音到哪个音 */
   function melodyLabel(range) {
     var m = melodyModel(range);
     if (!m) return '';
-    return '主旋律音域图，全曲 ' + noteName(m.lo) + '–' + noteName(m.hi) + '。按段落：' +
+    return '主旋律音域图，全曲 ' + m.loName + '–' + m.hiName + '。按段落：' +
       m.cols.map(function (c) { return c.label + ' ' + c.text; }).join('；');
   }
 

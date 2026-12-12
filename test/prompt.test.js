@@ -288,11 +288,11 @@ test('桥段和铺垫段：和弦新不新要比过才说，响度没抬就不�
   const a = await heard(0), form = w => block(w, 'form').body.join('\n');
   // 桥段用的就是主歌的和弦
   const same = prompt.write(variant(a, r => { r.d.sections.find(s => s.role === 'bridge').chords = [['Am'], ['F']]; }));
-  assert.match(form(same), /用的还是主歌、副歌里的和弦/);
+  assert.match(form(same), /用的还是主歌、(副歌|Drop 主段)里的和弦/);
   assert.ok(!/没出现过/.test(form(same)), form(same));
   // 桥段一半新一半旧：只点名新的那个
   const half = prompt.write(variant(a, r => { r.d.sections.find(s => s.role === 'bridge').chords = [['Am'], ['B♭']]; }));
-  assert.match(form(half), /其中 B♭ 在主歌、副歌里没出现过/);
+  assert.match(form(half), /其中 B♭ 在主歌、(副歌|Drop 主段)里没出现过/);
   // 预副歌的响度平着走
   const flat = prompt.write(variant(a, r => { Object.assign(r.d.sections[3], { role: 'pre', slope: 0 }); }));
   assert.ok(!/一路抬/.test(form(flat)), form(flat));
@@ -597,7 +597,7 @@ test('审查修正：桥段比较、打击乐为主、长音不说压过、留�
   const a = await heard(0), form = w => block(w, 'form').body.join('\n');
   // (a) 主歌的和弦不成循环：只拿副歌比；桥段自己不成循环：不说新不新
   const noVerse = prompt.write(variant(a, r => { r.d.sections.forEach(s => { if (s.role === 'verse') s.chordRepeats = 0; }); r.d.sections.find(s => s.role === 'bridge').chords = [['Am'], ['B♭']]; }));
-  assert.match(form(noVerse), /其中 B♭ 在副歌里没出现过/);
+  assert.match(form(noVerse), /其中 B♭ 在 ?(副歌|Drop 主段)里没出现过/);
   const loose = prompt.write(variant(a, r => { const s = r.d.sections.find(s => s.role === 'bridge'); s.chords = [['Am'], ['B♭']]; s.chordRepeats = 0; }));
   assert.ok(!/没出现过|用的还是/.test(form(loose)), form(loose));
   assert.ok(!loose.tags.some(t => /^bridge moves/.test(t.en)));
@@ -618,7 +618,7 @@ test('审查修正：桥段比较、打击乐为主、长音不说压过、留�
   // (f) dembow 每拍也有底鼓，不说“改成四踩”
   const dem = prompt.write(variant(a, r => r.d.sections.forEach(s => { if (s.pattern && s.pattern.fourOnFloor) s.pattern.dembow = true; })));
   assert.ok(!/改成四踩|换成了四踩/.test(blockText(dem, 'drums') + dem.quick), blockText(dem, 'drums'));
-  assert.match(blockText(dem, 'drums'), /副歌换成 dembow/);
+  assert.match(blockText(dem, 'drums'), /(副歌|Drop) 换成 dembow|副歌换成 dembow/);
   // (g) 预副歌段内往下走：照实说往下走，不说“基本持平”
   const neg = prompt.write(variant(a, r => { Object.assign(r.d.sections[3], { role: 'pre', slope: -3 }); }));
   assert.match(form(neg), /段内响度反而往下走了 3\.0 dB/);
@@ -657,9 +657,11 @@ test('新字段：旋律与人声、配器、空间与效果三块都在，旋�
     assert.ok(mel.range && Number.isFinite(mel.range.lo) && Number.isFinite(mel.range.hi), name);
     assert.equal(mel.range.sections.length, res.d.sections.length, name);
     mel.range.sections.forEach(s => { assert.ok(s.label, name); if (s.lo != null) assert.ok(s.lo <= s.median && s.median <= s.hi, `${name}: ${JSON.stringify(s)}`); });
-    // 旋律块的音域和人声提示、描述词里的音域是同一对数（描述词按这首歌的调拼音名，# / b 写法）
-    const n = x => prompt._internals.noteName(x, 0, res.d.key);
-    assert.ok(w.tags.some(t => t.en.includes(n(res.d.melody.lo) + '–' + n(res.d.melody.hi))), name);
+    // 旋律块的音域和人声提示、描述词里的音域是同一对数（描述词按这首歌的调拼音名，# / b 写法）；
+    // 只有一个例外：描述词写了“副歌冲到”比 95% 分位还高的长音时，音域上沿写到那个音（见下面“冲到”那条测试）
+    const n = x => prompt._internals.noteName(x, 0, res.d.key), M = res.d.melody;
+    const soarTop = M.peak && M.peak.midi > M.hi && w.prompts.suno.full.includes('soars to ' + n(M.peak.midi)) ? M.peak.midi : M.hi;
+    assert.ok(w.tags.some(t => t.en.includes(n(M.lo) + '–' + n(soarTop))), name);
     const parts = Object.fromEntries(w.prompts.brief.parts.map(p => [p.id, p]));
     assert.match(parts.melody.en, /spans [A-G][♯♭]?\d–[A-G][♯♭]?\d \(5th–95th percentile/, name);
     assert.match(parts.instruments.en, /sustained pads \(confidence 0\.\d\d: /, name);
@@ -1158,4 +1160,228 @@ test('音名按调号统一拼法：升号调只用 ♯、降号调只用 ♭；
     ['C♯4', 'D♭4', 'D♭4', 'D♭4', 'D♭4', 'C♯4', 'C♯4', 'D♭4']);
   // 写完还原：write 之外的 noteName 仍是 listen 的中性拼法
   assert.equal(prompt._internals.noteName(68, 1), 'A♭4');
+});
+
+// ---------- 终审修正：跨度不合理时不报合成器主音、人声提示和描述词同一套门槛 ----------
+
+test('主旋律跨度超过两个八度：合成器主音（从这条线的音高稳定度、颤音认的）也不报，人声提示不说颤音、滑音、音高很稳', async () => {
+  const b = await heard(1);
+  const lead = /synth lead|steady-pitched/i, leadZh = /合成器主音|音高很平/;
+  const flat = { vibrato: { share: 0.05, rate: null, extent: null }, glide: 0.05, steady: 0.9 };
+  // 对照：跨度合理（20 个半音）时示例 B 照常报合成器主音
+  const ok = prompt.write(withMelody(b, 67, Object.assign({ vocalLike: 0.2 }, flat)), { vocal: 'female' });
+  assert.ok(lead.test(ok.prompts.suno.full), ok.prompts.suno.full);
+  assert.match(ok.vocalHint, /音高很稳/);
+  for (const vocal of VOCALS) {
+    const w = prompt.write(withMelody(b, 67, Object.assign({ lo: 50, hi: 77, span: 27, vocalLike: 0.2 }, flat)), { vocal });
+    const P = w.prompts, name = vocal || '不写人声';
+    for (const t of [P.suno.full, P.suno.short, P.udio.en, P.musicful.en, P.lyrics.rich, P.brief.en].concat(P.elevate ? [P.elevate.en] : [], w.tags.map(t => t.en))) assert.ok(!lead.test(t), `${name}: ${t.match(/.{0,40}(synth lead|steady-pitched).{0,40}/i)}`);
+    for (const t of [P.suno.zh, P.udio.zh, P.musicful.zh, P.brief.zh, w.vocalHint]) assert.ok(!leadZh.test(t), `${name}: ${t}`);
+    assert.ok(!block(w, 'arrangement').grid.rows.some(r => r.id === 'synth_lead'), name);
+    // 配器块交代为什么不报
+    assert.match(blockText(w, 'instruments'), /合成器主音（置信度 0\.73）是按主旋律的音高稳定度和颤音认的，但量到的主旋律跨 27 个半音/);
+    // 人声提示：只给中位，不说颤音、滑音、音高很稳
+    assert.match(w.vocalHint, /^主旋律中位 [A-G][♯♭]?4（音域读数混进了别的声部）：/);
+    assert.ok(!/颤音|滑音|音高很稳/.test(w.vocalHint), w.vocalHint);
+  }
+});
+
+test('人声提示和描述词用同一个判断（lineRole）：像人声 ≥ 0.5 才说“像人声”，跨度不合理就是“说不准”', async () => {
+  const b = await heard(1);
+  const hintOf = over => prompt.write(withMelody(b, 67, over)).vocalHint;
+  // 0.52：描述词把它当人声写（女中音音域），提示也说像人声，不说“可能是乐器”
+  const w = prompt.write(withMelody(b, 67, { vocalLike: 0.52 }), { vocal: 'female' });
+  assert.ok(/female vocals, mezzo range/.test(w.prompts.suno.full), w.prompts.suno.full);
+  assert.match(hintOf({ vocalLike: 0.52 }), /：像人声（男女我分不出，你来选）$/);
+  assert.match(hintOf({ vocalLike: 0.45 }), /：可能是人声，也可能是乐器（你来选）$/);
+  assert.match(hintOf({ vocalLike: 0.3 }), /：更像乐器在走旋律/);
+  // 高低两头超出人声能唱到的 C2–E6：描述词当乐器写，提示也说像乐器
+  assert.match(hintOf({ vocalLike: 0.9, lo: 76, hi: 95, median: 84, span: 19 }), /：更像乐器在走旋律/);
+  // 跨度 29 个半音、像人声 0.9：描述词按“说不准”处理，提示也不说“像人声”，也不说颤音、滑音
+  const wide = hintOf({ vocalLike: 0.9, lo: 50, hi: 79, span: 29 });
+  assert.match(wide, /：可能是人声，也可能是乐器（你来选）$/);
+  assert.ok(!/颤音|滑音/.test(wide), wide);
+  // 没选人声时旋律块里的结论也是这一套：0.52 说像人声，0.45 说说不准，唱不到的高音区说像乐器
+  const melOf = over => blockText(prompt.write(withMelody(b, 67, over)), 'melody');
+  assert.match(melOf({ vocalLike: 0.52 }), /像人声的程度 0\.52（[^）]*）：像人声。/);
+  assert.match(melOf({ vocalLike: 0.45 }), /像人声的程度 0\.45（[^）]*）：可能是人声，也可能是乐器。/);
+  assert.match(melOf({ vocalLike: 0.9, lo: 76, hi: 95, median: 84, span: 19 }), /像人声的程度 0\.90（[^）]*）：更像乐器。/);
+});
+
+test('升华版的“副歌旋律抬上去”按 lineRole：乐器线叫它的名字、放进 lead 那一格；说不准是谁的线不建议；主歌、副歌的旋律各要 8 小节以上', async () => {
+  const a = await heard(0);
+  // 示例 A 的 Drop 旋律压到主歌下面（主歌中位 B5，Drop 改成 B♭5）
+  const low = r => r.d.sections.forEach(s => { if (s.role === 'chorus' && s.arr && s.arr.lead) { s.arr.lead.median = 82; s.arr.lead.hi = 84; } });
+  const melCh = w => (w.prompts.elevate ? w.prompts.elevate.changes : []).filter(c => /lifted above the verse|wider (melodic )?range/.test(c.en));
+  // 没选人声：照常说 Drop 旋律
+  const none = prompt.write(variant(a, low));
+  assert.deepEqual(melCh(none).map(c => c.en), ['drop melody lifted above the verse']);
+  assert.match(melCh(none)[0].why, /主歌 16 小节、Drop 24 小节有旋律/);
+  // 选了女声，这条线高到 A7、是合成器：改的是合成器主音，不挨着人声，也不说 drop melody
+  for (const vocal of ['female', 'male', 'duet']) {
+    const w = prompt.write(variant(a, low), { vocal }), E = w.prompts.elevate;
+    assert.deepEqual(melCh(w).map(c => c.en), ['synth lead lifted above the verse in the drop'], vocal);
+    const items = E.en.split(', '), vi = items.indexOf(prompt.VOCALS[vocal].en);
+    assert.ok(!/melody|lifted/.test(items[vi + 1]), `${vocal}: ${items[vi + 1]}`);
+    assert.ok(items.indexOf('synth lead lifted above the verse in the drop') > items.indexOf('four-on-the-floor kick'), E.en);
+    assert.ok(!/drop melody lifted/.test(E.en), E.en);
+  }
+  // 像人声 0.45（说不准是人声还是乐器）：不建议抬旋律
+  const unsure = prompt.write(variant(withMelody(a, 67, { vocalLike: 0.45 }), low), { vocal: 'female' });
+  assert.equal(melCh(unsure).length, 0, JSON.stringify(unsure.prompts.elevate));
+  // 主歌里有旋律的只剩 4 小节：中位说明不了什么，不建议
+  const short = prompt.write(variant(a, r => { low(r); const vs = r.d.sections.filter(s => s.role === 'verse'); vs[0].bars = 4; vs[1].arr.lead.voiced = 0.05; }));
+  assert.equal(melCh(short).length, 0, JSON.stringify(short.prompts.elevate));
+});
+
+test('“副歌抬高一个八度”只给能算到人声头上的线：像人声说不准（0.4–0.5）时不写，男女音域对不上但像人声时照写', async () => {
+  const b = await heard(1);
+  const full = (vl, vocal) => prompt.write(withMelody(b, 67, { vocalLike: vl }), { vocal }).prompts.suno.full;
+  assert.ok(full(0.85, 'female').includes('female vocals, mezzo range') && full(0.85, 'female').includes('chorus melody jumps up an octave'), full(0.85, 'female'));
+  for (const vocal of ['female', 'male', 'duet']) {
+    const w = prompt.write(withMelody(b, 67, { vocalLike: 0.45 }), { vocal });
+    for (const t of [w.prompts.suno.full, w.prompts.suno.short, w.prompts.udio.en, w.prompts.musicful.en]) assert.ok(!/jumps up an octave|low verses|climbs higher|soars to/.test(t), `${vocal}: ${t}`);
+  }
+  // 男声、中位 G4 对不上男声音域，但这条线像人声（0.85）：相对的高低照写
+  assert.ok(full(0.85, 'male').includes('chorus melody jumps up an octave'), full(0.85, 'male'));
+});
+
+test('Style 里写了“冲到”某音，前面印的音域就写到那个音；长的器乐领奏线名字只写一次', async () => {
+  const toMidi = s => { const m = /^([A-G])([#b]?)(-?\d)$/.exec(s); return { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 }[m[1]] + (m[2] === '#' ? 1 : m[2] === 'b' ? -1 : 0) + 12 * (+m[3] + 1); };
+  const check = (w, name) => {
+    const full = w.prompts.suno.full, s = /soars to ([A-G][#b]?-?\d)/.exec(full);
+    if (!s) return 0;
+    const r = /(?:\(|range )([A-G][#b]?-?\d)–([A-G][#b]?-?\d)\)?/.exec(full);
+    assert.ok(r, `${name}: ${full}`);
+    assert.ok(toMidi(r[2]) >= toMidi(s[1]), `${name}: 音域 ${r[1]}–${r[2]}，却冲到 ${s[1]}`);
+    return 1;
+  };
+  let n = 0;
+  await eachOutput((w, name) => { n += check(w, name); });
+  assert.ok(n >= 4, n);
+  // 示例 B：95% 分位是 C♯7，Drop 里最高的长音是 D7：音域写到 D7，依据里说清楚
+  const b = prompt.write(await heard(1));
+  assert.ok(b.prompts.suno.full.includes('lead melody in the high register (B4–D7)') && b.prompts.suno.full.includes('chorus melody soars to D7'), b.prompts.suno.full);
+  assert.match(b.tags.find(t => /^lead melody in the/.test(t.en)).why, /上沿写到副歌里最高的长音 D7（比 95% 分位高 1 个半音）/);
+  // 没有合成器主音的器乐领奏线：全名只出现一次，后面说 the lead line
+  const a = await heard(0);
+  const plain = prompt.write(variant(a, r => { r.d.instruments.layers = r.d.instruments.layers.filter(L => L.id !== 'synth_lead'); }), { vocal: 'female' });
+  const full = plain.prompts.suno.full;
+  assert.equal(full.split('instrumental lead line').length - 1, 1, full);
+  assert.ok(full.includes('the lead line soars to A7 in the drop'), full);
+  assert.ok(plain.prompts.suno.zh.includes('这条领奏线在 Drop 冲到 A7'), plain.prompts.suno.zh);
+});
+
+test('一半以上的和弦不在调里：歌词框、一句话结论、和声块的标题都不写这组和弦的级数，和声块照实报并说明只当参考', async () => {
+  const a = await heard(0);
+  // 示例 A 在 A 小调：主歌换成 C♯–F♯（两个大三和弦都不在 A 小调里）
+  const out = [['C#'], ['F#'], ['C#'], ['F#']];
+  const verseOut = prompt.write(variant(a, r => r.d.sections.forEach(s => { if (s.role === 'verse') s.chords = out; })));
+  for (const line of verseOut.prompts.lyrics.rich.split('\n').filter(l => /^\[Verse/.test(l))) assert.ok(!/C#|F#|Db|Gb/.test(line), line);
+  assert.ok(!/verse progression|C#–F#|Db–Gb/.test(verseOut.prompts.suno.full), verseOut.prompts.suno.full);
+  const hb = blockText(verseOut, 'harmony');
+  assert.match(hb, /主歌：(C♯ – F♯|D♭ – G♭)（[^）]*）。这一段里原样循环了 \d+ 次。但这几个和弦大多不在 A 小调里（在调里的只占 0%），调和和弦总有一头读偏了：上面的级数只当参考/);
+  assert.match(blockText(verseOut, 'arrangement'), /和弦 (C♯–F♯|D♭–G♭)（大多不在调里，只当参考）/);
+  // 副歌还在调里：一句话结论和和声块标题说的是副歌那组
+  assert.match(verseOut.quick, /Drop 主段和弦 [^。]*。$|副歌和弦 [^。]*。$/);
+  assert.ok(!/主歌和弦/.test(verseOut.quick), verseOut.quick);
+  // 每一段都不在调里：标题只写调，一句话结论不说和弦
+  const allOut = prompt.write(variant(a, r => r.d.sections.forEach(s => { s.chords = out; })));
+  assert.equal(block(allOut, 'harmony').lead, 'A 小调');
+  assert.ok(!/和弦/.test(allOut.quick), allOut.quick);
+  assert.ok(!/C#–F#|Db–Gb/.test(allOut.prompts.lyrics.rich), allOut.prompts.lyrics.rich);
+});
+
+test('最高的长音落在段落结尾、和下一段开头印成同一个整秒时，写成“主歌 2 末尾（精确到 0.1 秒）”；分段上沿高过全曲音域时照实说', async () => {
+  const b = await heard(1);
+  const s3 = b.d.sections[3];
+  assert.equal(s3.role, 'verse');
+  // 最高的长音在第二段主歌结束前 0.3 秒；副歌的上沿比全曲的 95% 分位高 5 个半音
+  const r = variant(withMelody(b, 67, { peak: { midi: 79, t: s3.end - 0.3, section: 3 } }), x => { x.d.sections.forEach(s => { if (s.arr && s.arr.lead && s.arr.lead.hi > 79) s.arr.lead.hi = 79; }); const L = x.d.sections[4].arr.lead; L.hi = 84; L.median = 70; });
+  const tenth = t => { const v = Math.round(t * 10) / 10, m = Math.floor(v / 60), s = v - m * 60; return m + ':' + (s < 10 ? '0' : '') + s.toFixed(1); };
+  for (const vocal of [undefined, 'female']) {
+    const w = prompt.write(r, { vocal }), mel = w.prompts.brief.parts.find(p => p.id === 'melody');
+    assert.ok(mel.en.includes(`Highest held note: G5 at the end of verse 2 (${tenth(s3.end - 0.3)}, right before the chorus at ${tenth(b.d.sections[4].start)})`), mel.en);
+    assert.ok(mel.zh.includes(`最高的长音是主歌 2 末尾（${tenth(s3.end - 0.3)}，紧接着 ${tenth(b.d.sections[4].start)} 进副歌）的 G5`), mel.zh);
+    assert.ok(blockText(w, 'melody').includes('最高的长音是主歌 2 末尾'), blockText(w, 'melody'));
+    // 副歌的上沿 C6 高过全曲的 G5：说清楚分段上沿是各段自己的 95% 分位
+    assert.match(mel.en, /Section edges are each section’s own 95th percentile: the chorus’s C6 lies above the whole-song 95th percentile \(G5\)/);
+    assert.match(mel.zh, /副歌的 C6 高过全曲的 95% 分位 G5，这些高音放到整首里占不到 5% 的旋律时值/);
+    if (vocal) assert.match(mel.en, /the voice type is read from the whole-song range/);
+  }
+  // 离段尾远的最高音：照旧写整秒时间和段落名
+  const mid = prompt.write(withMelody(b, 67, { peak: { midi: 79, t: s3.start + 3, section: 3 } }));
+  assert.ok(mid.prompts.brief.en.includes('Highest held note: G5 at ' + Math.floor((s3.start + 3) / 60) + ':'), mid.prompts.brief.en);
+  assert.match(mid.prompts.brief.en, /Highest held note: G5 at \d:\d\d \(verse 2\)\./);
+});
+
+test('舞曲的歌通篇把副歌叫 Drop：一句话结论、段落、鼓型、编曲、和声、能量图、曲风依据、空间块都不混着叫副歌', async () => {
+  const a = await heard(0);
+  // 加一处接 Drop 的上扬音效：空间块里的“接 …”也要跟着叫
+  const w = prompt.write(variant(a, r => {
+    const k = r.d.sections.findIndex(s => s.role === 'chorus'), c = r.d.sections[k];
+    r.d.space = Object.assign({}, r.d.space, { risers: [{ t0: c.start - 3.8, t1: c.start, section: k, rise: 12, bodyRise: 3, bars: 2, noise: 0.3 }] });
+  }));
+  assert.equal(w.genre.ranked[0].family, 'edm');
+  assert.match(w.quick, /Drop 比主歌响/);
+  assert.ok(!/副歌/.test(w.quick), w.quick);
+  for (const id of ['form', 'drums', 'arrangement', 'harmony', 'genre', 'space']) assert.ok(!/副歌/.test(blockText(w, id)), id + '：' + blockText(w, id));
+  assert.match(blockText(w, 'space'), /接 Drop/);
+  assert.ok(block(w, 'form').stats.some(s => /^Drop ?抬升$/.test(s[0])), JSON.stringify(block(w, 'form').stats));
+  assert.ok(block(w, 'arrangement').grid.sections.some(s => s.label === 'Drop 主段 1'), JSON.stringify(block(w, 'arrangement').grid.sections.map(s => s.label)));
+  assert.ok(!/副歌/.test(w.tags.find(t => t.group === 'genre').why), w.tags.find(t => t.group === 'genre').why);
+  // 不是舞曲：照旧叫副歌
+  const b = prompt.write(await heard(1));
+  assert.notEqual(b.genre.ranked[0].family, 'edm');
+  assert.match(b.quick, /副歌比主歌响/);
+  assert.match(blockText(b, 'form'), /副歌/);
+  assert.ok(!/Drop/.test(blockText(b, 'form') + blockText(b, 'drums')), blockText(b, 'drums'));
+});
+
+test('鼓型块拿来比的那两段和全曲平均的抬升差得多时，说清楚比的是哪两段、平均是多少，不和“段落与能量”打架', async () => {
+  const a = await heard(0);
+  // 主歌换成副歌的鼓型，第一段主歌和第一段副歌一样响，第二段主歌轻 10 dB：平均抬升约 5 dB，这一对只差 0.3 dB
+  const make = quiet => variant(a, r => {
+    const S = r.d.sections, c = S.find(s => s.role === 'chorus');
+    S.forEach((s, i) => { if (s.role === 'verse') { s.pattern = structuredClone(c.pattern); s.drums = c.drums; s.loud = c.loud - 0.3 - (quiet && i > 2 ? 10 : 0); } });
+  });
+  const w = prompt.write(make(true));
+  const lift = Number((block(w, 'form').lead.match(/比主歌响 ([\d.]+) dB/) || [])[1]);
+  assert.ok(lift >= 4, block(w, 'form').lead);
+  const dr = blockText(w, 'drums');
+  assert.match(dr, /主歌（0:04 起）和 ?Drop（0:19 起）用的是同一套鼓型，这两段的响度也差不多（相差 0\.3 dB）/);
+  const avg = Number((dr.match(/按所有主歌和 ?Drop 平均，Drop 比主歌响 ([\d.]+) dB/) || [])[1]);
+  assert.equal(avg, lift, dr);
+  assert.match(dr, /差在别的几段主歌更轻/);
+  // 两段的差和平均一致：不多说
+  const same = prompt.write(make(false));
+  assert.ok(!/平均/.test(blockText(same, 'drums')), blockText(same, 'drums'));
+  assert.match(blockText(same, 'drums'), /用的是同一套鼓型，这两段的响度也差不多/);
+});
+
+test('Musicful 的中文开头：情绪和曲风之间加“的”（有推进感的雷鬼动，不是“有推进感雷鬼动”）', async () => {
+  let checked = 0;
+  await eachOutput(w => {
+    const m1 = w.tags.find(t => t.group === 'mood'), zh = w.prompts.musicful.zh, g = w.genre.primary.zh.replace(/（.*$/, '');
+    if (!m1) return;
+    assert.ok(zh.startsWith(m1.zh + '的' + g) || zh.startsWith(m1.zh + '的 ' + g), zh);
+    checked++;
+  });
+  assert.ok(checked > 0);
+});
+
+test('“爵士味”只给爵士 / 酒廊、R&B 一路的歌或一半以上带七音的歌，而且不和“七和弦色彩”一起写', async () => {
+  const b = await heard(1);
+  const style = w => [w.prompts.suno.full, w.prompts.udio.en, w.prompts.musicful.en].join(' || ');
+  // 流行歌，四成和弦带七音：只说七和弦色彩
+  const some = prompt.write(variant(b, r => { r.d.chords.seventh = 0.4; }));
+  assert.equal(some.genre.primary.family, 'pop');
+  assert.ok(!/jazzy/.test(style(some)), style(some));
+  assert.match(some.prompts.suno.full, /seventh-chord colour/);
+  // 一半以上带七音：说爵士味，不再重复七和弦色彩
+  const most = prompt.write(variant(b, r => { r.d.chords.seventh = 0.6; }));
+  assert.match(most.prompts.suno.full, /jazzy/);
+  assert.ok(!/seventh-chord colour/.test(style(most)), style(most));
+  assert.match(most.tags.find(t => t.en === 'jazzy').why, /60% 的和弦带七音（一半以上）/);
+  assert.ok(prompt.conflicts(['jazzy', 'seventh-chord colour']).length > 0);
 });

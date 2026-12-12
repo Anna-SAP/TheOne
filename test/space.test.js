@@ -364,6 +364,44 @@ test('上升音效：一小节的上升接一拍空白再进响段，照样找�
   assert.ok(Math.abs(r.risers[0].t0 - 13.5) <= 0.6 && Math.abs(r.risers[0].t1 - 15.5) <= 0.1, JSON.stringify(r.risers[0]));
 });
 
+test('上升音效要是噪声：同样一路抬 30 dB 的高频，换成一根根泛音（扫弦、人声、弦乐渐强那种）不报', async () => {
+  // 以前只看 6 kHz 以上的底子往上走、2 kHz 以下不跟着抬，乐音渐强的泛音也算“上升音效”（male-folk 主歌中间报了一处）
+  const B = cut(copy(BASE), 33);
+  gain(B, t => t < 16 ? 0.5 : 1);
+  const s0 = Math.floor(12 * SR), s1 = Math.floor(16 * SR);
+  for (let i = s0; i < s1; i++) {
+    const t = i / SR, p = (i - s0) / (s1 - s0);
+    let v = 0;
+    for (let h = 10; h * 440 < 10000; h++) v += Math.sin(2 * Math.PI * 440 * h * t + h) / Math.sqrt(h);
+    v *= 0.08 * Math.pow(10, (-30 + 30 * p) / 20);
+    B.L[i] += v; B.R[i] += v;
+  }
+  const secs = [[0, 8], [8, 16]];
+  const r = await run(B, ctxOf(B, secs));
+  assert.equal(r.risers.length, 0, JSON.stringify(r.risers));
+  // 对照：同样的位置换成噪声上升音效，照样报，平坦度写在结果里
+  const N = cut(copy(BASE), 33);
+  gain(N, t => t < 16 ? 0.5 : 1);
+  riser(N, 12, 16, 0.4);
+  const n = await run(N, ctxOf(N, secs));
+  assert.equal(n.risers.length, 1, JSON.stringify(n.risers));
+  assert.ok(n.risers[0].noise >= 0.3, JSON.stringify(n.risers[0]));
+});
+
+test('上升音效：前后是同一种段落（主歌接主歌）的边界不找上升音效', async () => {
+  const B = cut(copy(BASE), 33);
+  gain(B, t => t < 16 ? 0.5 : 1);
+  riser(B, 12, 16, 0.4);
+  const ctx = ctxOf(B, [[0, 4], [4, 8], [8, 16]]);
+  ctx.sections[1].role = 'verse'; ctx.sections[2].role = 'verse';
+  const r = await run(B, ctx);
+  assert.equal(r.risers.length, 0, JSON.stringify(r.risers));
+  ctx.sections[2].role = 'chorus';
+  const c = await run(B, ctx);
+  assert.equal(c.risers.length, 1, JSON.stringify(c.risers));
+  assert.equal(c.risers[0].section, 2);
+});
+
 test('上升音效：高频一小节一跳、小节里平着（换和弦的台阶）不算', async () => {
   const B = cut(copy(BASE), 33);
   gain(B, t => t < 16 ? 0.5 : 1);

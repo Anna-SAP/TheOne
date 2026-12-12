@@ -402,6 +402,51 @@ test('低音：钢琴底下单独的一条拨弦贝斯（低两个八度）不�
   assert.ok(/单独/.test(res.bass.why), res.bass.why);
 });
 
+/** 钢琴的音：分音拉宽（B = 4×10⁻⁴），基频每秒掉 15 dB 左右 */
+const PNO = { B: 4e-4, decay: 1.2, decayH: 0.5, tilt: 0.8 };
+/** 独奏钢琴“嘭–嚓–嚓–嚓”：左手第一拍弹根音（低两个八度），二到四拍弹三和弦，右手每小节一个长音的旋律 */
+function oompahPiano(nBars) {
+  const out = new Float32Array(nBars * 2 * SR), r = rng(4);
+  for (let b = 0; b < nBars; b++) {
+    const ch = PROG[b % 4][1];
+    partialNote(out, b * 2, ch[0] - 24, 0.8, Object.assign({ rand: r, amp: 0.2 }, PNO));
+    for (let k = 1; k < 4; k++) ch.forEach(m => partialNote(out, b * 2 + k * 0.5, m, 0.7, Object.assign({ rand: r, amp: 0.09 }, PNO)));
+    partialNote(out, b * 2, [76, 74, 72, 74, 76, 79, 77, 76][b % 8], 1.8, Object.assign({ rand: r, amp: 0.2 }, PNO));
+  }
+  return out;
+}
+/** 一拍一下、很快掉下去的拨弦贝斯（基频每秒掉 7·k dB 左右，第四拍跳到五度上） */
+function fastPluck(nBars, amp, k) {
+  const out = new Float32Array(nBars * 2 * SR), r = rng(9);
+  for (let b = 0; b < nBars; b++) for (let q = 0; q < 4; q++) partialNote(out, b * 2 + q * 0.5, [36, 33, 29, 31][b % 4] + (q === 3 ? 7 : 0), 0.45, { rand: r, amp, tilt: 1, decay: k, decayH: 1.5 });
+  return out;
+}
+
+test('低音：独奏钢琴的“嘭–嚓–嚓”（左手第一拍一个低音、后面几拍弹和弦）不分出一条贝斯', async () => {
+  // 以前：低音区六成是和弦音、本该判“钢琴左手”，却把下面那条 F1–C2 单独分出来报成“拨弦贝斯 0.82”。
+  // 左手的低音和钢琴自己的音一样每秒掉 15 dB 左右，是同一件乐器
+  const n = 16, r = await timbre.analyze(inputOf(oompahPiano(n)), gridCtx(n));
+  assert.ok(ids(r).includes('piano'), JSON.stringify(ids(r)));
+  assert.equal(r.bass.kind, 'none', JSON.stringify(r.bass));
+  assert.ok(/左手/.test(r.bass.why), r.bass.why);
+});
+
+test('低音：分解和弦的钢琴底下一下一下很快掉下去的拨弦贝斯，不当成钢琴左手', async () => {
+  // 以前：分解和弦一直在低音区里，整条线中位被拉高、和弦音不到两成半，听出钢琴（≥ 0.65）就一律算钢琴左手。
+  // 现在钢琴最低起音下面一个八度以外的那些音每秒掉 60 dB 以上，钢琴自己的音只掉 14–16 dB：单独分出来报
+  const n = 16;
+  for (const [amp, k] of [[0.2, 6], [0.3, 8]]) {
+    const x = mixOf(brokenChords(n, { B: 4e-4, seed: 2 }), fastPluck(n, amp, k));
+    const res = await timbre.analyze(inputOf(x), gridCtx(n));
+    assert.ok(ids(res).includes('piano'), JSON.stringify(ids(res)));
+    assert.equal(res.bass.kind, 'plucked', amp + '/' + k + '：' + JSON.stringify(res.bass));
+    assert.ok(res.bass.lo <= 31 && res.bass.hi <= 43, res.bass.lo + '–' + res.bass.hi);
+    const sp = res.bass.evidence.split;
+    assert.ok(sp && sp.lineDecay <= -40 && sp.pianoDecay >= -25, JSON.stringify(sp));
+    assert.ok(/不是钢琴左手/.test(res.bass.why), res.bass.why);
+  }
+});
+
 test('铺底：八分音符的扫弦（拍上重扫、反拍轻扫，每一下先响后掉）不报 Pad，加鼓、加贝斯也不报', async () => {
   // 以前：扫弦 + 鼓报 Pad 0.7，再加贝斯报 0.9（整小节看和弦一直在、前后 30% 电平差不到 3 dB）
   const n = 16;
