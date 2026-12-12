@@ -436,8 +436,24 @@
       // 鼓身：在底鼓起音后 250 ms 内开始、低于 C♯2，或者在军鼓起音处开始；每秒掉 30 dB 以上（贝斯拨弦一般每秒掉 5–20 dB）
       var km = kickMask ? kickMask[a] : 0;
       nt.kickTail = !!((((km & 3) && nt.midi < 49) || (km & 4)) && (nt.decay !== null ? nt.decay <= -30 && nt.dur < 0.6 : nt.dur < 0.2));
+      // 音高稳不稳：≥ 8 帧、后三分之一比前三分之一差不到 10 音分、整体标准差不到 8 音分。
+      // 底鼓的尾巴音高一路往下扫（实测头尾差 12–30 音分、标准差 8–15），军鼓鼓身不到 8 帧；落在鼓点上的短贝斯音是平的（头尾差 0–7 音分）
+      var c = [];
+      for (var j4 = a; j4 < b; j4++) if (BT.f0[j4] > 0) c.push(1200 * Math.log2(BT.f0[j4]));
+      var k3 = Math.max(1, Math.floor(c.length / 3)), hd = 0, tl = 0, mc = mean(c), vc = 0;
+      for (var j5 = 0; j5 < k3 && j5 < c.length; j5++) { hd += c[j5]; tl += c[c.length - 1 - j5]; }
+      c.forEach(function (x) { vc += (x - mc) * (x - mc); });
+      nt.stable = c.length >= 8 && Math.abs(tl - hd) / k3 <= 10 && Math.sqrt(vc / c.length) <= 8;
     });
-    return notes.filter(function (nt) { return !nt.kickTail; });
+    // 鼓身候选里音高稳的留下（短促的贝斯正好和底鼓、军鼓一起打）。但留下的要是七成以上都在同一个音高上，
+    // 那是调过音的底鼓尾巴（不跟和弦走），照样丢
+    var keep = notes.filter(function (nt) { return nt.kickTail && nt.stable; });
+    if (keep.length) {
+      var cnt = {}, top = 0;
+      keep.forEach(function (nt) { cnt[nt.midi] = (cnt[nt.midi] || 0) + 1; if (cnt[nt.midi] > top) top = cnt[nt.midi]; });
+      if (top >= 0.7 * keep.length) keep.forEach(function (nt) { nt.stable = false; });
+    }
+    return notes.filter(function (nt) { return !nt.kickTail || nt.stable; });
   }
 
   // ---------- 拍子 / 小节的辅助 ----------
@@ -635,7 +651,7 @@
    * 一个音算“撑住”：小节后 30% 的中位电平和前 30% 差不到 3 dB（钢琴、吉他踩着延音也会掉 5 dB 以上）。
    * 130 Hz 以上撑住的音级有 3 个以上，这一小节就有铺底。
    */
-  function padBars(env) {
+  function padBars(env, bassLine) {
     var SP = env.SP, S = SP.S, NB = SP.NB, n = SP.n;
     var kL = Math.max(3, Math.round(40 / HBIN)), k1 = Math.round(2000 / HBIN);
     var colBuf = new Float64Array(512), sc = new Float64Array(512), med = new Float32Array(NB), e1 = new Float32Array(NB), e2 = new Float32Array(NB), mp = new Float32Array(NB);
@@ -645,7 +661,9 @@
       w.sort();
       return w[len >> 1];
     }
-    return env.bars.map(function (bar) {
+    // 撑住的分音按八分音符 / 四分音符的相位叠起来（整首所有候选小节一起平均，失谐合唱的拍频互相抵掉，只剩跟着拍子走的起伏）
+    var acc = { e: { sum: new Float64Array(FOLD_NP), cnt: new Float64Array(FOLD_NP) }, q: { sum: new Float64Array(FOLD_NP), cnt: new Float64Array(FOLD_NP) } };
+    var out = env.bars.map(function (bar) {
       var fa = Math.max(0, Math.round(frameOf(SP, bar.t0)) + 1), fb = Math.min(n, Math.round(frameOf(SP, bar.t1)) - 1), L = Math.min(512, fb - fa);
       if (L < 12) return { pcs: 0, act: 0 };
       var L3 = Math.max(3, Math.floor(L * 0.3)), mx = -999;
@@ -675,11 +693,130 @@
       // 试过放宽成“往上涨 6 dB 也算”（慢起音），原声吉他曲目就误报到 0.58，示例反而掉分，所以保持对称的 3 dB
       notes.forEach(function (q) { if (q.f >= 130 && Math.abs(q.drop) <= 3) pcs[mod(Math.round(midiOf(q.f) - env.tuning / 100), 12)] = 1; });
       var np = Object.keys(pcs).length;
+      if (np >= 3 && env.hasGrid) {
+        // 有单独的贝斯时，落在它泛音上的频点不拿来叠：大三和弦的三个音正好是根音贝斯的 4、5、6 次谐波，
+        // 拨弦贝斯每拍重拨、泛音先响后掉，会把下面撑住的铺底也“叠”出起伏
+        var hb = [];
+        if (bassLine) bassLine.forEach(function (nt) {
+          if (nt.te <= bar.t0 || nt.ts >= bar.t1) return;
+          var f1 = 440 * Math.pow(2, (nt.midi - 69) / 12) * Math.pow(2, (env.tuning || 0) / 1200);
+          for (var h = 1; h <= 16 && h * f1 < 2100; h++) hb.push(h * f1 / HBIN);
+        });
+        var bins = [];
+        notes.forEach(function (q) {
+          if (!(q.f >= 130 && Math.abs(q.drop) <= 3)) return;
+          var kq = q.f / HBIN;
+          for (var i = 0; i < hb.length; i++) if (Math.abs(hb[i] - kq) <= 1.5) return;
+          bins.push(Math.round(kq));
+        });
+        foldInto(env, bar, bins, 2, acc.e);
+        foldInto(env, bar, bins, 1, acc.q);
+      }
       return { pcs: np, act: clamp((np - 1) / 2, 0, 1), notes: notes };
     });
+    // 每拍、每个八分音符都重新扫一下的和弦（扫弦、八分音符的钢琴）整小节看也“撑住”了，但每一下都是先响后掉的：
+    // 叠起来的起伏从音头到正中掉 3 dB 以上，这些小节就不是铺底
+    var dE = foldDrop(acc.e), dQ = foldDrop(acc.q);
+    out.fold = { eighth: dE, beat: dQ };
+    if ((dE !== null && dE >= PAD_FOLD) || (dQ !== null && dQ >= PAD_FOLD)) {
+      out.forEach(function (p) { if (p.pcs >= 3) { p.pcs = 0; p.act = 0; p.restrum = true; } });
+    }
+    return out;
+  }
+
+  /**
+   * 一小节里，给定频点（±1 格取大）的电平按音符的相位叠进 acc：div = 2 按八分音符、1 按四分音符（拍点之间对半分 / 不分），
+   * 每个音符切 4 格，各格累计电平（dB，各频点平均）。拍点不够就不叠
+   */
+  var PAD_FOLD = 3, FOLD_NP = 4;
+  function foldInto(env, bar, bins, div, acc) {
+    var SP = env.SP, S = SP.S, NB = SP.NB, beats = env.beats;
+    if (!bins.length) return;
+    var bt = [];
+    for (var i = 0; i < beats.length; i++) if (beats[i] >= bar.t0 - 1e-3 && beats[i] < bar.t1 - 1e-3) bt.push(beats[i]);
+    if (bt.length < 2) return;
+    // 最后一拍的终点：下一拍（没有就按前一拍的长度）
+    var nxt = null;
+    for (var i2 = 0; i2 < beats.length; i2++) if (beats[i2] >= bar.t1 - 1e-3) { nxt = beats[i2]; break; }
+    bt.push(nxt !== null ? nxt : bt[bt.length - 1] + (bt[bt.length - 1] - bt[bt.length - 2]));
+    for (var j = 0; j + 1 < bt.length; j++) {
+      var h = (bt[j + 1] - bt[j]) / div;
+      for (var e = 0; e < div; e++) {
+        var ta = bt[j] + e * h, fa = Math.max(1, Math.ceil(frameOf(SP, ta))), fb = Math.min(SP.n - 1, Math.floor(frameOf(SP, ta + h)));
+        for (var t = fa; t <= fb; t++) {
+          var ph = clamp(Math.floor((SP.t0 + t / SP.fps - ta) / h * FOLD_NP), 0, FOLD_NP - 1), r = t * NB, v = 0;
+          for (var b = 0; b < bins.length; b++) { var k = bins[b]; v += Math.max(S[r + k - 1], S[r + k], S[r + k + 1]); }
+          acc.sum[ph] += v / bins.length; acc.cnt[ph]++;
+        }
+      }
+    }
+  }
+  /**
+   * 叠好的起伏：“音头”（前两格里高的那格）比“正中”（第 3 格）高多少 dB。不看最后一格：
+   * 音符在下一下之前松开（断奏的贝斯、主旋律）、拍点上的鼓都不该算成“先响后掉”。帧太少返回 null
+   */
+  function foldDrop(acc) {
+    for (var p = 0; p < FOLD_NP; p++) if (acc.cnt[p] < 12) return null;
+    return Math.max(acc.sum[0] / acc.cnt[0], acc.sum[1] / acc.cnt[1]) - acc.sum[2] / acc.cnt[2];
   }
 
   // ---------- 低音 ----------
+
+  /**
+   * 低音是不是和弦的最低声部：每个 ≥ 0.15 s 的低音音符，取它那段时间和声谱（10.8 Hz 一格）逐格的中位电平，
+   * 看低音上方 1.5–7.5 个半音（三度到五度）里有没有另一个谱峰：不比低音低 20 dB 以上、和低音之间有 4 dB 以上的谷。
+   * 这个音程里没有低音自己的泛音（最低的泛音在八度上），有峰就是和它一起撑着的和弦音——
+   * 铺底、扫弦、钢琴柱式和弦的最低音就是这样；单独的贝斯一般在和弦下面一个八度以上（上面的和弦音多半落在它的泛音上）。
+   * 正上方纯五度、而再低八度也有峰的不算：那可能是更低那个音的 3 次谐波，低音读高了八度。
+   * 返回按时长加权的比例（能判的音不到 5 秒返回 null）
+   */
+  function chordVoiceShare(env, notes) {
+    var SP = env.SP, S = SP.S, NB = SP.NB, tuneHz = Math.pow(2, (env.tuning || 0) / 1200), tot = 0, close = 0;
+    var col = new Float64Array(512), med = new Float32Array(NB);
+    notes.forEach(function (nt) {
+      if (!(nt.dur >= 0.15)) return;
+      var fb = 440 * Math.pow(2, (nt.midi - 69) / 12) * tuneHz, kb = fb / HBIN, kc = Math.round(kb);
+      if (kb < 3) return;
+      var fa = Math.max(0, Math.ceil(frameOf(SP, nt.ts))), fe = Math.min(SP.n, Math.floor(frameOf(SP, nt.te)), fa + 512);
+      if (fe - fa < 4) return;
+      var kLo = Math.max(1, Math.floor(kb / 2) - 2), kHi = Math.min(NB - 2, Math.ceil(kb * Math.pow(2, 7.5 / 12)) + 1);
+      for (var k = kLo; k <= kHi + 1; k++) {
+        var L = 0;
+        for (var t = fa; t < fe; t++) col[L++] = S[t * NB + k];
+        var w = col.subarray(0, L);
+        w.sort();
+        med[k] = w[L >> 1];
+      }
+      var lb = Math.max(med[kc - 1], med[kc], med[kc + 1]);
+      var k0 = Math.ceil(Math.max(kb + 2.5, kb * Math.pow(2, 1.5 / 12))), k1 = Math.min(kHi, Math.floor(kb * Math.pow(2, 7.5 / 12)));
+      var hit = false, valley = Math.min(med[kc], med[kc + 1]);
+      for (var k2 = kc + 1; k2 <= k1 && !hit; k2++) {
+        valley = Math.min(valley, med[k2]);
+        if (k2 < k0 || med[k2] < med[k2 - 1] || med[k2] <= med[k2 + 1]) continue;
+        if (med[k2] < lb - 20 || med[k2] - valley < 4) continue;
+        var den = med[k2 - 1] - 2 * med[k2] + med[k2 + 1], p = den < 0 ? clamp(0.5 * (med[k2 - 1] - med[k2 + 1]) / den, -0.5, 0.5) : 0;
+        var ratio = (k2 + p) / kb;
+        if (Math.abs(ratio - 1.5) < 0.02) {
+          var ks = Math.round(kb / 2), sub = Math.max(med[ks - 1] || -999, med[ks], med[ks + 1]);
+          if (sub >= lb - 20 && sub >= med[ks - 2] && sub >= med[ks + 2]) continue;
+        }
+        hit = true;
+      }
+      tot += nt.dur;
+      if (hit) close += nt.dur;
+    });
+    return tot >= 5 ? close / tot : null;
+  }
+
+  /** 钢琴的低音区下沿：起音簇里最低那个音（190 Hz 以上才看得见）的 10 分位，MIDI */
+  function clusterLow(env) {
+    var lows = [];
+    env.clusters.forEach(function (c) {
+      var strong = c.notes.some(function (e) { return e.lv >= env.SP.fmax[e.tp] - 15; });
+      if (strong && c.notes.length) lows.push(midiOf(c.notes[0].f));
+    });
+    return lows.length >= 20 ? percentile(lows, 0.1) : null;
+  }
 
   function bassAnalysis(env) {
     var BT = env.BT, notes = env.bnotes, ctx = env.ctx, dur = env.duration, bars = env.bars;
@@ -732,17 +869,20 @@
       if (gap > 8 || Math.abs(fb0 - fa0) < 4.5 * LBIN) continue;
       var kicked = false;
       if (BT.kickMask) for (var kq = Math.max(0, a.t1 - 1); kq <= Math.min(BT.n - 1, b.t0 + 1); kq++) if (BT.kickMask[kq] & 1) kicked = true;
-      if (kicked) continue; // 换音处正好有底鼓：分不清是滑音还是底鼓的音高下扫
-      trans++;
-      var mid = 0, mono = true, prev = null, sgn = fb0 > fa0 ? 1 : -1, loF = Math.min(fa0, fb0) - 1.5 * LBIN, hiF = Math.max(fa0, fb0) + 1.5 * LBIN;
+      var mid = 0, mono = true, out2 = false, prev = null, sgn = fb0 > fa0 ? 1 : -1, loF = Math.min(fa0, fb0) - 1.5 * LBIN, hiF = Math.max(fa0, fb0) + 1.5 * LBIN;
       for (var t = Math.max(0, a.t1 - 1); t <= Math.min(BT.n - 1, b.t0 + 1); t++) {
         var fq = BT.f0[t];
         // 中间断掉、或者跑到两个音的范围外面（底鼓的音高下扫从上面扫下来）都不算滑音
-        if (fq <= 0 || fq < loF || fq > hiF) { mono = false; break; }
+        if (fq <= 0 || fq < loF || fq > hiF) { mono = false; out2 = fq > 0; break; }
         if (prev !== null && (fq - prev) * sgn < -0.5 * LBIN) mono = false;
         prev = fq;
         if ((fq - fa0) * sgn >= 1.5 * LBIN && (fb0 - fq) * sgn >= 1.5 * LBIN) mid++;
       }
+      // 换音处正好有底鼓：音高跑出两个音的范围、或者来回折（底鼓自己的音高下扫混进来了），分不清，这次换音不算；
+      // 音高干干净净单调走过去的照样判（808 式的滑音常常就落在底鼓上）。实测：滑音落在底鼓上的 18 次换音里以前一次都不算（滑音 0），
+      // 现在算 11 次、6 次滑；同样的底鼓配上直接跳八度的低音，12 次换音一次也没判成滑音
+      if (kicked && (out2 || !mono)) continue;
+      trans++;
       if (mid >= 2 && mono) glides++;
     }
     // 换音少的时候用比例的 95% 下界把关：5 次里 5 次都滑（下界 0.57）可以报，3 次里 2 次（下界 0.21）不报
@@ -857,13 +997,27 @@
     var hrTxt = '2–6 次谐波比基频' + (hr >= 0 ? '高 ' : '低 ') + Math.abs(Math.round(hr)) + ' dB';
     var decTxt = dec === null ? '' : '，长音每秒' + (dec <= 0 ? '衰减 ' : '上升 ') + Math.abs(Math.round(dec)) + ' dB';
     var glTxt = out.glide >= 0.3 ? '，' + out.evidence.transitions + ' 次大跨度换音里 ' + Math.round(out.glide * 100) + '% 是滑过去的' : '';
+    // 和弦的最低声部（铺底、扫弦、柱式和弦的低音）不是贝斯：大半时长正上方三到五度就有一起撑着的和弦音；
+    // 音区又高（中位 E3 以上）的，三成就够。只看音区会冤枉示例 A 那种 A2–G3 的合成器贝斯（它上面的和弦在一个半八度以外）
+    var cv = chordVoiceShare(env, notes);
+    out.evidence.chordVoice = cv === null ? null : r2(cv);
+    if (cv !== null && (cv >= 0.6 || (medMidi >= 52 && cv >= 0.3))) {
+      out.kind = 'none'; out.conf = 0; out.glide = 0;
+      out.why = '低音区 ' + range + ' 的音' + (medMidi >= 52 ? '（中位 ' + noteName(medMidi) + '，比一般的贝斯高）' : '') + '，' + pct(cv) +
+        ' 的时长正上方三到五度就有和它一起撑着的和弦音：最低的稳定声部是' + (env.pianoConf >= 0.45 ? '钢琴和弦的低音声部（左手）' : '和弦的低音声部') + '，没有单独的贝斯';
+      return out;
+    }
     if (!kind) {
       // 几条规则都够不上（谐波不多不少、长音不怎么掉也不撑住）：音区照报，类型不说
       out.why = '低音区 ' + range + ' 有音，但' + hrTxt + decTxt + '，说不准是哪一类低音';
       return out;
     }
     out.kind = kind; out.conf = r2(clamp(conf, 0, 0.9));
-    if (env.pianoConf >= 0.65 && kind !== 'sub') {
+    // 有钢琴：低音区的音多半是钢琴左手。除非低音线在钢琴起音簇的最低音下面一个八度加五度以上（单独的一条低音线）
+    var pLow = env.pianoConf >= 0.65 && kind !== 'sub' ? clusterLow(env) : null;
+    if (pLow !== null) out.evidence.pianoLow = Math.round(pLow);
+    var apart = pLow !== null && medMidi <= pLow - 19;
+    if (env.pianoConf >= 0.65 && kind !== 'sub' && !apart) {
       // 独奏钢琴：低音区的音就是钢琴左手
       out.kind = 'none'; out.conf = r2(env.pianoConf);
       out.why = '低音区 ' + range + ' 的音和钢琴一样起音后衰减（' + hrTxt.replace('2–6 次谐波比基频', '谐波比基频') + decTxt + '）：是钢琴左手，没有单独的贝斯';
@@ -881,6 +1035,7 @@
       out.en = 'synth bass'; out.zh = '合成器贝斯';
       out.why = '低音 ' + range + '，' + hrTxt + '（泛音丰富）' + decTxt + '：音头之后电平基本撑住，像合成器' + glTxt;
     }
+    if (apart) out.why += '；钢琴起音最低的音在 ' + noteName(pLow) + ' 左右，低音线比它低一个八度加五度以上：是钢琴之外单独的一条低音';
     out.enSoft = out.glide >= 0.3 ? 'gliding bass line' : 'bass line';
     out.zhSoft = out.glide >= 0.3 ? '带滑音的低音线' : '低音线';
     return out;
@@ -1144,8 +1299,12 @@
         { notes: inh.n, stretched: r2(inh.hi), harmonic: r2(inh.lo), medianB: r3(inh.med * 1e4) });
     }
 
+    // 低音先听：有单独的贝斯，铺底叠起伏的时候要躲开它的泛音
+    env.pianoConf = pianoConf;
+    var bass = bassAnalysis(env);
+
     // 铺底
-    var pads = padBars(env), padAct = pads.map(function (p, i) { return dist[i].act >= 0.5 ? 0 : p.act; });
+    var pads = padBars(env, bass.kind !== 'none' ? env.bnotes : null), padAct = pads.map(function (p, i) { return dist[i].act >= 0.5 ? 0 : p.act; });
     var padN = pads.filter(function (p, i) { return p.pcs >= 3 && dist[i].act < 0.5; }).length, padShare = nBar ? padN / nBar : 0;
     // 真实曲目里拨弦吉他踩着延音也能凑到两成多的小节（原声吉他 0.24），所以要三成以上才报
     var padConf = padN >= 8 && padShare >= 0.3 ? clamp(0.5 + (padShare - 0.3), 0, 0.9) : 0;
@@ -1177,10 +1336,6 @@
       }
     }
     layers.sort(function (a, b) { return b.conf - a.conf; });
-
-    // 低音
-    env.pianoConf = pianoConf;
-    var bass = bassAnalysis(env);
 
     // 打击乐
     var DB = drumBars(env), secs = ctx.sections || [];

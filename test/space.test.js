@@ -238,6 +238,35 @@ test('混响：没有混响的密集编曲（尾巴左右一致）不报房间 /
   assert.ok(r.reverb.class === null || r.reverb.class === 'dry', r.reverb.class + '：' + r.reverb.why);
 });
 
+/** 稀疏的衰减音（每 1.2 秒一个，0.35 秒长）+ 底鼓 / 军鼓交替：长混响的尾巴在中频叠成一层床 */
+function sparseHits(sec, seed) {
+  const r = rng(seed), n = Math.floor(sec * SR), x = new Float32Array(n), notes = [60, 64, 67, 72, 67, 64, 62, 65, 69, 74, 69, 65];
+  for (let t = 0.5, k = 0; t < sec - 3; t += 1.2, k++) {
+    const s0 = Math.floor(t * SR), f = hz(notes[k % notes.length]);
+    for (let i = 0; i < 0.35 * SR; i++) {
+      const tt = i / SR; let v = 0;
+      for (let h = 1; h <= 8; h++) v += Math.pow(0.6, h - 1) * Math.sin(2 * Math.PI * f * h * tt);
+      x[s0 + i] += 0.3 * v * Math.exp(-tt * 8) * Math.min(1, tt / 0.003);
+    }
+    if (k % 2 === 0) { let ph = 0; for (let i = 0; i < 0.3 * SR; i++) { const tt = i / SR; ph += 2 * Math.PI * (50 + 100 * Math.exp(-tt * 30)) / SR; x[s0 + i] += 0.5 * Math.exp(-tt * 9) * Math.sin(ph); } }
+    else for (let i = 0; i < 0.25 * SR; i++) { const tt = i / SR; x[s0 + i] += 0.35 * Math.exp(-tt * 25) * (r() * 2 - 1) + 0.3 * Math.exp(-tt * 20) * Math.sin(2 * Math.PI * 190 * tt); }
+  }
+  return x;
+}
+
+test('混响：稀疏的音 + 鼓，1.8 / 2.5 秒的长混响报大厅（中频被尾巴垫高、读短时用读得长的高频），不报 null', async () => {
+  const dry = sparseHits(40, 13);
+  for (const rt of [1.8, 2.5]) {
+    const [L, R] = convolve2(dry, ir(rt, -3, 7), ir(rt, -3, 8));
+    const r = await space.analyze(input(L, R), {});
+    assert.equal(r.reverb.class, 'hall', `RT ${rt}：${r.reverb.rt} ${r.reverb.why}`);
+    assert.ok(Math.abs(Math.log2(r.reverb.rt / rt)) < 0.3, `RT ${rt} 读成 ${r.reverb.rt}`);
+  }
+  // 同一份干声（左右完全一样）：不报大厅
+  const d = await space.analyze({ mono: dry, chans: [dry, Float32Array.from(dry)] }, {});
+  assert.ok(d.reverb.class === 'dry' || d.reverb.class === null, d.reverb.class + '：' + d.reverb.why);
+});
+
 // ---------- 结尾 ----------
 
 test('结尾：循环到底被截断 → loop；急停 → cold', async () => {
@@ -256,6 +285,39 @@ test('结尾：12 秒直线淡出 → fade，长度大致对', async () => {
   const r = await run(B);
   assert.equal(r.ending.kind, 'fade', r.ending.why);
   assert.ok(r.ending.sec >= 8 && r.ending.sec <= 14, '淡出长度 ' + r.ending.sec);
+  // 淡出里高频底子跟着推子走，不是上升音效
+  const s = await run(B, ctxOf(B, [[0, 16], [16, 24]]));
+  assert.equal(s.risers.length, 0, JSON.stringify(s.risers));
+});
+
+// ---------- 开头：淡入 ----------
+
+test('开头淡入：整首从无声推上来 10 秒 → fadein，原因里写的是量到的起点电平；淡入里不报上升音效', async () => {
+  for (const curve of [x => x, x => x * x]) {
+    const B = cut(copy(BASE), 41);
+    gain(B, t => t < 10 ? curve(t / 10) : 1);
+    // 段落边界落在淡入中间（第 8 秒）：边界前的窗口里高频一路抬，但那是推子
+    const r = await run(B, ctxOf(B, [[0, 4], [4, 20]]));
+    assert.equal(r.intro.kind, 'fadein', r.intro.why);
+    const m = r.intro.why.match(/比正常低 (\d+) dB/);
+    assert.ok(m && +m[1] >= 15 && +m[1] <= 45, r.intro.why);
+    assert.equal(r.risers.length, 0, JSON.stringify(r.risers));
+  }
+});
+
+test('开头不是淡入：安静但平稳的前奏再一步、或者几级台阶进全编，不报 fadein', async () => {
+  const cases = [
+    t => t < 8 ? 0.45 : 1,                                   // −7 dB 的前奏 4 小节，再一步全编
+    t => t < 8 ? 0.18 : 1,                                   // −15 dB
+    t => t < 4 ? 0.2 : t < 8 ? 0.35 : t < 12 ? 0.6 : 1,      // 每两小节上一级台阶（−14 / −9 / −4 / 0 dB）
+    t => t < 8 ? 0.08 * Math.pow(10, t / 8 * 4 / 20) : 1    // −22 dB 起平平地走 4 小节（只抬 4 dB），再一步全编
+  ];
+  for (const fn of cases) {
+    const B = cut(copy(BASE), 41);
+    gain(B, fn);
+    const r = await run(B, ctxOf(B, [[0, 4], [4, 20]]));
+    assert.notEqual(r.intro.kind, 'fadein', r.intro.why);
+  }
 });
 
 test('结尾：最后一下和弦自然响 3 秒 → ringout', async () => {
@@ -290,6 +352,23 @@ test('上升音效：响段之前两小节的噪声上升被找到，对照组�
   assert.equal(r.perSection[1].riserOut, false);
   const c = await run(plain, ctxOf(plain, secs));
   assert.equal(c.risers.length, 0, JSON.stringify(c.risers));
+});
+
+test('上升音效：高频一小节一跳、小节里平着（换和弦的台阶）不算', async () => {
+  const B = cut(copy(BASE), 33);
+  gain(B, t => t < 16 ? 0.5 : 1);
+  // 进段前两小节：一层高通噪声每小节头抬 8 dB，小节里不动
+  const r = rng(6);
+  let x1 = 0, y1 = 0;
+  const a = Math.exp(-2 * Math.PI * 4000 / SR);
+  for (let i = Math.floor(12 * SR); i < 16 * SR; i++) {
+    const t = i / SR, step = t < 14 ? 0 : 1, x = r() * 2 - 1, y = a * (y1 + x - x1);
+    x1 = x; y1 = y;
+    const v = 0.05 * Math.pow(10, 8 * step / 20) * Math.min(1, (t - 12) / 0.05) * y;
+    B.L[i] += v; B.R[i] += v;
+  }
+  const res = await run(B, ctxOf(B, [[0, 8], [8, 16]]));
+  assert.equal(res.risers.length, 0, JSON.stringify(res.risers));
 });
 
 test('断点：进副歌前空一拍被找到', async () => {
@@ -347,6 +426,23 @@ test('噼啪 + 嘶声：开头 3 秒只有底噪，之后是音乐；干净的�
   const c = await run(bed(16, 120, { tail: 1 }));
   assert.equal(c.noise.crackle, null);
   assert.equal(c.noise.lofi, false);
+});
+
+test('噼啪：干净的电子鼓循环（采样结尾掉进数字静音、每拍同一个位置“咔”一下）不报黑胶噼啪', async () => {
+  const bpm = 120, beat = 0.5, n = 40 * SR, x = new Float32Array(n), r = rng(31);
+  for (let b = 0; b < 78; b++) {
+    const s0 = Math.floor(b * beat * SR);
+    // 底鼓：0.35 秒的采样，结尾直接截断（还剩 4% 的振幅）
+    let ph = 0;
+    for (let i = 0; i < 0.35 * SR; i++) { const t = i / SR; ph += 2 * Math.PI * (50 + 100 * Math.exp(-t * 30)) / SR; x[s0 + i] += 0.8 * Math.exp(-t * 9) * Math.sin(ph); }
+    if (b % 2) for (let i = 0; i < 0.25 * SR; i++) { const t = i / SR; x[s0 + i] += 0.5 * (Math.exp(-t * 25) * (r() * 2 - 1) + Math.exp(-t * 20) * Math.sin(2 * Math.PI * 190 * t)); }
+    for (const off of [0, 0.25]) { const h0 = Math.floor((b * beat + off) * SR); let p = 0; for (let i = 0; i < 0.06 * SR; i++) { const w = r() * 2 - 1; x[h0 + i] += 0.15 * Math.exp(-i / SR * 60) * (w - p); p = w; } }
+  }
+  const beats = [], bars = [];
+  for (let k = 0; k <= 80; k++) beats.push(k * beat);
+  for (let k = 0; k < 20; k++) bars.push({ t0: 2 * k, t1: 2 * k + 2 });
+  const res = await space.analyze(input(x, Float32Array.from(x)), { sr: SR, beats, bars, meter: 4, bpm, duration: 40, sections: [{ start: 0, end: 40, role: 'loop', b0: 0, b1: 20 }] });
+  assert.equal(res.noise.crackle, null, res.noise.why);
 });
 
 test('lo-fi 闷顶：整首低通 3 kHz → lofi，截止频率大致对', async () => {

@@ -108,8 +108,8 @@ function hp(f0, q) {
 }
 /** 锯齿波（相位累加） */
 const sawRand = rng(99);
-function sawInto(out, s0, s1, f, amp, envFn) {
-  let ph = sawRand();
+function sawInto(out, s0, s1, f, amp, envFn, r) {
+  let ph = (r || sawRand)();
   for (let i = s0; i < s1 && i < out.length; i++) {
     ph += f / SR; if (ph >= 1) ph -= 1;
     out[i] += amp * envFn(i - s0) * (2 * ph - 1);
@@ -145,13 +145,13 @@ function guitarTakes(nBars, gain) {
   });
   return biquad(biquad(biquad(out, lp(4500, 0.8)), lp(4500, 0.8)), hp(80));
 }
-/** 慢起音的锯齿铺底：每小节一个三和弦，两层 ±0.3% 失谐 */
-function sawPad(nBars) {
+/** 慢起音的锯齿铺底：每小节一个三和弦，两层 ±0.3% 失谐（r：自带的随机相位；不给就用共享的 sawRand，老测试的相位不变） */
+function sawPad(nBars, r) {
   const out = new Float32Array(nBars * 2 * SR);
   for (let b = 0; b < nBars; b++) {
     const s0 = Math.round(b * 2 * SR), len = Math.round(2.2 * SR), att = 0.25 * SR, rl = 0.2 * SR;
     const env = i => Math.min(1, i / att) * (i > len - rl ? Math.max(0, (len - i) / rl) : 1);
-    PROG[b % 4][1].forEach(m => { [-0.003, 0.003].forEach(d => sawInto(out, s0, s0 + len, hz(m) * (1 + d), 0.05, env)); });
+    PROG[b % 4][1].forEach(m => { [-0.003, 0.003].forEach(d => sawInto(out, s0, s0 + len, hz(m) * (1 + d), 0.05, env, r)); });
   }
   return biquad(out, lp(2500));
 }
@@ -163,6 +163,21 @@ function ksStrums(nBars) {
     for (let k = 0; k < 4; k++) {
       const down = k % 2 === 0, sh = shapes[b % 4], t = b * 2 + k * 0.5;
       sh.forEach((m, j) => ksString(out, Math.round((t + 0.02 * (down ? j : sh.length - 1 - j)) * SR), hz(m), 0.5, 0.06, 0.996, r));
+    }
+  }
+  return out;
+}
+/**
+ * 八分音符的流行扫弦（卡普拉斯–斯特朗）：拍上下扫六根弦（重），反拍上扫高四根弦（轻），每根弦响 0.3 秒就被下一下扫弦闷掉。
+ * 整小节看和弦一直在，但每一下都是先响后掉、下扫比上扫响：不是铺底；最低那根弦是和弦的根音，不是贝斯
+ */
+function ksStrums8(nBars) {
+  const out = new Float32Array(nBars * 2 * SR), r = rng(17);
+  const shapes = [[48, 55, 60, 64, 67, 72], [45, 52, 57, 60, 64, 69], [41, 48, 53, 57, 60, 65], [43, 50, 55, 59, 62, 67]];
+  for (let b = 0; b < nBars; b++) {
+    for (let e = 0; e < 8; e++) {
+      const down = e % 2 === 0, sh = shapes[b % 4], strings = down ? sh : sh.slice(2).reverse(), t = b * 2 + e * 0.25;
+      strings.forEach((m, j) => ksString(out, Math.round((t + 0.015 * j) * SR), hz(m), 0.3, down ? 0.1 : 0.06, 0.996, r));
     }
   }
   return out;
@@ -347,6 +362,76 @@ test('低音：带滑音的正弦超低频 → sub、滑音占多数；拨弦贝
 });
 
 const TRUTH = { lead: 0.5, nBars: 16 };
+const mixOf = (...xs) => { const o = new Float32Array(Math.max(...xs.map(x => x.length))); xs.forEach(x => { for (let i = 0; i < x.length; i++) o[i] += x[i]; }); return o; };
+const late = (x, s) => { const o = new Float32Array(x.length + Math.round(s * SR)); o.set(x, Math.round(s * SR)); return o; };
+
+test('低音：没有贝斯的铺底 / 扫弦（加不加鼓），最低的和弦音不当成贝斯；同样的编配加上真贝斯照样报', async () => {
+  // 以前：铺底 + 鼓报“拨弦贝斯 0.86”（F3–C4，其实是三和弦的最低音），独奏扫弦报“拨弦贝斯 0.9”（G2–C4，最低那根弦）
+  const n = 16;
+  const padDrums = mixOf(late(sawPad(n, rng(31)), 0.5), drumLoop(n, {}));
+  const a = await timbre.analyze(inputOf(padDrums), await heardCtx(padDrums, TRUTH));
+  assert.equal(a.bass.kind, 'none', JSON.stringify(a.bass));
+  assert.equal(a.bass.conf, 0);
+  assert.ok(/和弦的低音声部/.test(a.bass.why), a.bass.why);
+  assert.ok(ids(a).includes('pad'), '铺底还在：' + JSON.stringify(ids(a)));
+
+  const strum = await timbre.analyze(inputOf(ksStrums8(n)), gridCtx(n));
+  assert.equal(strum.bass.kind, 'none', JSON.stringify(strum.bass));
+  assert.ok(/和弦的低音声部/.test(strum.bass.why), strum.bass.why);
+  const strumDrums = mixOf(late(ksStrums8(n), 0.5), drumLoop(n, {}));
+  const sd = await timbre.analyze(inputOf(strumDrums), await heardCtx(strumDrums, TRUTH));
+  assert.equal(sd.bass.kind, 'none', JSON.stringify(sd.bass));
+
+  // 对照：同样的铺底 / 扫弦 + 鼓，再加一条低八度以上的拨弦贝斯（四分音符，全落在鼓点上）→ 照样报拨弦贝斯
+  for (const bed of [sawPad(n, rng(31)), ksStrums8(n)]) {
+    const x = mixOf(late(bed, 0.5), drumLoop(n, {}), late(pluckedBass(n), 0.5));
+    const r = await timbre.analyze(inputOf(x), await heardCtx(x, TRUTH));
+    assert.equal(r.bass.kind, 'plucked', JSON.stringify(r.bass));
+    assert.ok(r.bass.lo <= 36 && r.bass.evidence.chordVoice < 0.3, JSON.stringify(r.bass.evidence));
+  }
+});
+
+test('低音：钢琴底下单独的一条拨弦贝斯（低两个八度）不当成钢琴左手', async () => {
+  // 以前只要听出钢琴（≥ 0.65），低音区的音一律算钢琴左手
+  const n = 16, bass = new Float32Array(n * 2 * SR), r = rng(5);
+  for (let b = 0; b < n; b++) for (let k = 0; k < 4; k++) partialNote(bass, b * 2 + k * 0.5, [36, 33, 29, 31][b % 4], 0.45, { rand: r, amp: 0.15, tilt: 1, decay: 1.5, decayH: 0.4 });
+  const x = mixOf(brokenChords(n, { B: 4e-4, seed: 2 }), bass);
+  const res = await timbre.analyze(inputOf(x), gridCtx(n));
+  assert.ok(ids(res).includes('piano'), JSON.stringify(ids(res)));
+  assert.equal(res.bass.kind, 'plucked', JSON.stringify(res.bass));
+  assert.ok(/单独/.test(res.bass.why), res.bass.why);
+});
+
+test('铺底：八分音符的扫弦（拍上重扫、反拍轻扫，每一下先响后掉）不报 Pad，加鼓、加贝斯也不报', async () => {
+  // 以前：扫弦 + 鼓报 Pad 0.7，再加贝斯报 0.9（整小节看和弦一直在、前后 30% 电平差不到 3 dB）
+  const n = 16;
+  const solo = await timbre.analyze(inputOf(ksStrums8(n)), gridCtx(n));
+  assert.ok(!ids(solo).includes('pad'), JSON.stringify(solo.layers.map(l => [l.id, l.conf])));
+  for (const withBass of [false, true]) {
+    const x = withBass ? mixOf(late(ksStrums8(n), 0.5), drumLoop(n, {}), late(pluckedBass(n), 0.5)) : mixOf(late(ksStrums8(n), 0.5), drumLoop(n, {}));
+    const r = await timbre.analyze(inputOf(x), await heardCtx(x, TRUTH));
+    assert.ok(!ids(r).includes('pad'), (withBass ? '加贝斯：' : '') + JSON.stringify(r.layers.map(l => [l.id, l.conf])));
+  }
+  // 对照：慢起音的锯齿铺底 + 鼓 + 同一条拨弦贝斯（贝斯的泛音正好落在大三和弦上）→ Pad 照报
+  const pad = mixOf(late(sawPad(n, rng(31)), 0.5), drumLoop(n, {}), late(pluckedBass(n), 0.5));
+  const p = await timbre.analyze(inputOf(pad), await heardCtx(pad, TRUTH));
+  assert.ok(ids(p).includes('pad'), JSON.stringify(ids(p)));
+});
+
+test('低音：808 式的滑音正好落在底鼓上也算滑音', async () => {
+  // 以前换音处只要有底鼓就整个跳过：滑音的起点、终点都踩着底鼓的时候，一次换音都不算，滑音 0
+  const n = 16, x = mixOf(late(slidingSub(n), 0.5), drumLoop(n, {}));
+  const r = await timbre.analyze(inputOf(x), await heardCtx(x, TRUTH));
+  assert.equal(r.bass.kind, 'sub', JSON.stringify(r.bass));
+  assert.ok(r.bass.glide >= 0.4 && r.bass.evidence.transitions >= 6, JSON.stringify([r.bass.glide, r.bass.evidence]));
+  // 对照：同样的底鼓配上直接跳八度、不滑的超低频 → 不报滑音（底鼓自己的音高下扫不能当成滑音）
+  const jump = new Float32Array(n * 2 * SR);
+  let ph = 0;
+  for (let i = 0; i < jump.length; i++) { const t = i / SR, b = Math.floor(t / 2), lo = [33, 31, 29, 28][b % 4]; ph += hz(t - b * 2 < 1 ? lo : lo + 12) / SR; jump[i] = 0.4 * Math.sin(2 * Math.PI * ph); }
+  const y = mixOf(late(jump, 0.5), drumLoop(n, {}));
+  const j = await timbre.analyze(inputOf(y), await heardCtx(y, TRUTH));
+  assert.equal(j.bass.glide, 0, JSON.stringify([j.bass.glide, j.bass.evidence]));
+});
 const loopA = () => once('A', async () => { const m = drumLoop(16, { fills: true, crash: true }); return { m, r: await timbre.analyze(inputOf(m), await heardCtx(m, TRUTH)) }; });
 const loopB = () => once('B', async () => { const m = drumLoop(16, { clap: true, rolls: true }); return { m, r: await timbre.analyze(inputOf(m), await heardCtx(m, TRUTH)) }; });
 
