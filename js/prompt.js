@@ -3298,6 +3298,8 @@
   }
   function writeSpelled(res, opts) {
     opts = opts || {};
+    // 不认识的人声选项（空串、'none'、拼错的值）一律当作“不写人声”
+    if (opts.vocal && !VOCALS[opts.vocal]) { opts = Object.assign({}, opts); delete opts.vocal; }
     var F = features(res);
     var G = scoreGenres(F);
     var primary = G[0];

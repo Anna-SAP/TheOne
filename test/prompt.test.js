@@ -1385,3 +1385,15 @@ test('“爵士味”只给爵士 / 酒廊、R&B 一路的歌或一半以上带�
   assert.match(most.tags.find(t => t.en === 'jazzy').why, /60% 的和弦带七音（一半以上）/);
   assert.ok(prompt.conflicts(['jazzy', 'seventh-chord colour']).length > 0);
 });
+
+test('不认识的人声选项（空串、none、拼错的值）当作不写人声，不会报错', async () => {
+  for (let i = 0; i < demo.DEMOS.length; i++) {
+    const res = await heard(i);
+    const plain = prompt.write(res, {});
+    for (const vocal of ['', 'none', 'Female', 'alto']) {
+      const w = prompt.write(res, { vocal });
+      assert.equal(w.prompts.suno.full, plain.prompts.suno.full, `${demo.DEMOS[i].name} / ${JSON.stringify(vocal)}`);
+      assert.equal(w.prompts.brief.en, plain.prompts.brief.en);
+    }
+  }
+});
