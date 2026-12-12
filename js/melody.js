@@ -385,8 +385,32 @@
       if (p > bestP) { bestP = p; bestF = f; }
     }
     var amp = 2 * Math.sqrt(bestP) / L, share = clamp(amp * amp / 2 / v, 0, 1);
+    // 判定仍用整音的平均幅度（门槛按它定的）；报出来的幅度另算，见 vibExtent
     var ok = bestF >= 4 && bestF <= 8.5 && amp >= 12 && share >= 0.45 && L / fps >= 1.5 / bestF;
-    return { ok: ok, rate: bestF, extent: amp, share: share };
+    return { ok: ok, rate: bestF, extent: ok ? vibExtent(cents, fps, bestF) : amp, share: share };
+  }
+  /**
+   * 颤音幅度（半峰峰值）：整音一起拟合会把颤音还没起来的音头（歌手一般 0.2–0.4 s 后才开始颤）平均进去，读数只有真值的一半左右。
+   * 这里先减去一个周期长的滑动平均（去掉音高的慢走和滑音的残余），再在一个周期长的滑窗里算均方根 ×√2（正弦的半峰峰值），
+   * 取滑窗里的 90 分位：颤音完全起来那一段的幅度。
+   * 最后除以分析窗对颤音的平滑：93 ms 的窗把音高在窗内平均，颤音越快读得越小。
+   * 在恒定颤音的合成音上实测：4 Hz 读成 0.96、5.5 Hz 0.92、8 Hz 0.85 倍，按 1 − 0.0025·f² 补回
+   */
+  function vibExtent(cents, fps, f) {
+    var L = cents.length, P = Math.max(4, Math.round(fps / f)), i;
+    if (L < P + 2) return 0;
+    var cum = new Float64Array(L + 1);
+    for (i = 0; i < L; i++) cum[i + 1] = cum[i] + cents[i];
+    var h = P >> 1, x = new Float64Array(L);
+    for (i = 0; i < L; i++) {
+      var a = Math.max(0, i - h), b = Math.min(L, a + P);
+      a = Math.max(0, b - P);
+      x[i] = cents[i] - (cum[b] - cum[a]) / (b - a);
+    }
+    var sq = new Float64Array(L + 1), loc = [];
+    for (i = 0; i < L; i++) sq[i + 1] = sq[i] + x[i] * x[i];
+    for (i = 0; i + P <= L; i++) loc.push(Math.sqrt(2 * (sq[i + P] - sq[i]) / P));
+    return percentile(loc, 0.9) / Math.max(0.5, 1 - 0.0025 * f * f);
   }
 
   // ---------- 第三步：有声判定、八度错误、离群轮廓，然后逐帧选轮廓 ----------
@@ -605,7 +629,7 @@
       vibrato: { share: 0, rate: null, extent: null }, glide: 0, steady: 0,
       scale: null, contour: 'flat', repeat: 0,
       vocalLike: 0, vocalWhy: { vibrato: 0, glide: 0, phrase: 0, register: 0 },
-      peak: null, sections: secs, confidence: 0, pitched: 0
+      peak: null, sections: secs, confidence: 0, pitched: 0, dominant: 0
     };
   }
 
@@ -665,12 +689,96 @@
     }
     if (onProgress) onProgress(0.88);
     await tick();
-    return describe(pitch, voiced, owner, SA, ctx, duration);
+    return describe(pitch, voiced, owner, SA, ctx, duration, frameRivals(SA, sel));
+  }
+
+  /**
+   * 逐帧：这条线那一格的显著度（own），和同一帧里最强的“别的声部”（comp）。
+   * 别的声部 = 每帧前 5 个显著度峰里，离它 1.5 个半音以上、又不是八度 / 十二度 / 两个八度 / 5、6 倍关系（那些可能是它自己的谐波影子）的峰；
+   * 这一帧没有别的声部 comp 记 0（独奏）。own 为 0 的帧不参加统计
+   */
+  var DOM_SKIP = [120, 190.2, 240, 278.6, 310.2, 360];
+  function frameRivals(SA, sel) {
+    var own = new Float32Array(SA.nFr), comp = new Float32Array(SA.nFr);
+    for (var fr = 0; fr < SA.nFr; fr++) {
+      var o = sel.owner[fr];
+      if (o < 0) continue;
+      var c = sel.cs[o], p = c.pitch[fr - c.start], ow = 0, cm = 0;
+      for (var q = 0; q < SA.spN[fr]; q++) {
+        var b = SA.spB[fr * NSP + q], sv = SA.spS[fr * NSP + q], d = Math.abs(b - p);
+        if (d <= 5) { if (sv > ow) ow = sv; continue; }
+        if (d < 15) continue;
+        var rel = false;
+        for (var k = 0; k < DOM_SKIP.length; k++) if (Math.abs(d - DOM_SKIP[k]) < 6) { rel = true; break; }
+        if (!rel && sv > cm) cm = sv;
+      }
+      own[fr] = ow; comp[fr] = cm;
+    }
+    return { own: own, comp: comp };
+  }
+  /**
+   * 这条线有多少（按时长）是“压在别的声部上面”的：一个音从头到尾的显著度之和 ≥ 同时最强的别的声部之和的 1.5 倍，这个音就算压得住。
+   * 按音而不是按帧算：失谐的铺底几个声部互相拍频，某一刻某个和弦音会暂时冒出来，整个音一平均就没了；真的主旋律整个音都在上面。
+   * 铺底、柱式和弦的一个声部和另外几个和弦音差不多响，压不住
+   */
+  var DOM_RATIO = 1.5, DOM_LO = 0.08, DOM_HI = 0.2;
+  function dominanceOf(notes, R) {
+    var tot = 0, top = 0;
+    notes.forEach(function (nt) {
+      var so = 0, sc = 0, k;
+      for (k = nt.fa; k <= nt.fb; k++) if (R.own[k] > 0) { so += R.own[k]; sc += R.comp[k]; }
+      if (!(so > 0)) return;
+      var w = nt.t1 - nt.t0;
+      tot += w;
+      if (so >= DOM_RATIO * sc) top += w;
+    });
+    return tot > 0.5 ? top / tot : 1;
+  }
+
+  /**
+   * 乐句里伴奏垫进来的音：连续几个压不住别的声部的音（显著度之和不到同时最强的别的声部的 1.5 倍，同 dominanceOf），
+   * 整段落在前后相邻的音的同一侧（都低 / 都高 3 个半音以上），而且：
+   *   夹在乐句中间的——跳出去、跳回来都是 5 个半音以上；
+   *   在乐句开头 / 结尾的——和相邻那个音隔 7 个半音以上（衰减的钢琴旋律音前后，和弦音冒出来又没有回程）。
+   * 真的旋律跳出去又跳回来（八度跳），音是压得住的；旋律弱下去时露出来的和弦音压不住，又不在旋律的音区里。
+   * 实测：钢琴旋律（衰减）配钢琴和弦的合成例子，真旋律级进 86%，以前量成级进 0、大跳 100%，跳过这些音后级进 100%；
+   * 语料里各曲的级进比例只升 0–0.05（萨蒂 0.14 → 0.20：那里的和弦音大多压得住，这条规则分不出来）。
+   * 返回要跳过的音（Set）；没有逐帧的声部比较（rivals）就不跳过
+   */
+  var FILL_IN = 5, FILL_EDGE = 7, FILL_SIDE = 3;
+  function fillRuns(phrases, R) {
+    var out = new Set();
+    if (!R) return out;
+    function weak(nt) {
+      var so = 0, sc = 0;
+      for (var k = nt.fa; k <= nt.fb; k++) if (R.own[k] > 0) { so += R.own[k]; sc += R.comp[k]; }
+      return so > 0 && so < DOM_RATIO * sc;
+    }
+    phrases.forEach(function (p) {
+      var w = p.map(weak);
+      for (var i = 0; i < p.length; i++) {
+        if (!w[i]) continue;
+        var j = i;
+        while (j + 1 < p.length && w[j + 1]) j++;
+        var k, nb = [], below = true, above = true;
+        if (i > 0) nb.push(p[i - 1].midi);
+        if (j + 1 < p.length) nb.push(p[j + 1].midi);
+        if (nb.length) {
+          var lo = Math.min.apply(null, nb), hi = Math.max.apply(null, nb);
+          for (k = i; k <= j; k++) { if (p[k].midi > lo - FILL_SIDE) below = false; if (p[k].midi < hi + FILL_SIDE) above = false; }
+          var jIn = i > 0 ? Math.abs(p[i].midi - p[i - 1].midi) : 0, jOut = j + 1 < p.length ? Math.abs(p[j + 1].midi - p[j].midi) : 0;
+          var hit = nb.length === 2 ? jIn >= FILL_IN && jOut >= FILL_IN : Math.max(jIn, jOut) >= FILL_EDGE;
+          if ((below || above) && hit) for (k = i; k <= j; k++) out.add(p[k]);
+        }
+        i = j;
+      }
+    });
+    return out;
   }
 
   // ---------- 第五步：音符、乐句、统计 ----------
 
-  function describe(pitch, voiced, owner, SA, ctx, duration) {
+  function describe(pitch, voiced, owner, SA, ctx, duration, rivals) {
     var nFr = SA.nFr, fps = SA.fps, t0 = SA.t0;
     var secs = Array.isArray(ctx.sections) ? ctx.sections : [];
     function tAt(fr) { return t0 + fr / fps; }
@@ -755,7 +863,7 @@
       notes.splice(i, 1);
     }
 
-    if (DEBUG) DEBUG.notes = notes;
+    if (DEBUG) { DEBUG.notes = notes; DEBUG.rivals = rivals; }
     var vCount = 0;
     for (i = 0; i < nFr; i++) vCount += voiced[i];
     var voicedSec = vCount / fps;
@@ -794,12 +902,21 @@
     var barLen = medianBar(ctx);
     res.phraseBars = barLen ? r1(res.phrase / barLen) : null;
 
-    // 音程（乐句内相邻两个音）
+    // 音程（乐句内相邻两个音）。伴奏垫进来的音不算：起音后衰减的领奏（钢琴）一个音弱下去，
+    // 同时在响的和弦声部就成了最显著的音高，这条线跳下去垫一两个和弦音、再跳回旋律（E5 → G4 → D5），
+    // 量出来全是大跳，其实旋律是 E5 → D5 的级进。见 fillRuns
+    var skip = fillRuns(phrases, rivals);
+    if (DEBUG) { DEBUG.skip = skip; DEBUG.phrases = phrases; }
     var ivs = [], same = 0;
     phrases.forEach(function (p) {
-      for (var k = 1; k < p.length; k++) {
-        var d = Math.abs(p[k].midi - p[k - 1].midi);
-        if (d === 0) same++; else ivs.push(d);
+      var prev = null;
+      for (var k = 0; k < p.length; k++) {
+        if (skip.has(p[k])) continue;
+        if (prev) {
+          var d = Math.abs(p[k].midi - prev.midi);
+          if (d === 0) same++; else ivs.push(d);
+        }
+        prev = p[k];
       }
     });
     var nIv = ivs.length + same;
@@ -810,7 +927,7 @@
     res.density = r2(notes.length / Math.max(voicedSec, 1e-6));
 
     // 和拍子网格的关系：只看起点能定准的音——有真音头、又不是滑进来的（滑音的“起点”前后差半个十六分音符）
-    res.glide = r3(glideOf(notes, pitch, voiced, fps));
+    res.glide = r3(glideOf(notes, pitch, voiced, fps, SA, clamp(fin(ctx.tuning, 0), -50, 50)));
     var rh = rhythmOf(notes.filter(function (n) { return n.att && !n.gl; }), ctx);
     res.offbeat = rh.offbeat; res.anticip = rh.anticip;
 
@@ -875,13 +992,19 @@
     notes.forEach(function (n) { if (n.t1 - n.t0 >= 0.1) distinct[n.midi] = 1; });
     var nDistinct = Object.keys(distinct).length;
     res.pitched = r3(pitchedMed);
-    res.confidence = r3(clamp((res.voiced - 0.3) / 0.3, 0, 1) * clamp((pitchedMed - 0.06) / 0.12, 0, 1) * clamp(nDistinct / 5, 0, 1));
+    // 还要压得住别的声部（见 dominanceOf）：铺底和弦的一个声部再连贯，也不当主旋律写
+    var dominant = rivals ? fin(dominanceOf(notes, rivals), 1) : 1;
+    res.dominant = r3(dominant);
+    res.confidence = r3(clamp((res.voiced - 0.3) / 0.3, 0, 1) * clamp((pitchedMed - 0.06) / 0.12, 0, 1) * clamp(nDistinct / 5, 0, 1) *
+      clamp((dominant - DOM_LO) / (DOM_HI - DOM_LO), 0, 1));
     res.present = res.confidence >= 0.3 && notes.length >= Math.max(8, 0.05 * duration);
 
-    // 像不像人声：四项依据照实给出；总分再乘上“确实有一条旋律线”的把握（鼓为主的曲子里零碎的高频轮廓也会抖、也会滑）
+    // 像不像人声：四项依据照实给出。颤音、滑音、换气式断句加权打分；音区只当门槛（几乎所有旋律的中位都在人声音区里，加分分不开人声和乐器），
+    // 中位远离人声音区才往下压；总分再乘上“确实有一条旋律线”的把握（鼓为主的曲子里零碎的高频轮廓也会抖、也会滑）。
+    // 实测（语料）：标注有人声的 0.57–0.95；笛子、Rhodes、器乐融合这些带颤音的领奏 0.42–0.45；其余器乐 0.38 以下；铺底、合成器主音 0–0.15
     var why = vocalWhy(res, phrases, plens);
     res.vocalWhy = why;
-    res.vocalLike = r3((0.35 * why.vibrato + 0.3 * why.glide + 0.15 * why.phrase + 0.2 * why.register) * clamp(res.confidence / 0.6, 0, 1));
+    res.vocalLike = r3((0.45 * why.vibrato + 0.4 * why.glide + 0.15 * why.phrase) * why.register * clamp(res.confidence / 0.6, 0, 1));
     res.notes = outNotes();
     return res;
   }
@@ -954,8 +1077,11 @@
     return { offbeat: r3(off / n), anticip: r3(ant / n) };
   }
 
-  /** 滑音：相邻两个音（音高差 ≥ 1 个半音，几乎连着）之间，原始音高曲线在中间区域停留 ≥ 2 帧、而且是连续移动过去的 */
-  function glideOf(notes, pitch, voiced, fps) {
+  /**
+   * 滑音：相邻两个音（音高差 ≥ 1 个半音，几乎连着）之间，原始音高曲线在中间区域停留 ≥ 2 帧、而且是连续移动过去的，
+   * 并且频谱上真的有“中间的音”（见 midEvidence）
+   */
+  function glideOf(notes, pitch, voiced, fps, SA, tuning) {
     var trans = 0, glides = 0, W = Math.round(0.08 * fps);
     for (var i = 1; i < notes.length; i++) {
       var a = notes[i - 1], b = notes[i];
@@ -963,15 +1089,43 @@
       if (Math.abs(d) < 1 || b.fa - a.fb > Math.round(0.06 * fps)) continue;
       trans++;
       var lo = Math.min(a.midi, b.midi), mid0 = lo + 0.25 * Math.abs(d), mid1 = lo + 0.75 * Math.abs(d);
-      var f0 = Math.max(a.fa, a.fb - W), f1 = Math.min(b.fb, b.fa + W), inMid = 0, cont = true;
+      var f0 = Math.max(a.fa, a.fb - W), f1 = Math.min(b.fb, b.fa + W), inMid = 0, cont = true, midFr = [];
       for (var k = f0; k <= f1; k++) {
         if (!voiced[k]) { cont = false; break; }
         if (k > f0 && Math.abs(pitch[k] - pitch[k - 1]) > 0.8) { cont = false; break; }
-        if (pitch[k] > mid0 && pitch[k] < mid1) inMid++;
+        if (pitch[k] > mid0 && pitch[k] < mid1) { inMid++; midFr.push(k); }
       }
-      if (cont && inMid >= 2) { glides++; b.gl = true; }
+      if (cont && inMid >= 2 && (!SA || midEvidence(SA, midFr, lo, Math.abs(d), tuning) >= GLIDE_MID)) { glides++; b.gl = true; }
     }
     return trans ? glides / trans : 0;
+  }
+  /**
+   * 音高曲线经过中间，不一定是滑过去的：93 ms 的窗跨在两个音的交界上时，两个音同时在窗里，
+   * 相差一两个半音的谐波求和峰会糊成中间的一个峰（连奏的乐器每次换音都这样）；铺底和弦换和弦时新旧两个音交叉淡入淡出也一样。
+   * 真滑音在这几帧里，谐波本身就在中间的频率上；硬换音 / 交叉淡化时，谐波分别待在两头的频率上。
+   * 所以只看分得开的谐波（两头相距 ≥ 2.5 个频率格，频谱上能分成两个峰）：落在区间中间一半的频谱峰幅度，占落在“中间 + 两头各 20%”的多少。
+   * 一个分得开的谐波都没有（很低的音、很小的音程）就不下结论，照旧算滑音
+   */
+  var GLIDE_MID = 0.5;
+  function midEvidence(SA, frames, lo, span, tuning) {
+    var fLo = 440 * Math.pow(2, (lo - 69 + tuning / 100) / 12), ratio = Math.pow(2, span / 12), midA = 0, endA = 0, any = false;
+    for (var q = 0; q < frames.length; q++) {
+      var fr = frames[q], base = fr * KPK, n = SA.pkN[fr];
+      for (var h = 1; h <= 8; h++) {
+        var hLo = h * fLo;
+        if (hLo * (ratio - 1) < 2.5 * SA.binHz || hLo * ratio > PEAK_HI) continue;
+        any = true;
+        for (var t = 0; t < n; t++) {
+          var f = SA.pkF[base + t];
+          if (f < hLo * 0.97 || f > hLo * ratio * 1.03) continue;
+          var u = 12 * Math.log2(f / hLo) / span;
+          if (u > 0.25 && u < 0.75) midA += SA.pkA[base + t];
+          else if (u >= -0.2 && u <= 0.2 || u >= 0.8 && u <= 1.2) endA += SA.pkA[base + t];
+        }
+      }
+    }
+    if (!any) return 1;
+    return midA + endA > 0 ? midA / (midA + endA) : 0;
   }
 
   /** 和调的关系：调内（大调自然音阶；小调自然小调加导音）、五声（关系大调的大调五声）、布鲁斯色彩音 */
@@ -1055,13 +1209,14 @@
   /**
    * 像不像人声，四项各 0–1：
    *   vibrato  长音里带 4–8 Hz 颤音的比例（三成以上记满分）
-   *   glide    音和音之间滑过去的比例，加上长音的音高不“死平”
+   *   glide    音和音之间真的滑过去的比例（35% 以上记满分）。以前还加了“长音音高不死平”，
+   *            可任何不太稳的乐器都能凭这一项拿到 0.4，不滑也像人声，去掉了
    *   phrase   有换气式的断句：乐句 0.8–10 秒的时长占比
-   *   register 中位音高落在人声常用区 A2–G5（45–79）记满分，往外 7 个半音降到 0
+   *   register 中位音高落在人声常用区 A2–G5（45–79）记满分，往外 7 个半音降到 0（只当门槛乘上去）
    */
   function vocalWhy(res, phrases, plens) {
     var vib = res.vibrato.share > 0 && res.vibrato.rate >= 4 && res.vibrato.rate <= 8 ? clamp(res.vibrato.share / 0.3, 0, 1) : 0;
-    var gl = clamp(0.6 * clamp(res.glide / 0.3, 0, 1) + 0.4 * (1 - res.steady), 0, 1);
+    var gl = clamp(res.glide / 0.35, 0, 1);
     var tot = 0, ok = 0;
     plens.forEach(function (l) { tot += l; if (l >= 0.8 && l <= 10) ok += l; });
     var ph = tot > 0 ? ok / tot : 0;

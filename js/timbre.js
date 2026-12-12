@@ -336,6 +336,7 @@
   // ---------- 第三遍：低音（抽到 2.76 kHz，512 点 ≈ 186 ms，帧移 64 ≈ 23 ms） ----------
 
   var LS = HS / 4, LN = 512, LHOP = 64, LBIN = LS / LN, LFPS = LS / LHOP;
+  var GL_TRANSIT = 5, GL_GAP = 0.6;
 
   async function bassTrack(x11, tuning) {
     var x = decimate(x11, HS, 4, 1000);
@@ -401,10 +402,12 @@
     for (var t = 0; t < n; t++) mid[t] = BT.f0[t] > 0 && BT.bandE[t] >= ref - 24 ? midiOf(BT.f0[t]) - BT.tuning / 100 : -1;
     function close() {
       if (cur && cur.t1 - cur.t0 + 1 >= 3) {
-        // 底鼓的低频（音高往下扫到 40–60 Hz 的那一下）不算低音音符：短于 0.3 s、低于 C♯2、大半帧都在底鼓起音后 120 ms 以内的丢掉
+        // 底鼓的低频（音高往下扫到 40–60 Hz 的那一下）不算低音音符：短于 0.3 s、低于 C♯3、大半帧都在底鼓起音后 120 ms 以内的
+        // 记成鼓身候选（kickShort），和下面的鼓身一起看音高稳不稳——断奏的贝斯正好踩在底鼓上也是这个样子
         var kk = 0, len = cur.t1 - cur.t0 + 1;
         if (kickMask) for (var q = cur.t0; q <= cur.t1; q++) if (kickMask[q] & 1) kk++;
-        if (!(kk > 0.6 * len && len < 0.3 * BT.fps && cur.midi < 49)) notes.push(cur);
+        cur.kickShort = kk > 0.6 * len && len < 0.3 * BT.fps && cur.midi < 49;
+        notes.push(cur);
       }
       cur = null;
     }
@@ -433,9 +436,9 @@
       nt.hr = median(hs);
       nt.lv = BT.a0[pk];
       nt.ts = BT.t0 + a / BT.fps; nt.te = BT.t0 + b / BT.fps;
-      // 鼓身：在底鼓起音后 250 ms 内开始、低于 C♯2，或者在军鼓起音处开始；每秒掉 30 dB 以上（贝斯拨弦一般每秒掉 5–20 dB）
+      // 鼓身：在底鼓起音后 250 ms 内开始、低于 C♯3，或者在军鼓起音处开始；每秒掉 30 dB 以上（贝斯拨弦一般每秒掉 5–20 dB）
       var km = kickMask ? kickMask[a] : 0;
-      nt.kickTail = !!((((km & 3) && nt.midi < 49) || (km & 4)) && (nt.decay !== null ? nt.decay <= -30 && nt.dur < 0.6 : nt.dur < 0.2));
+      nt.kickTail = nt.kickShort || !!((((km & 3) && nt.midi < 49) || (km & 4)) && (nt.decay !== null ? nt.decay <= -30 && nt.dur < 0.6 : nt.dur < 0.2));
       // 音高稳不稳：≥ 8 帧、后三分之一比前三分之一差不到 10 音分、整体标准差不到 8 音分。
       // 底鼓的尾巴音高一路往下扫（实测头尾差 12–30 音分、标准差 8–15），军鼓鼓身不到 8 帧；落在鼓点上的短贝斯音是平的（头尾差 0–7 音分）
       var c = [];
@@ -768,13 +771,16 @@
    * 这个音程里没有低音自己的泛音（最低的泛音在八度上），有峰就是和它一起撑着的和弦音——
    * 铺底、扫弦、钢琴柱式和弦的最低音就是这样；单独的贝斯一般在和弦下面一个八度以上（上面的和弦音多半落在它的泛音上）。
    * 正上方纯五度、而再低八度也有峰的不算：那可能是更低那个音的 3 次谐波，低音读高了八度。
-   * 返回按时长加权的比例（能判的音不到 5 秒返回 null）
+   * 每个判过的音记 nt.cv（true = 和弦音、false = 单独的低音）；返回按时长加权的比例（能判的音不到 5 秒返回 null）
    */
+  var CV_LOW = 40;
   function chordVoiceShare(env, notes) {
     var SP = env.SP, S = SP.S, NB = SP.NB, tuneHz = Math.pow(2, (env.tuning || 0) / 1200), tot = 0, close = 0;
     var col = new Float64Array(512), med = new Float32Array(NB);
     notes.forEach(function (nt) {
       if (!(nt.dur >= 0.15)) return;
+      // E2 以下不判：这么低的地方编曲里只有贝斯（和它的八度叠音），10.8 Hz 一格也分不出三度（只剩五度一格可看），算单独的低音
+      if (nt.midi < CV_LOW) { tot += nt.dur; nt.cv = false; return; }
       var fb = 440 * Math.pow(2, (nt.midi - 69) / 12) * tuneHz, kb = fb / HBIN, kc = Math.round(kb);
       if (kb < 3) return;
       var fa = Math.max(0, Math.ceil(frameOf(SP, nt.ts))), fe = Math.min(SP.n, Math.floor(frameOf(SP, nt.te)), fa + 512);
@@ -804,6 +810,7 @@
       }
       tot += nt.dur;
       if (hit) close += nt.dur;
+      nt.cv = hit;
     });
     return tot >= 5 ? close / tot : null;
   }
@@ -818,8 +825,12 @@
     return lows.length >= 20 ? percentile(lows, 0.1) : null;
   }
 
-  function bassAnalysis(env) {
-    var BT = env.BT, notes = env.bnotes, ctx = env.ctx, dur = env.duration, bars = env.bars;
+  /**
+   * 低音分析。split：已经把和弦的最低声部分出去以后，只拿下面那条线（split.notes）再判一次（只分一层）
+   */
+  function bassAnalysis(env, split) {
+    var BT = env.BT, notes = split ? split.notes : env.bnotes, ctx = env.ctx, dur = env.duration, bars = env.bars;
+    env.bassLine = notes;
     var out = { kind: 'none', en: null, zh: null, enSoft: null, zhSoft: null, conf: 0, why: '', glide: 0, roots: null, walking: null, pedal: false, lo: null, hi: null, evidence: {} };
     var tot = 0;
     notes.forEach(function (nt) { tot += nt.dur; });
@@ -844,6 +855,12 @@
     var hr = hrItems.length ? wPercentile(hrItems, 0.5) : 0;
     var decs = notes.filter(function (nt) { return nt.dur >= 0.35 && nt.decay !== null; }).map(function (nt) { return { v: nt.decay, w: nt.dur }; });
     var dec = decs.length >= 6 ? wPercentile(decs, 0.5) : null;
+    if (dec === null && split) {
+      // 从和弦声部底下分出来的那条线长音不够（一拍一下的断奏，掉下去以后最低的谱峰就换成了铺底）：
+      // 用 0.2 s 以上的短音，从最响那帧往后看电平怎么走，十几个音才算数。整条线不这么算——键盘左手的短音也是一路往下掉的
+      var decS = notes.filter(function (nt) { return nt.dur >= 0.2 && nt.decay !== null; }).map(function (nt) { return { v: nt.decay, w: nt.dur }; });
+      if (decS.length >= 12) dec = wPercentile(decS, 0.5);
+    }
     var longT = 0;
     notes.forEach(function (nt) { if (nt.dur >= 0.5) longT += nt.dur; });
     // 长音的音高稳不稳（去掉头尾各 3 帧的标准差，音分）：合成器几乎是一条直线，真贝斯、混音里串进来的东西会晃
@@ -860,34 +877,60 @@
     var pitchSd = sds.length >= 6 ? median(sds) : null;
     var longShare = longT / tot;
 
-    // 滑音：相邻两个音（间隔 ≤ 8 帧 ≈ 186 ms）之间，有没有离两头都至少 1.5 个频点的中间音高，并且一路单调地走过去。
-    // 186 ms 的窗在两个音交叉淡变时会把两个峰糊成一个“走过去”的峰：两个音相距不到 4.5 个频点（24 Hz）的换音不拿来判
-    var trans = 0, glides = 0, tuneHz = Math.pow(2, BT.tuning / 1200);
+    // 滑音：相邻两个站得住的音（≥ 0.15 s；滑音中途被切出来的碎音夹在中间不算数，两音相隔 ≤ 0.6 s）、相差 2 个半音以上，
+    // 看两音之间的音高轨迹从 10% 走到 90% 用了几帧。186 ms 的窗会把硬换音也抹成一段“走过去”的轨迹，
+    // 实测正弦超低频 F1–C2 之间 2–5 个半音的硬换音走 2–3 帧（不管差几个半音、有没有底鼓），0.15 s 的滑音走 6 帧、0.3 s 走 12 帧；
+    // 所以一路单调、走 GL_TRANSIT 帧（≈ 0.12 s）以上的才算滑过去。0.1 s 以下的短滑音和硬换音分不开，宁可不算
+    var trans = 0, glides = 0, anchors = notes.filter(function (nt) { return nt.dur >= 0.15; }), tuneHz = Math.pow(2, BT.tuning / 1200);
     function hzOf(m) { return 440 * Math.pow(2, (m - 69) / 12) * tuneHz; }
-    for (var i = 0; i + 1 < notes.length; i++) {
-      var a = notes[i], b = notes[i + 1], gap = b.t0 - a.t1 - 1, fa0 = hzOf(a.midi), fb0 = hzOf(b.midi);
-      if (gap > 8 || Math.abs(fb0 - fa0) < 4.5 * LBIN) continue;
+    function mAt(t) { return BT.f0[t] > 0 ? midiOf(BT.f0[t]) - BT.tuning / 100 : NaN; }
+    for (var i = 0; i + 1 < anchors.length; i++) {
+      var a = anchors[i], b = anchors[i + 1], dm = b.midi - a.midi, adm = Math.abs(dm), gap = b.t0 - a.t1 - 1;
+      if (adm < 2 || gap > GL_GAP * BT.fps) continue;
+      var ta = Math.max(a.t0, a.t1 - 6), tb = Math.min(b.t1, b.t0 + 6), sgn = dm > 0 ? 1 : -1;
+      var lo = Math.min(a.midi, b.midi) - 0.7, hi = Math.max(a.midi, b.midi) + 0.7, clean = true;
+      var i10 = -1, i90 = -1, back = false, prev = null, mid = 0, fa0 = hzOf(a.midi), fb0 = hzOf(b.midi), wide = Math.abs(fb0 - fa0) >= 4.5 * LBIN;
+      for (var t2 = ta; t2 <= tb; t2++) {
+        var v2 = mAt(t2), q = (v2 - a.midi) * sgn, fq = BT.f0[t2];
+        if (i90 < 0) {
+          // 走到之前中间断掉、或者跑到两个音的范围外面（底鼓的音高下扫从上面扫下来）：轨迹不干净。
+          // 走到之后的晃动（底鼓的尾巴和低音拍在一起）不管
+          if (!(v2 >= lo && v2 <= hi)) { clean = false; break; }
+          if (i10 < 0 && q >= 0.1 * adm) i10 = t2;
+          if (q >= 0.9 * adm) i90 = t2;
+          // 走回头路也不算
+          if (i10 >= 0 && i90 < 0 && prev !== null && (v2 - prev) * sgn < -0.3) back = true;
+          if (i90 < 0 && (fq - fa0) * sgn >= 1.5 * LBIN && (fb0 - fq) * sgn >= 1.5 * LBIN) mid++;
+        } else if (q < 0.5 * adm) back = true; // 到了九成又掉回一半以下：底鼓的音高下扫在跳过去之后又扫一遍
+        prev = v2;
+      }
+      if (i90 < 0) clean = false;
+      // 隔得远、轨迹又不干净：是两句之间的休止、夹着别的音，不算一次换音
+      if (!clean && gap > 8) continue;
       var kicked = false;
       if (BT.kickMask) for (var kq = Math.max(0, a.t1 - 1); kq <= Math.min(BT.n - 1, b.t0 + 1); kq++) if (BT.kickMask[kq] & 1) kicked = true;
-      var mid = 0, mono = true, out2 = false, prev = null, sgn = fb0 > fa0 ? 1 : -1, loF = Math.min(fa0, fb0) - 1.5 * LBIN, hiF = Math.max(fa0, fb0) + 1.5 * LBIN;
-      for (var t = Math.max(0, a.t1 - 1); t <= Math.min(BT.n - 1, b.t0 + 1); t++) {
-        var fq = BT.f0[t];
-        // 中间断掉、或者跑到两个音的范围外面（底鼓的音高下扫从上面扫下来）都不算滑音
-        if (fq <= 0 || fq < loF || fq > hiF) { mono = false; out2 = fq > 0; break; }
-        if (prev !== null && (fq - prev) * sgn < -0.5 * LBIN) mono = false;
-        prev = fq;
-        if ((fq - fa0) * sgn >= 1.5 * LBIN && (fb0 - fq) * sgn >= 1.5 * LBIN) mid++;
-      }
-      // 换音处正好有底鼓：音高跑出两个音的范围、或者来回折（底鼓自己的音高下扫混进来了），分不清，这次换音不算；
-      // 音高干干净净单调走过去的照样判（808 式的滑音常常就落在底鼓上）。实测：滑音落在底鼓上的 18 次换音里以前一次都不算（滑音 0），
-      // 现在算 11 次、6 次滑；同样的底鼓配上直接跳八度的低音，12 次换音一次也没判成滑音
-      if (kicked && (out2 || !mono)) continue;
+      // 换音处正好有底鼓、轨迹又不干净：分不清，这次换音不算；干干净净走过去的照样判（808 式的滑音常常就落在底鼓上）
+      if (kicked && !clean) continue;
       trans++;
-      if (mid >= 2 && mono) glides++;
+      if (!clean) continue;
+      // 中途停住：相邻两帧几乎不动（不到 0.1 个半音），或者 4 帧里起伏不到 0.25 个半音——是经过音、台阶、底鼓压出来的平台，
+      // 不是滑过去的（0.5 秒滑 5 个半音每帧也要走 0.23 个半音）
+      var stair = false;
+      for (var t3 = i10; i10 >= 0 && i90 > i10 && t3 < i90 && !stair; t3++) {
+        if (t3 > i10 && Math.abs(mAt(t3) - mAt(t3 - 1)) < 0.1) stair = true;
+        if (t3 + 3 > i90) continue;
+        var w0 = mAt(t3), wl0 = w0, wh0 = w0;
+        for (var t4 = t3 + 1; t4 <= t3 + 3; t4++) { var w1 = mAt(t4); wl0 = Math.min(wl0, w1); wh0 = Math.max(wh0, w1); }
+        if (wh0 - wl0 < 0.25) stair = true;
+      }
+      // 两个音相距 4.5 个频点（24 Hz）以上时两个峰分得开，硬换音是直接跳过去的：中途有 2 帧以上离两头都 1.5 个频点就是滑过去的；
+      // 分不开的（低音区几个半音之内）看走了多久
+      if (!back && !stair && i10 >= 0 && (wide ? mid >= 2 : i90 - i10 >= GL_TRANSIT)) glides++;
     }
     // 换音少的时候用比例的 95% 下界把关：5 次里 5 次都滑（下界 0.57）可以报，3 次里 2 次（下界 0.21）不报
     var gShare = trans ? glides / trans : 0, zz = 1.96, wl = trans ? (gShare + zz * zz / (2 * trans) - zz * Math.sqrt(gShare * (1 - gShare) / trans + zz * zz / (4 * trans * trans))) / (1 + zz * zz / trans) : 0;
-    out.glide = trans >= 6 || (trans >= 4 && wl >= 0.3) ? r2(gShare) : 0;
+    // 换音不多、但单独量到 3 次以上干干净净的滑音、又占了一半以上，也算（trap 那种偶尔一滑的 808 式低音：5 次换音里 3 次滑）
+    out.glide = trans >= 6 || (trans >= 4 && wl >= 0.3) || (glides >= 3 && gShare >= 0.5) ? r2(gShare) : 0;
     out.evidence.transitions = trans; out.evidence.glides = glides;
 
     // 根音：每个低音音符落在的那一拍的和弦根音
@@ -1001,12 +1044,33 @@
     // 音区又高（中位 E3 以上）的，三成就够。只看音区会冤枉示例 A 那种 A2–G3 的合成器贝斯（它上面的和弦在一个半八度以外）
     var cv = chordVoiceShare(env, notes);
     out.evidence.chordVoice = cv === null ? null : r2(cv);
+    // 两条线混在一起：真贝斯一下一下拨（或者断奏），掉下去以后最低的谱峰换成了铺底、扫弦的最低音。
+    // 低音区里没被判成和弦音、又比和弦音的中位低五度以上的那些音单独拿出来再判一次，够成一条低音线就报它
+    var splitOff = function (minShare) {
+      if (split || cv === null || cv < 0.25) return null;
+      var cvItems = notes.filter(function (nt) { return nt.cv === true; }).map(function (nt) { return { v: nt.midi, w: nt.dur }; });
+      var cvMed = cvItems.length ? wPercentile(cvItems, 0.5) : medMidi;
+      var lower = notes.filter(function (nt) { return nt.cv !== true && nt.midi <= cvMed - 7; });
+      var lowT = 0;
+      lower.forEach(function (nt) { lowT += nt.dur; });
+      if (lower.length < 12 || lowT < minShare * tot) return null;
+      var res = bassAnalysis(env, { notes: lower });
+      if (res.kind === 'none' || !(res.conf >= 0.45)) { env.bassLine = notes; return null; }
+      res.evidence.split = { all: notes.length, kept: lower.length, chordVoice: r2(cv), chordMedian: Math.round(cvMed) };
+      res.why += '；低音区里另有一条和弦的最低声部（中位 ' + noteName(cvMed) + '，' + pct(cv) + ' 的时长正上方三到五度有和弦音），已经分开，只算它下面这条';
+      return res;
+    };
+    var sp;
     if (cv !== null && (cv >= 0.6 || (medMidi >= 52 && cv >= 0.3))) {
+      if ((sp = splitOff(0))) return sp;
       out.kind = 'none'; out.conf = 0; out.glide = 0;
       out.why = '低音区 ' + range + ' 的音' + (medMidi >= 52 ? '（中位 ' + noteName(medMidi) + '，比一般的贝斯高）' : '') + '，' + pct(cv) +
         ' 的时长正上方三到五度就有和它一起撑着的和弦音：最低的稳定声部是' + (env.pianoConf >= 0.45 ? '钢琴和弦的低音声部（左手）' : '和弦的低音声部') + '，没有单独的贝斯';
       return out;
     }
+    // 不到判成“和弦低音声部”的程度、但也有两三成时长是和弦音：整条线已经像某一类贝斯的，把下面那条单独拿出来
+    // （至少占三成时长），类型和音区按它报。整条线说不准类型的不这么做——只细化已有的判断，不凭空多报一条贝斯
+    if (kind && (sp = splitOff(0.3))) return sp;
     if (!kind) {
       // 几条规则都够不上（谐波不多不少、长音不怎么掉也不撑住）：音区照报，类型不说
       out.why = '低音区 ' + range + ' 有音，但' + hrTxt + decTxt + '，说不准是哪一类低音';
@@ -1304,7 +1368,7 @@
     var bass = bassAnalysis(env);
 
     // 铺底
-    var pads = padBars(env, bass.kind !== 'none' ? env.bnotes : null), padAct = pads.map(function (p, i) { return dist[i].act >= 0.5 ? 0 : p.act; });
+    var pads = padBars(env, bass.kind !== 'none' ? env.bassLine || env.bnotes : null), padAct = pads.map(function (p, i) { return dist[i].act >= 0.5 ? 0 : p.act; });
     var padN = pads.filter(function (p, i) { return p.pcs >= 3 && dist[i].act < 0.5; }).length, padShare = nBar ? padN / nBar : 0;
     // 真实曲目里拨弦吉他踩着延音也能凑到两成多的小节（原声吉他 0.24），所以要三成以上才报
     var padConf = padN >= 8 && padShare >= 0.3 ? clamp(0.5 + (padShare - 0.3), 0, 0.9) : 0;

@@ -458,12 +458,59 @@
   }
 
   /**
+   * 起音密度：几段帧区间 [a, b) 里每秒有几个起音。
+   * 起音包络先去掉 0.4 秒的局部均值、半波整流，每段按自己的 98 分位乘 rel 定门槛（和响度无关），
+   * 局部峰之间至少隔 3 帧（35 ms，十六分音符在 200 BPM 也有 75 ms）。不到 8 秒的区间不算
+   */
+  function onsetDensity(O, fps, ranges, rel) {
+    var n = O.length, w = Math.round(fps * 0.4), pre = new Float64Array(n + 1), count = 0, frames = 0;
+    for (var i = 0; i < n; i++) pre[i + 1] = pre[i] + O[i];
+    ranges.forEach(function (r) {
+      var a = clamp(r[0], 0, n), b = clamp(r[1], 0, n);
+      if (b - a < 8 * fps) return;
+      var e = new Float32Array(b - a);
+      for (var t = a; t < b; t++) {
+        var x = Math.max(0, t - w), y = Math.min(n, t + w + 1);
+        e[t - a] = Math.max(0, O[t] - (pre[y] - pre[x]) / (y - x));
+      }
+      var thr = rel * percentile(e, 0.98);
+      if (!(thr > 0)) return;
+      for (var p = 3; p < e.length - 3; p++) {
+        if (e[p] < thr) continue;
+        var peak = true;
+        for (var q = p - 3; q <= p + 3; q++) if (e[q] > e[p]) { peak = false; break; }
+        if (peak) { count++; p += 2; }
+      }
+      frames += b - a;
+    });
+    return frames ? count / (frames / fps) : 0;
+  }
+  /** 几段帧区间里（有声的帧）瞬态能量占持续音 + 瞬态的比例，和 percShareOf 同一个算法 */
+  function spanPercShare(A, ranges) {
+    var ps = 0, hs = 0, ref = percentile(Array.prototype.slice.call(A.pow), 0.5);
+    ranges.forEach(function (r) {
+      for (var q = clamp(r[0], 0, A.n); q < clamp(r[1], 0, A.n); q++) if (A.pow[q] >= 0.1 * ref) { ps += A.percE[q]; hs += A.harmE[q]; }
+    });
+    return ps / (ps + hs || 1);
+  }
+  /** 一组（可能互相重叠的）[t0, t1] 秒区间并成不重叠的帧区间 */
+  function frameRanges(spans, fps) {
+    var s = spans.map(function (w) { return [Math.round(w.t0 * fps), Math.round(w.t1 * fps)]; }).sort(function (x, y) { return x[0] - y[0]; }), out = [];
+    s.forEach(function (r) {
+      var last = out[out.length - 1];
+      if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1]); else out.push(r.slice());
+    });
+    return out;
+  }
+
+  /**
    * 速度有没有在中途换：20 秒一窗、10 秒一跳，各估一次速度。
    * 连着至少两窗自己的速度一致、和全曲差 8% 以上（又不是 2 倍 / 一半的关系），
    * 而且这几窗的起音用它自己的拍长解释，比用全曲的拍长好一倍以上（拍子是真的变了，不是同一个律动换了种数法），
-   * 就是两段不同的速度。返回 { bpms: [先, 后], t0, t1 }（t0–t1 是和全曲速度不一样的那一段），否则 null
+   * 就是两段不同的速度。返回 { offFirst, off, match, oct, t0, t1, density }（t0–t1 是和全曲速度不一样的那一段），否则 null。
+   * oct：和全曲速度对得上的那一段，自己选的八度比全曲的高（1）/ 低（−1）/ 一样（0）；deepListen 把网格挪到这个八度上
    */
-  function tempoChange(O, fps, bpm) {
+  function tempoChange(O, fps, bpm, onset, A) {
     var W = Math.round(20 * fps), H = Math.round(10 * fps), Lg = 60 * fps / bpm, win = [];
     if (O.length < W + 2 * H) return null;
     for (var a = 0; a + W <= O.length; a += H) {
@@ -487,19 +534,46 @@
     // 另一段（和全曲速度对得上的那几窗，不和换过速度的那一段重叠）也报它自己数出来的速度，不直接拿全曲的：
     // 全曲的速度是两段混在一起数的，八度可能跟着另一段走（90 → 140 的歌全曲读成 70，140 那一段就被报成 70）。
     // 各窗先折到全曲速度的八度上取中位数，再换到多数窗自己选的八度（平票时用全曲的八度）
-    var fold = [], votes = {};
+    var fold = [], votes = {}, mWin = [];
     win.forEach(function (w) {
       if (!w || w.off || (w.t1 > t0 && w.t0 < t1)) return;
       var oct = Math.round(Math.log2(w.bpm / bpm));
       if (Math.abs(oct) > 1 || Math.abs(w.bpm / (bpm * Math.pow(2, oct)) - 1) > 0.08) return;
       fold.push(w.bpm / Math.pow(2, oct));
       votes[oct] = (votes[oct] || 0) + 1;
+      mWin.push(w);
     });
     var bestOct = 0;
     [-1, 1].forEach(function (o) { if ((votes[o] || 0) > (votes[bestOct] || 0)) bestOct = o; });
     var match = fold.length ? percentile(fold, 0.5) * Math.pow(2, bestOct) : bpm;
+    // 换过速度的那一段的八度：每一窗的读数用的是同一个梳状打分加 115 BPM 的先验，
+    // 底鼓、军鼓、八分踩镲铺满的段落，梳状分在慢一倍处更高（150 BPM 读成 75），和另一段一比方向就反了（100 → 150 报成 100 → 75）。
+    // 拍子快了，单位时间里的起音就多：两段的起音密度之比是速度之比的一个和八度无关的读数。
+    // 数两种起音取几何平均：跟拍用的（底鼓、军鼓加重，门槛 0.25）数的是鼓点，全频段的（门槛 0.1）连踩镲、和弦一起数，
+    // 单用哪一种都有合成例子偏出 0.4–0.6 个八度（只有鼓时踩镲低于门槛、门控合成贝斯的收尾也算一下），
+    // 两种的几何平均在 26 个合成换速度例子（90 → 140、100 → 150、80 → 120、150 → 100、128 → 96、100 → 75，两套鼓）里都在实际比值的 0.3 个八度以内。
+    // 在 {一半, 原读数, 两倍}（50–210 BPM）里挑和这个比值最贴的；比原读数贴近不到 0.2 个八度就不改，留给先验
+    var whole = [[0, Math.round(t0 * fps)], [Math.round(t1 * fps), O.length]], rOff = frameRanges([{ t0: t0, t1: t1 }], fps), rMatch = mWin.length ? frameRanges(mWin, fps) : whole;
+    var dOff = Math.sqrt(onsetDensity(O, fps, rOff, 0.25) * onsetDensity(onset, fps, rOff, 0.1));
+    var dMatch = Math.sqrt(onsetDensity(O, fps, rMatch, 0.25) * onsetDensity(onset, fps, rMatch, 0.1));
+    if (dOff > 0 && dMatch > 0) {
+      var lr = Math.log2(dOff / dMatch), errOf = function (x) { return Math.abs(Math.log2(x / match) - lr); }, e0 = errOf(other2), pick = other2;
+      [other2 / 2, other2 * 2].forEach(function (x) { if (x >= 50 && x <= 210 && errOf(x) < e0 - 0.2 && errOf(x) < errOf(pick)) pick = x; });
+      other2 = pick;
+    }
+    // 交叉节奏不是换速度：两段速度之比（折到一个八度里）正好是 3:2 或 4:3（差不到 1.5%），
+    // 而换过速度的那一段没有自己的鼓（瞬态能量占比不到另一段的一半），这一段读到的“速度”只是持续音乐器的附点音型：
+    // 130 BPM 的电子流行，没有鼓的前奏里一组附点四分（每 3 个八分一下）的合成器，窗口读成 86.7（= 130 × 2/3），
+    // 鼓一进来就回到 130，跟拍的局部速度全曲都在 128–130 之间。真的按 3:2 换速度（100 → 150）两段都有鼓，照样报
+    if (A) {
+      var q = other2 / match;
+      while (q >= 2) q /= 2;
+      while (q < 1) q *= 2;
+      var simple = Math.abs(q / 1.5 - 1) < 0.015 || Math.abs(q / (4 / 3) - 1) < 0.015;
+      if (simple && spanPercShare(A, rOff) < 0.5 * spanPercShare(A, rMatch)) return null;
+    }
     // bpms 在 deepListen 里定（判完半速再写）：offFirst 说换过速度的那一段在前还是在后
-    return { offFirst: best.i === 0, off: other2, match: match, t0: t0, t1: t1 };
+    return { offFirst: best.i === 0, off: other2, match: match, oct: bestOct, t0: t0, t1: t1, density: [dOff, dMatch] };
   }
 
   /** 同一个速度的拍点网格可能整体错了半拍（跟到了反拍的开镲上）：看底鼓更多落在拍上还是拍中间 */
@@ -677,12 +751,16 @@
    * 返回 'yes' / 'weak' / 'no'。'weak'：踩镲那一路还剩起音 95 分位的一到三成、瞬态占比 0.25 以上——
    * 高频被滚降掉一截的真鼓（lo-fi 的 3–5 kHz 低通：低通过的 lo-fi 0.13–0.25 / 0.38、R&B 0.14 / 0.25）是这样，
    * 但扫弦、拨弦的原声吉他也是这样（语料里的原声吉他 0.26 / 0.27），这两个读数分不开它们，
-   * 所以 'weak' 还要鼓型图上读出一个标准的鼓型才算（见 kitPattern）。独奏钢琴（0.12 / 0.11）、琶音连 'weak' 都到不了
+   * 所以 'weak' 还要鼓型图上读出一个标准的鼓型才算（见 kitPattern）。独奏钢琴（0.12 / 0.11）、琶音连 'weak' 都到不了。
+   * 高频整个没了（8 kHz 那个倍频程比最响的倍频程低 35 dB 以上）时，踩镲那一路是空的，不能拿它当“没有镲”的证据：
+   * 24 dB/倍频程的 3 kHz 低通把语料里所有带鼓的歌的这一读数压到 0.01–0.14（全频段的带鼓歌这里是 −9 到 −28 dB，
+   * 低通后 −39 到 −59 dB），这时只看瞬态占比到没到 0.25，再交给 kitPattern
    */
   function hasKit(A, onsetRef, percShare) {
     var hat = percentile(A.hat, 0.99);
     if (hat >= 0.3 * onsetRef || percShare >= 0.4) return 'yes';
-    return hat >= 0.1 * onsetRef && percShare >= 0.25 ? 'weak' : 'no';
+    var dark = A.octave[A.octave.length - 1] - Math.max.apply(null, A.octave) <= -35;
+    return (hat >= 0.1 * onsetRef || dark) && percShare >= 0.25 ? 'weak' : 'no';
   }
   /**
    * 证据弱时：鼓型得是一眼能认出的鼓——2、4 拍军鼓、半速（军鼓只在第 3 拍）、dembow。
@@ -1262,6 +1340,11 @@
       else if (f.bpm > 0 && (Math.abs(ratio - 2) < 0.06 || Math.abs(ratio - 0.5) < 0.015)) { bpm = f.bpm; tempoSource = 'same'; }
       else { bpm = est.bpm; tempoSource = 'listen'; }
     }
+    // 中途换速度（90 → 140 这种）：一个拍长的跟拍会把另一段硬套在错的网格上，局部速度也看不出漂。分窗再看一遍。
+    // 全曲的速度是两段混着数的，八度可能和两段都不一样（80 → 120 的歌全曲读成 160）：
+    // 网格挪到和它对得上的那一段自己选的八度上再跟拍，报出来的速度、鼓型图和段落的网格才是同一个数
+    var change = hasTempo ? tempoChange(O, A.fps, bpm, A.onset, A) : null;
+    if (change && change.oct) bpm *= Math.pow(2, change.oct);
     var tr = trackBeats(O, A.fps, A.t0, bpm, duration);
     var beats = tr.beats;
     var shifted = hasTempo && halfBeatCheck(beats, A);
@@ -1273,9 +1356,7 @@
     // 半速律动：军鼓每小节只在第 3 拍打一下、踩镲不比八分音符密，在 115 BPM 以上时，
     // 按习惯记成一半的速度（lo-fi、R&B、慢歌都这么记：72 BPM 的 2、4 拍军鼓，而不是 144 BPM 的半速）
     var gridBpm = bpm, halved = false;
-    // 中途换速度（90 → 140 这种）：一个拍长的跟拍会把另一段硬套在错的网格上，局部速度也看不出漂。分窗再看一遍。
-    // 要赶在判半速之前：另一段套在错的网格上读出来的鼓型（满格的底鼓）不能拿来判半速
-    var change = hasTempo ? tempoChange(O, A.fps, gridBpm) : null;
+    // 换过速度的那一段要赶在判半速之前排除：它套在错的网格上读出来的鼓型（满格的底鼓）不能拿来判半速
     function offGridBar(t0, t1) { return !!change && t0 >= change.t0 && t1 <= change.t1; }
     if (hasTempo && bpm >= 115) {
       var pre = findDownbeat(beats, A, B, C);
@@ -1297,8 +1378,8 @@
     var drift = tempoDrift(beats, strength);
     if (change) {
       // 半速是在和全曲速度对得上的那一段上判的（换过速度的小节不进 act0），所以只改那一段：记成判完半速的速度；
-      // 换过速度的那一段报它自己的读数，不跟着减半
-      var r1c = function (x) { return Math.round(x * 10) / 10; }, mv = halved ? bpm : change.match;
+      // 换过速度的那一段报它自己的读数，不跟着减半。网格已经在这一段的八度上：和网格差不到 3% 就报网格的数，两处写的是同一个速度
+      var r1c = function (x) { return Math.round(x * 10) / 10; }, mv = halved || Math.abs(bpm / change.match - 1) < 0.03 ? bpm : change.match;
       change.bpms = change.offFirst ? [r1c(change.off), r1c(mv)] : [r1c(mv), r1c(change.off)];
     }
     var db0 = findDownbeat(beats, A, B, C);
@@ -1535,7 +1616,7 @@
           sweeps: spc.sweeps, risers: spc.risers, gaps: spc.gaps, ending: spc.ending, intro: spc.intro, error: spc._error || undefined
         } : null
       },
-      _debug: opts && opts.debug ? { novelty: sg.novelty, tau: sg.tau, segs: sg.segs, grid: G, barF: barF, hookBars: hookBars, A: A, B: B, C: C } : undefined
+      _debug: opts && opts.debug ? { novelty: sg.novelty, tau: sg.tau, segs: sg.segs, grid: G, barF: barF, hookBars: hookBars, A: A, B: B, C: C, change: change, kit: { ev: kitEv, hat: percentile(A.hat, 0.99) / (onsetRef || 1), percShare: percShare } } : undefined
     };
   }
 
@@ -1607,7 +1688,7 @@
     deepListen: deepListen, NOTE: NOTE, CHORDS: CHORDS,
     // 进度条旁边的说明可以按这几个分界换字：总览 → 三遍细听 → 拍子段落 → 旋律 → 配器 → 空间
     STAGES: { one: P_ONE, passes: P_C, grid: P_GRID, melody: P_MEL, timbre: P_TIM },
-    _internals: { trackBeats: trackBeats, describePattern: describePattern, recognizeChords: recognizeChords, progressionOf: progressionOf, swingOf: swingOf }
+    _internals: { trackBeats: trackBeats, describePattern: describePattern, recognizeChords: recognizeChords, progressionOf: progressionOf, swingOf: swingOf, estimateTempo: estimateTempo, tempoChange: tempoChange, beatOnset: beatOnset, passTransient: passTransient, hasKit: hasKit, percShareOf: percShareOf }
   };
   root.TheOne = root.TheOne || {};
   root.TheOne.listen = api;

@@ -354,6 +354,16 @@ test('上升音效：响段之前两小节的噪声上升被找到，对照组�
   assert.equal(c.risers.length, 0, JSON.stringify(c.risers));
 });
 
+test('上升音效：一小节的上升接一拍空白再进响段，照样找到', async () => {
+  // 以前“小节里面也在抬”只认从第 2 拍到最后一拍凑满的小节：提前一拍收尾的一小节窗永远算 0，这种最常见的“上升 + 断一拍”全被拦掉
+  const B = cut(copy(BASE), 33);
+  gain(B, t => t < 16 ? (t >= 15.5 ? 0 : 0.5) : 1);
+  riser(B, 13.5, 15.5, 0.4);
+  const r = await run(B, ctxOf(B, [[0, 8], [8, 16]]));
+  assert.equal(r.risers.length, 1, JSON.stringify(r.risers));
+  assert.ok(Math.abs(r.risers[0].t0 - 13.5) <= 0.6 && Math.abs(r.risers[0].t1 - 15.5) <= 0.1, JSON.stringify(r.risers[0]));
+});
+
 test('上升音效：高频一小节一跳、小节里平着（换和弦的台阶）不算', async () => {
   const B = cut(copy(BASE), 33);
   gain(B, t => t < 16 ? 0.5 : 1);
@@ -528,6 +538,13 @@ test('坏输入：静音、白噪声、直流、很短、单声道、缺 ctx 都
   assert.equal(s.reverb.class, null);
   assert.equal(s.noise.crackle, null);
   assert.equal(s.echo, null);
+  // 坏文件里混进 NaN / Infinity 样本：当 0 处理，不能因为滤波链被 NaN 污染就报出一大堆噼啪
+  const B = bed(8, 120, { tail: 1 }), L = Float32Array.from(B.L), R = Float32Array.from(B.R), M = new Float32Array(B.n);
+  for (let i = 0; i < B.n; i++) M[i] = (B.L[i] + B.R[i]) / 2;
+  M[1000] = NaN; M[2000] = Infinity; L[3000] = NaN; R[4000] = -Infinity;
+  const bad = await space.analyze({ mono: M, chans: [L, R] }, ctxOf(B));
+  checkShape(bad, ctxOf(B).sections.length);
+  assert.equal(bad.noise.crackle, null, bad.noise.why);
 });
 
 test('进度单调，五分钟的歌一秒左右算完', async () => {

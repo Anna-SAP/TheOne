@@ -372,6 +372,9 @@ table.tags { border-collapse: collapse; width: 100%; min-width: 720px; font-size
 .prompt-change-en { font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "TheOne Accidentals", monospace; font-size: 0.8125rem; font-weight: 600; }
 .prompt-change-zh { font-weight: 600; font-size: 0.875rem; }
 .prompt-change-why { flex-basis: 100%; font-size: 0.8125rem; color: var(--ink-2); line-height: 1.6; }
+.prompt-change-out { flex-basis: 100%; font-size: 0.8125rem; color: var(--ink-3); line-height: 1.6; }
+.prompt-changes-foot { font-size: 0.8125rem; color: var(--ink-3); line-height: 1.6; }
+.prompt-del { font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "TheOne Accidentals", monospace; color: var(--ink-2); text-decoration: line-through; text-decoration-color: var(--ink-3); }
 
 .vocal-hint { flex-basis: 100%; font-size: 0.8125rem; color: var(--ink-3); line-height: 1.6; margin-top: 2px; }
 .tags tr.is-elevate .tag-group { color: var(--accent-ink); font-weight: 600; }

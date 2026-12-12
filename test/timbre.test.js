@@ -432,6 +432,46 @@ test('低音：808 式的滑音正好落在底鼓上也算滑音', async () => {
   const j = await timbre.analyze(inputOf(y), await heardCtx(y, TRUTH));
   assert.equal(j.bass.glide, 0, JSON.stringify([j.bass.glide, j.bass.evidence]));
 });
+
+/** 正弦超低频：每小节一个根音（C2 A1 F1 G1，相邻只差 2–5 个半音），小节末用 gl 秒滑到下一个根音，正好落在下一小节第一拍的底鼓上；gl = 0 是硬换音 */
+function rootSub(nBars, gl) {
+  const out = new Float32Array(nBars * 2 * SR), roots = [36, 33, 29, 31];
+  let ph = 0;
+  for (let i = 0; i < out.length; i++) {
+    const t = i / SR, b = Math.floor(t / 2), tb = t - b * 2, r = roots[b % 4], nx = roots[(b + 1) % 4];
+    const m = gl > 0 && tb > 2 - gl ? r + (nx - r) * (tb - (2 - gl)) / gl : r;
+    ph += hz(m) / SR;
+    out[i] = 0.4 * Math.sin(2 * Math.PI * ph) + 0.04 * Math.sin(4 * Math.PI * ph);
+  }
+  return out;
+}
+
+test('低音：只差几个半音的滑音（两个峰分不开）落在底鼓上照样算；同样的音硬换不算', async () => {
+  // 以前两个音相距不到 24 Hz（低音区几个半音）的换音一律不判，滑 0.25 秒也是滑音 0；
+  // 现在看音高从 10% 走到 90% 用了多久：硬换音被 186 ms 的窗抹成 2–3 帧，0.25 秒的滑音走 10 帧左右
+  const n = 16;
+  const x = mixOf(late(rootSub(n, 0.25), 0.5), drumLoop(n, {}));
+  const g = await timbre.analyze(inputOf(x), await heardCtx(x, TRUTH));
+  assert.equal(g.bass.kind, 'sub', JSON.stringify(g.bass));
+  assert.ok(g.bass.glide >= 0.5 && g.bass.evidence.transitions >= 6, JSON.stringify([g.bass.glide, g.bass.evidence]));
+  assert.equal(g.bass.en, 'gliding sub bass');
+  const y = mixOf(late(rootSub(n, 0), 0.5), drumLoop(n, {}));
+  const s = await timbre.analyze(inputOf(y), await heardCtx(y, TRUTH));
+  assert.equal(s.bass.kind, 'sub', JSON.stringify(s.bass));
+  assert.ok(s.bass.glide < 0.3 && s.bass.en !== 'gliding sub bass', JSON.stringify([s.bass.glide, s.bass.evidence]));
+});
+
+test('低音：铺底下面一拍一下、很快掉下去的拨弦贝斯（踩在底鼓和军鼓上）照样报，音区是贝斯自己的', async () => {
+  // 以前：贝斯掉下去以后最低的谱峰换成了铺底的最低音，两条线混在一起，整条线被报成 F1–C4 的“合成器贝斯”
+  // （音都太短、量不出衰减，只凭泛音多就说“电平撑住”）；更早是把铺底的最低音（F3–C4）报成贝斯。贝斯踩在底鼓上的短音还被当成鼓身丢掉
+  const n = 16, bass = new Float32Array(n * 2 * SR), r = rng(8);
+  for (let b = 0; b < n; b++) for (let k = 0; k < 4; k++) partialNote(bass, b * 2 + k * 0.5, [36, 33, 29, 31][b % 4] + (k === 3 ? 7 : 0), 0.45, { rand: r, amp: 0.2, tilt: 1, decay: 6, decayH: 1.5 });
+  const x = mixOf(late(sawPad(n, rng(31)), 0.5), drumLoop(n, {}), late(bass, 0.5));
+  const res = await timbre.analyze(inputOf(x), await heardCtx(x, TRUTH));
+  assert.equal(res.bass.kind, 'plucked', JSON.stringify(res.bass));
+  assert.ok(res.bass.lo <= 31 && res.bass.hi <= 43, res.bass.lo + '–' + res.bass.hi);
+  assert.ok(res.bass.evidence.split && res.bass.evidence.decay <= -20, JSON.stringify(res.bass.evidence));
+});
 const loopA = () => once('A', async () => { const m = drumLoop(16, { fills: true, crash: true }); return { m, r: await timbre.analyze(inputOf(m), await heardCtx(m, TRUTH)) }; });
 const loopB = () => once('B', async () => { const m = drumLoop(16, { clap: true, rolls: true }); return { m, r: await timbre.analyze(inputOf(m), await heardCtx(m, TRUTH)) }; });
 

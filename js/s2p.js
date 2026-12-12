@@ -183,6 +183,47 @@
   }
 
   /**
+   * 把逗号连起来的 Style 拆回一条一条。描述词自己也可能带逗号（'narrow, mono-focused mix'），
+   * 所以在逗号处切开后，相邻几块拼起来正好是一条已知描述词（依据表里的 en）就合成一条，取能拼成的最长那条
+   */
+  function splitStyle(text, known) {
+    var parts = String(text || '').split(', ').filter(function (s) { return s !== ''; }), set = {}, out = [];
+    (known || []).forEach(function (k) { if (k) set['=' + k] = true; });
+    for (var i = 0; i < parts.length;) {
+      var take = 1;
+      for (var n = parts.length - i; n > 1; n--) if (set['=' + parts.slice(i, i + n).join(', ')]) { take = n; break; }
+      out.push(parts.slice(i, i + take).join(', '));
+      i += take;
+    }
+    return out;
+  }
+
+  /**
+   * 升华版和完整版逐条比，说清楚升华版到底动了哪几条：
+   * 每一处改动换下了完整版里哪几条（两条放在一起自相矛盾，clash(原词, 新词) 给出原因，留下新的），
+   * 其余从完整版里拿掉的放在 dropped；放回去会超过 1000 字符时 overLimit 为真（是为了不超上限才拿掉的）。
+   * E = prompts.elevate，full = suno.full，known = 依据表里所有的 en，clash 一般是 prompt.conflicts 包一层
+   */
+  function elevateDiff(E, full, known, clash) {
+    var a = splitStyle(full, known), b = splitStyle(E && E.en, known);
+    var left = {};
+    b.forEach(function (p) { left['=' + p] = (left['=' + p] || 0) + 1; });
+    var removed = a.filter(function (p) { if (left['=' + p]) { left['=' + p]--; return false; } return true; });
+    var changes = ((E && E.changes) || []).map(function (c) {
+      var rep = [];
+      removed = removed.filter(function (r) {
+        var why = clash ? clash(r, c.en) : null;
+        if (why == null || why === false) return true;
+        rep.push({ en: r, why: typeof why === 'string' ? why : '' });
+        return false;
+      });
+      return { en: c.en, zh: c.zh, why: c.why, replaces: rep };
+    });
+    var back = removed.reduce(function (n, r) { return n + r.length + 2; }, 0);
+    return { changes: changes, dropped: removed, overLimit: removed.length > 0 && String((E && E.en) || '').length + back > 1000 };
+  }
+
+  /**
    * 编曲图和音域图按段落数排版：超过 8 段，窄屏上列名竖排（is-dense）；超过 16 段，宽屏上也竖排（is-crowded）。
    * 每一列另有最小宽度，再多的段落就在图里左右滑动，不挤成一团
    */
@@ -203,14 +244,34 @@
     return plan.concat([{ id: 'udio', wide: true }, { id: 'musicful', wide: true }, { id: 'lyricsRich', wide: false }, { id: 'lyricsBare', wide: false }]);
   }
 
-  // 进度条旁边的一句：分段和 listen.js 的 deepListen 进度一一对应（P_ONE、P_C、P_GRID、P_MEL、P_TIM，空间到 0.995）
-  var STAGES = [
-    [0.2, '测响度、速度和调'], [0.62, '细听：鼓、和弦、低频'], [0.64, '跟拍、切段落'],
-    [0.78, '听主旋律'], [0.91, '认乐器'], [0.995, '听混响和空间'], [Infinity, '写描述词']
+  /**
+   * 进度条旁边的一句。分界不在这里抄一份数，而是读 listen.js 导出的 STAGES（deepListen 自己的 P_ONE、P_C、P_GRID、P_MEL、P_TIM）：
+   * 那边改了分界，这里跟着走。每一段到 STAGES 里同名的分界为止；空间那一步一直到 deepListen 报 1，报了 1 就是在写描述词
+   */
+  var STAGE_TEXT = [
+    ['one', '测响度、速度和调'], ['passes', '细听：鼓、和弦、低频'], ['grid', '跟拍、切段落'],
+    ['melody', '听主旋律'], ['timbre', '认乐器'], [null, '听混响和空间']
   ];
-  function stageText(p) {
-    for (var i = 0; i < STAGES.length; i++) if (p < STAGES[i][0]) return STAGES[i][1];
-    return STAGES[STAGES.length - 1][1];
+  var STAGE_DONE = '写描述词', STAGE_ANY = '细听中';
+  var listenStages = null;
+  function stagesOf() {
+    if (!listenStages) {
+      var root = typeof self !== 'undefined' ? self : globalThis;
+      var L = (root.TheOne && root.TheOne.listen) || (typeof require === 'function' ? require('./listen.js') : null);
+      listenStages = (L && L.STAGES) || null;
+    }
+    return listenStages;
+  }
+  /** p 是 deepListen 报的进度（0–1）；S 默认是 listen.STAGES（测试可以传别的分界） */
+  function stageText(p, S) {
+    S = S && typeof S === 'object' ? S : stagesOf();
+    if (!S) return p >= 1 ? STAGE_DONE : STAGE_ANY;
+    for (var i = 0; i < STAGE_TEXT.length; i++) {
+      var k = STAGE_TEXT[i][0];
+      if (k && !finite(S[k])) continue;  // listen 那边没有这一步：跳过它的说明，不拿别的分界顶替
+      if (p < (k ? S[k] : 1)) return STAGE_TEXT[i][1];
+    }
+    return STAGE_DONE;
   }
 
   // 依据表的“类别”一栏：prompt.js 里每个 group 都要有中文名
@@ -271,7 +332,7 @@
     posName: posName, relDb: relDb, octaveLabel: octaveLabel, drumSummary: drumSummary, drumLabel: drumLabel, looksAudio: looksAudio,
     chooseFile: chooseFile, plainClick: plainClick, sectionNamer: sectionNamer, ROLE_ZH: ROLE_ZH, ROLE_ZH_EDM: ROLE_ZH_EDM,
     noteName: noteName, arrCellText: arrCellText, arrangementModel: arrangementModel, arrangementCaption: arrangementCaption,
-    melodyModel: melodyModel, melodyLabel: melodyLabel, markPhrases: markPhrases, stageText: stageText, GROUP_ZH: GROUP_ZH, LAYERS: LAYERS,
+    melodyModel: melodyModel, melodyLabel: melodyLabel, markPhrases: markPhrases, splitStyle: splitStyle, elevateDiff: elevateDiff, stageText: stageText, GROUP_ZH: GROUP_ZH, LAYERS: LAYERS,
     chartDensity: chartDensity, cardPlan: cardPlan
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = pure;
@@ -512,17 +573,33 @@
     return card({ tool: tool, label: label, text: text, zh: zh, limit: limit, wide: wide });
   }
 
-  /** 升华版：pre 里把新加的几条标出来，下面逐条写改了什么、原曲量到的是多少 */
-  function elevateCard(E) {
+  /** 划掉的原词：英文照抄，词与词之间用顿号 */
+  function struck(list) {
+    var out = [];
+    list.forEach(function (en, i) { if (i) out.push('、'); out.push(h('del', { class: 'prompt-del', text: en })); });
+    return out;
+  }
+
+  /**
+   * 升华版：pre 里把新加的几条标出来，下面逐条写改了什么、原曲量到的是多少。
+   * 和完整版逐条比过：为某一处改动换下的原词写在那一处下面（两条为什么不能同时写），其余拿掉的原词列在最后，都划线
+   */
+  function elevateCard(E, full, tags) {
+    var known = (tags || []).map(function (t) { return t.en; });
+    var D = elevateDiff(E, full, known, function (a, b) { var c = prompt.conflicts([a, b]); return c.length ? c[0].why || true : null; });
     var pre = h('pre', { class: 'prompt-text' }, markPhrases(E.en, E.changes.map(function (c) { return c.en; })).map(function (s) {
       return s.mark ? h('mark', { class: 'prompt-mark', text: s.text }) : document.createTextNode(s.text);
     }));
+    var out = D.dropped.length + D.changes.reduce(function (n, c) { return n + c.replaces.length; }, 0);
     var list = h('div', { class: 'prompt-changes' }, [
-      h('p', { class: 'prompt-changes-head', text: '比完整版多改了 ' + E.changes.length + ' 处（上面标色的' + (E.changes.length > 1 ? '那几条），每一处都' : '那一条），') + '对着原曲量到的一个短板：' }),
-      h('ul', {}, E.changes.map(function (c) {
-        return h('li', {}, [h('b', { class: 'prompt-change-en', text: c.en }), h('span', { class: 'prompt-change-zh', text: c.zh }), h('span', { class: 'prompt-change-why', text: c.why })]);
+      h('p', { class: 'prompt-changes-head', text: '比完整版多改了 ' + E.changes.length + ' 处（上面标色的' + (E.changes.length > 1 ? '那几条），每一处都' : '那一条），') + '对着原曲量到的一个短板' +
+        (out ? '；完整版里拿掉的 ' + out + ' 条也列在下面，划了线：' : '：') }),
+      h('ul', {}, D.changes.map(function (c) {
+        return h('li', {}, [h('b', { class: 'prompt-change-en', text: c.en }), h('span', { class: 'prompt-change-zh', text: c.zh }), h('span', { class: 'prompt-change-why', text: c.why })].concat(
+          c.replaces.length ? [h('span', { class: 'prompt-change-out' }, ['换下了完整版里的 '].concat(struck(c.replaces.map(function (r) { return r.en; })),
+            c.replaces.some(function (r) { return r.why; }) ? ['（两条不能同时写：' + c.replaces.map(function (r) { return r.why; }).filter(Boolean).join('；') + '）'] : []))] : []));
       }))
-    ]);
+    ].concat(D.dropped.length ? [h('p', { class: 'prompt-changes-foot' }, [(D.overLimit ? '为了不超过 1000 字符，' : '') + '升华版还拿掉了完整版里的 '].concat(struck(D.dropped)))] : []));
     return card({
       tool: 'Suno', label: 'Style 升华版（可选）', text: E.en, limit: 1000, wide: true, pre: pre,
       zh: E.zh ? '中文释义：' + E.zh : null, after: [list]
@@ -553,7 +630,7 @@
       full: function (wide) { return promptCard('Suno', 'Style 完整版（v4.5 及以后）', P.suno.full, '中文释义：' + P.suno.zh, 1000, wide); },
       short: function (wide) { return promptCard('Suno', 'Style 精简版（v4 等 200 字符上限的版本）', P.suno.short, P.suno.shortZh ? '中文释义：' + P.suno.shortZh : null, 200, wide); },
       exclude: function (wide) { return promptCard('Suno', 'Exclude Styles（排除）', P.suno.exclude, '你选了纯音乐：把人声排除掉。', null, wide); },
-      elevate: function () { return elevateCard(P.elevate); },
+      elevate: function () { return elevateCard(P.elevate, P.suno.full, w.tags); },
       brief: function () { return briefCard(P.brief); },
       udio: function (wide) { return promptCard('Udio', '描述（自然语言）', P.udio.en, '中文释义：' + P.udio.zh, null, wide); },
       musicful: function (wide) { return promptCard('Musicful', '描述（曲风 / 速度 / 配器、鼓与音色 / 人声 / 时长）', P.musicful.en, '中文释义：' + P.musicful.zh, null, wide); },

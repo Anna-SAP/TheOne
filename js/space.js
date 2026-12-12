@@ -143,14 +143,14 @@
     var K150 = kb(150), K2k = kb(2000), K4k = kb(4000), KTOP = kb(10500), K250 = kb(250);
     var bands = new Float32Array(n * NB), sBands = new Float32Array(n * NB), lo = new Float32Array(n), below = new Float32Array(n), above = new Float32Array(n);
     var tot = new Float32Array(n), air = new Float32Array(n), roll = new Float32Array(n);
-    var mBody = new Float32Array(n), sBody = new Float32Array(n), sAir = new Float32Array(n);
+    var mBody = new Float32Array(n), sBody = new Float32Array(n), sAir = new Float32Array(n), airFlat = new Float32Array(n);
     var norm = 16 / (N * N), hasS = !!s, ltas = new Float64Array(half + 1);
     for (var fr = 0; fr < n; fr++) {
       var off = fr * HOP;
       if (hasS) for (var i = 0; i < N; i++) { re[i] = m[off + i] * win[i]; im[i] = s[off + i] * win[i]; }
       else for (var i2 = 0; i2 < N; i2++) { re[i2] = m[off + i2] * win[i2]; im[i2] = 0; }
       fft(re, im, T);
-      var row = fr * NB, lsum = 0, bsum = 0, asum = 0, mb = 0, sb = 0, sa = 0, ma = 0, body = 0;
+      var row = fr * NB, lsum = 0, bsum = 0, asum = 0, mb = 0, sb = 0, sa = 0, ma = 0, body = 0, lgA = 0;
       for (var b = 1; b < KTOP; b++) {
         var j = N - b, ar = re[b], ai = im[b], br = re[j], bi = im[j];
         var pm = ((ar + br) * (ar + br) + (ai - bi) * (ai - bi)) * 0.25 * norm;
@@ -161,11 +161,13 @@
         if (b >= K150) {
           body += pm;
           var ps = ((ai + bi) * (ai + bi) + (ar - br) * (ar - br)) * 0.25 * norm;
-          if (b < K4k) { mb += pm; sb += ps; } else { ma += pm; sa += ps; }
+          if (b < K4k) { mb += pm; sb += ps; } else { ma += pm; sa += ps; lgA += Math.log(pm + 1e-20); }
           if (bk >= 0) { bands[row + bk] += pm; sBands[row + bk] += ps; }
         } else if (bk >= 0) bands[row + bk] += pm;
       }
       lo[fr] = lsum; below[fr] = bsum; above[fr] = asum; tot[fr] = bsum + asum; air[fr] = ma;
+      // 4 kHz 以上的谱平坦度（几何均值 / 算术均值）：噪声接近 1，泛音一根根的乐音接近 0
+      airFlat[fr] = ma > 1e-16 * (KTOP - K4k) ? Math.min(1, Math.exp(lgA / (KTOP - K4k)) / (ma / (KTOP - K4k))) : 0;
       mBody[fr] = mb; sBody[fr] = sb; sAir[fr] = sa;
       // 85% 滚降点（150 Hz 以上），记 log2(Hz)
       var cum = 0, rk = KTOP - 1, lim = 0.85 * body;
@@ -177,7 +179,7 @@
     return {
       fps: fps, t0: N / 2 / SR, n: n, nb: NB, bandEdges: BAND_EDGES, binHz: binHz, ltas: ltas,
       bands: bands, sBands: sBands, lo: lo, below: below, above: above, tot: tot, air: air, roll: roll,
-      mBody: mBody, sBody: sBody, sAir: sAir, stereo: hasS
+      mBody: mBody, sBody: sBody, sAir: sAir, airFlat: airFlat, stereo: hasS
     };
   }
 
@@ -782,6 +784,7 @@
    */
   var RISER_TILT = 6;   // 高频比 2 kHz 以下多抬 6 dB 以上
   var RISER_FLOOR = 25; // 高频底子低于全曲中位 25 dB 的一律按 −25 dB 算：近乎数字静音的底子随便动一下就是几十 dB，不能当“抬升”
+  var RISER_NOISE = +(typeof process !== 'undefined' && process.env.RISER_NOISE || 0); // TMP 标定
   var RISER_BODY = 4;   // 2 kHz 以下最多跟着抬 4 dB：上升音效是叠在一层稳定的底子上的效果声，整体一起变响的是渐强 / 推子
   function risersOf(F, sections, beats, meter, airMed, isLp, fades) {
     var out = [];
@@ -826,8 +829,13 @@
           var shapeOK = mBars === 1 ? !dip && ups >= 0.6 * (ys.length - 1) : flatW <= 0.2 * nW;
           // 小节里面也在抬：每小节从第 2 拍到最后一拍抬的加起来，至少占总抬升的两成（直线上升占一半）。
           // Pad、和弦换和弦时高频一小节一跳（台阶），跳都落在小节头的一两拍上，小节里面是平的
-          var inBar = 0;
-          if (meter >= 3) for (var j2 = 0; j2 + meter - 2 < ys.length; j2++) if (mod(k0 + j2 - kb, meter) === 1) inBar += ys[j2 + meter - 2] - ys[j2];
+          var inBar = 0, nIn = 0;
+          if (meter >= 3) {
+            for (var j2 = 0; j2 + meter - 2 < ys.length; j2++) if (mod(k0 + j2 - kb, meter) === 1) { inBar += ys[j2 + meter - 2] - ys[j2]; nIn++; }
+            // 提前一拍收尾的一小节窗凑不满“第 2 拍到最后一拍”（以前这种窗永远是 0，一小节的上升音效接一拍空白全被拦掉）：
+            // 改看窗里落在第 3 拍及以后的那几步
+            if (!nIn) for (var j3 = 1; j3 < ys.length; j3++) if (mod(k0 + j3 - kb, meter) >= 2) inBar += ys[j3] - ys[j3 - 1];
+          }
           if (meter >= 3 && inBar < 0.2 * rise) shapeOK = false;
           if (maxStep > 0.5 * rise || ys[ys.length - 1] < airMed - 10 || !shapeOK) return;
           // 上升音效是高频单独往上走；整个乐队一起渐强（管弦乐的渐强）2 kHz 以下也跟着抬，不算
@@ -841,7 +849,15 @@
       });
       // 同一段时间里有低通在打开（滤波扫频把整片高频一起抬起来），那是扫频，不另算上升音效
       if (best && isLp && isLp(best.t0, best.t1)) best = null;
-      if (best) out.push({ t0: r2(best.t0), t1: r2(best.t1), section: i, rise: r1(best.rise), bodyRise: r1(best.bodyRise), bars: best.len / meter });
+      // 上升音效是噪声：抬到顶的那半段，4 kHz 以上的谱平坦度（中位）要到 RISER_NOISE。
+      // 扫弦、人声、弦乐一句一句渐强时高频也会单独往上走，可那是一根根泛音，平坦度只有噪声的几分之一
+      if (best) {
+        var fa = frameAt(F, 0.5 * (best.t0 + best.t1)), fb = frameAt(F, best.t1), fl = [];
+        for (var q3 = fa; q3 < fb; q3++) if (airDb[q3] > floorMin) fl.push(F.airFlat[q3]);
+        best.noise = fl.length ? median(fl) : 0;
+        if (best.noise < RISER_NOISE) best = null;
+      }
+      if (best) out.push({ t0: r2(best.t0), t1: r2(best.t1), section: i, rise: r1(best.rise), bodyRise: r1(best.bodyRise), bars: best.len / meter, noise: r2(best.noise) });
     }
     return out;
   }
@@ -1106,13 +1122,20 @@
     var mono = input && input.mono;
     var nSec = ctx.sections ? ctx.sections.length : 0;
     if (!mono || mono.length < SR * 2) return emptyResult(nSec);
+    // 坏文件解出来的 NaN / ±Infinity 样本当 0：一个坏样本就能让后面整条滤波链都变成 NaN，比较全不成立，报出一大堆“噼啪声”
+    for (var z = 0; z < mono.length; z++) if (mono[z] - mono[z] !== 0) { mono = Float32Array.from(mono, function (v) { return v - v === 0 ? v : 0; }); break; }
     var chans = input.chans && input.chans.length >= 2 && input.chans[0].length === mono.length ? input.chans : null;
     // 侧声道按单声道同样的增益缩放（mono 已经被 analysis.js 归一过）
     var side = null;
     if (chans) {
       var L = chans[0], R = chans[1], em = 0, en = 0;
       side = new Float32Array(mono.length);
-      for (var i = 0; i < mono.length; i++) { var mid = (L[i] + R[i]) / 2; em += mid * mid; en += mono[i] * mono[i]; side[i] = (L[i] - R[i]) / 2; }
+      for (var i = 0; i < mono.length; i++) {
+        var lv = L[i], rv = R[i];
+        if (lv - lv !== 0) lv = 0;
+        if (rv - rv !== 0) rv = 0;
+        var mid = (lv + rv) / 2; em += mid * mid; en += mono[i] * mono[i]; side[i] = (lv - rv) / 2;
+      }
       var g = em > 0 ? Math.sqrt(en / em) : 1;
       for (var j = 0; j < side.length; j++) side[j] *= g;
     }

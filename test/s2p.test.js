@@ -9,14 +9,24 @@ const s2p = require('../js/s2p.js');
 
 const HZ = [63, 125, 250, 500, 1000, 2000, 4000, 8000];
 
-// 三首示例只听一遍，几个测试共用
+// 三首示例只听一遍，几个测试共用。听的时候顺手记下进度，和每个分析模块开始干活那一刻进度旁边写的是哪一句
+// （包一层只是记录，原样转调用，结果不变）
+const WATCH = [[require('../js/analysis.js'), 'analyzeTrack', 'one'], [require('../js/melody.js'), 'analyze', 'melody'],
+  [require('../js/timbre.js'), 'analyze', 'timbre'], [require('../js/space.js'), 'analyze', 'space']];
 let demoRuns = null;
 function runs() {
   if (!demoRuns) demoRuns = (async () => {
     const out = [];
     for (const spec of demo.DEMOS) {
-      const res = await listen.deepListen(demo.renderSong(spec));
-      out.push({ spec, res, w: prompt.write(res, {}), wf: prompt.write(res, { vocal: 'female' }) });
+      const progress = [], started = {};
+      const undo = WATCH.map(([mod, fn, id]) => {
+        const orig = mod[fn];
+        mod[fn] = function (...args) { started[id] = s2p.stageText(progress.length ? progress[progress.length - 1] : 0); return orig.apply(this, args); };
+        return () => { mod[fn] = orig; };
+      });
+      let res;
+      try { res = await listen.deepListen(demo.renderSong(spec), p => progress.push(p)); } finally { undo.forEach(f => f()); }
+      out.push({ spec, res, progress, started, w: prompt.write(res, {}), wf: prompt.write(res, { vocal: 'female' }) });
     }
     return out;
   })();
@@ -241,12 +251,100 @@ test('升华版：只把整条命中的新词标出来，拼回去就是原文',
   assert.deepEqual(s2p.markPhrases('a, b', []), [{ text: 'a, b', mark: false }]);
 });
 
+test('Style 拆回一条一条：自带逗号的描述词按依据表合成一条，取最长的', () => {
+  const text = 'techno, 130 BPM, narrow, mono-focused mix, loud modern master';
+  assert.deepEqual(s2p.splitStyle(text, ['techno', '130 BPM', 'narrow, mono-focused mix', 'loud modern master']), ['techno', '130 BPM', 'narrow, mono-focused mix', 'loud modern master']);
+  // 'narrow' 自己也是一条时仍取能拼成的最长那条
+  assert.deepEqual(s2p.splitStyle(text, ['narrow', 'narrow, mono-focused mix']), ['techno', '130 BPM', 'narrow, mono-focused mix', 'loud modern master']);
+  // 不认识的就按逗号切，拼回去还是原文
+  assert.deepEqual(s2p.splitStyle(text, []), ['techno', '130 BPM', 'narrow', 'mono-focused mix', 'loud modern master']);
+  assert.deepEqual(s2p.splitStyle('', ['a']), []);
+});
+
+const clash = (a, b) => { const c = prompt.conflicts([a, b]); return c.length ? c[0].why : null; };
+
+test('升华版逐条比：换下的原词归到那一处改动，写出为什么不能同时写；为了不超上限拿掉的另列', () => {
+  const full = 'techno, 130 BPM, narrow, mono-focused mix, loud modern master';
+  const known = ['techno', '130 BPM', 'narrow, mono-focused mix', 'loud modern master', 'wider stereo image', 'more dynamic, breathing mix'];
+  const E = { en: 'techno, 130 BPM, wider stereo image', changes: [{ en: 'wider stereo image', zh: '更宽的立体声场', why: '原曲侧声道只占 1%' }, { en: 'more dynamic, breathing mix', zh: 'x', why: 'y' }] };
+  const d = s2p.elevateDiff(E, full, known, clash);
+  assert.deepEqual(d.changes.map(c => [c.en, c.replaces]), [
+    ['wider stereo image', [{ en: 'narrow, mono-focused mix', why: '宽声场和窄声场' }]],
+    ['more dynamic, breathing mix', [{ en: 'loud modern master', why: '压满的母带和大动态' }]]
+  ]);
+  assert.deepEqual(d.changes[0].zh, '更宽的立体声场');
+  assert.deepEqual([d.dropped, d.overLimit], [[], false]);
+  // 和哪一处改动都不打架、拿掉的：另列；放回去会超过 1000 字符才算“为了不超上限”
+  const long = 'x'.repeat(980);
+  const d2 = s2p.elevateDiff({ en: long + ', wider stereo image', changes: [{ en: 'wider stereo image' }] }, long + ', soft pads, narrow, mono-focused mix', known.concat([long, 'soft pads']), clash);
+  assert.deepEqual([d2.changes[0].replaces.map(r => r.en), d2.dropped, d2.overLimit], [['narrow, mono-focused mix'], ['soft pads'], true]);
+  const d3 = s2p.elevateDiff({ en: 'pop, wider stereo image', changes: [{ en: 'wider stereo image' }] }, 'pop, soft pads', ['pop', 'soft pads', 'wider stereo image'], clash);
+  assert.deepEqual([d3.dropped, d3.overLimit], [['soft pads'], false]);
+  // 只加不减：什么都不列
+  const d4 = s2p.elevateDiff({ en: 'pop, soft pads, wider stereo image', changes: [{ en: 'wider stereo image' }] }, 'pop, soft pads', ['pop', 'soft pads', 'wider stereo image'], clash);
+  assert.deepEqual([d4.changes[0].replaces, d4.dropped], [[], []]);
+});
+
+test('示例：依据表就是 Style 本身，拆条和它一一对上；升华版卡片列出的“加了 / 换下 / 拿掉”正好补齐两版的差别', async () => {
+  let seen = 0;
+  for (const { spec, res } of await runs()) {
+    for (const vocal of [undefined, 'female', 'male', 'duet', 'instrumental']) {
+      const w = prompt.write(res, { vocal }), P = w.prompts, known = w.tags.map(t => t.en), name = spec.name + ' ' + vocal;
+      assert.deepEqual(s2p.splitStyle(P.suno.full, known), w.tags.filter(t => t.group !== 'elevate').map(t => t.en), name);
+      if (!P.elevate) continue;
+      seen++;
+      const E = P.elevate, d = s2p.elevateDiff(E, P.suno.full, known, clash);
+      const after = s2p.splitStyle(E.en, known);
+      after.forEach(p => assert.ok(known.includes(p), name + ' 升华版里有依据表以外的词：' + p));
+      // 完整版 − 换下的 − 拿掉的 + 新加的 = 升华版（按条数比，不管顺序）
+      const gone = d.changes.flatMap(c => c.replaces.map(r => r.en)).concat(d.dropped);
+      const rest = s2p.splitStyle(P.suno.full, known).slice();
+      gone.forEach(g => { const i = rest.indexOf(g); assert.ok(i >= 0, name + ' 列了完整版里没有的词：' + g); rest.splice(i, 1); });
+      assert.deepEqual(rest.concat(E.changes.map(c => c.en)).sort(), after.slice().sort(), name);
+      d.changes.forEach(c => c.replaces.forEach(r => assert.ok(r.why, name + ' 换下 ' + r.en + ' 没写原因')));
+    }
+  }
+  assert.ok(seen > 0, '示例里至少有一个升华版');
+});
+
+const STAGE_ORDER = ['测响度、速度和调', '细听：鼓、和弦、低频', '跟拍、切段落', '听主旋律', '认乐器', '听混响和空间', '写描述词'];
+
 test('进度旁边的说明随进度往后走，不回头', () => {
   const ps = []; for (let p = 0; p <= 1.0001; p += 0.005) ps.push(p);
-  const seq = ps.map(s2p.stageText);
+  const seq = ps.map(p => s2p.stageText(p));
   const order = [...new Set(seq)];
-  assert.deepEqual(order, ['测响度、速度和调', '细听：鼓、和弦、低频', '跟拍、切段落', '听主旋律', '认乐器', '听混响和空间', '写描述词']);
+  assert.deepEqual(order, STAGE_ORDER);
   seq.forEach((t, i) => { if (i) assert.ok(order.indexOf(t) >= order.indexOf(seq[i - 1])); });
+});
+
+test('进度旁边的说明按 listen.STAGES 的分界换字，不另抄一份数', () => {
+  const S = listen.STAGES, keys = ['one', 'passes', 'grid', 'melody', 'timbre'];
+  // listen 那边每个分界这里都有说明，这里用到的分界 listen 那边都有，而且一个比一个靠后
+  assert.deepEqual(Object.keys(S).sort(), keys.slice().sort(), 'listen.STAGES 多了或少了一步：s2p.js 的 STAGE_TEXT 要跟着改');
+  keys.forEach((k, i) => { assert.ok(S[k] > (i ? S[keys[i - 1]] : 0) && S[k] < 1, k); });
+  // 每个分界前后正好换一句
+  keys.forEach((k, i) => {
+    assert.equal(s2p.stageText(S[k] - 1e-6), STAGE_ORDER[i], k + ' 之前');
+    assert.equal(s2p.stageText(S[k]), STAGE_ORDER[i + 1], k + ' 之后');
+  });
+  assert.equal(s2p.stageText(0.9999), '听混响和空间');
+  assert.equal(s2p.stageText(1), '写描述词');
+  // listen 那边挪了分界，说明跟着挪（不是这边写死的数）
+  const moved = { one: 0.1, passes: 0.3, grid: 0.35, melody: 0.5, timbre: 0.7 };
+  assert.deepEqual([0.05, 0.2, 0.32, 0.4, 0.6, 0.8, 1].map(p => s2p.stageText(p, moved)), STAGE_ORDER);
+  // 少了某一步就跳过那一句，不拿别的分界顶替
+  const noMel = { one: 0.1, passes: 0.3, grid: 0.35, timbre: 0.7 };
+  assert.deepEqual([0.05, 0.2, 0.32, 0.4, 0.8, 1].map(p => s2p.stageText(p, noMel)), STAGE_ORDER.filter(t => t !== '听主旋律'));
+});
+
+test('示例：真跑 deepListen 时，每一句都出现、按顺序走，而且旋律 / 配器 / 空间开始干活时写的正是那一步', async () => {
+  for (const { spec, progress, started } of await runs()) {
+    const seq = progress.map(p => s2p.stageText(p));
+    const order = [...new Set(seq)];
+    assert.deepEqual(order, STAGE_ORDER, spec.name);
+    seq.forEach((t, i) => { if (i) assert.ok(order.indexOf(t) >= order.indexOf(seq[i - 1]), spec.name + ' 回头了：' + seq[i - 1] + ' → ' + t); });
+    assert.deepEqual(started, { one: '测响度、速度和调', melody: '听主旋律', timbre: '认乐器', space: '听混响和空间' }, spec.name);
+  }
 });
 
 test('示例：依据表的每个类别都有中文名；“我听这几层”覆盖每个解读块；编曲图的段落名和鼓型图的读屏文字都在正文里', async () => {
