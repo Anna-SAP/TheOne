@@ -272,6 +272,22 @@ a.wordmark { color: inherit; text-decoration: none; }
 .mast-mod[aria-current="page"] { color: var(--accent-ink); border-bottom-color: var(--accent); }
 .mast-slash { margin-right: 2px; }
 
+/* ---------- Song2Prompt：升降号 ----------
+   Noto Serif SC 等中文字体里的 ♭ ♮ ♯ 是全角宽，“C♯4”会被撑成“C ♯ 4”。Song2Prompt 满页都是音名，
+   只把这三个字符交给系统里本来就有的符号字体（local()，不下载任何东西）；一个都没有就照旧。只作用于 Song2Prompt。 */
+@font-face {
+  font-family: "TheOne Accidentals";
+  src: local("DejaVu Sans"), local("DejaVuSans"), local("Segoe UI Symbol"), local("SegoeUISymbol"), local("Apple Symbols"), local("AppleSymbols"),
+    local("Noto Sans Symbols 2"), local("NotoSansSymbols2-Regular"), local("Arial Unicode MS"), local("ArialUnicodeMS");
+  unicode-range: U+266D-266F;
+}
+#view-s2p {
+  --font-display: "TheOne Accidentals", "Big Shoulders Display", "Arial Narrow", "Helvetica Neue", Arial, sans-serif;
+  --font-voice: "TheOne Accidentals", "Noto Serif SC", "Songti SC", "STSong", "SimSun", "Source Han Serif SC", serif;
+  --font-ui: "TheOne Accidentals", system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  font-family: var(--font-ui);
+}
+
 /* ---------- Song2Prompt：上传 ---------- */
 .eyebrow { display: block; font-family: var(--font-display); font-weight: 900; font-size: 1.1rem; letter-spacing: 0.14em; color: var(--accent-ink); margin-bottom: 14px; text-transform: uppercase; }
 .actions-label { font-size: 0.875rem; color: var(--ink-3); flex-basis: 100%; }
@@ -285,6 +301,11 @@ a.wordmark { color: inherit; text-decoration: none; }
 .one-fact { display: flex; flex-direction: column; gap: 2px; }
 .one-fact span { font-size: 0.75rem; letter-spacing: 0.06em; }
 .one-fact b { font-family: var(--font-display); font-weight: 900; font-size: 2rem; line-height: 1; font-variant-numeric: tabular-nums; }
+/* 品红底上，品红的焦点框看不见；标题只是读屏的落脚点，不画框 */
+#s2p-result .one :focus-visible { outline-color: var(--on-accent); }
+#s2p-result .one-name:focus { outline: none; }
+/* 只给读屏的状态行 */
+.s2p-live { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 .vocal-pick { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 22px; }
 .vocal-label { font-size: 0.875rem; color: var(--ink-2); margin-right: 4px; }
@@ -300,7 +321,7 @@ a.wordmark { color: inherit; text-decoration: none; }
 .prompt-label { font-size: 0.8125rem; font-weight: 700; letter-spacing: 0.06em; color: var(--ink-3); }
 .prompt-text {
   margin: 0; padding: 14px 16px; background: var(--surface); border: 1px solid var(--rule); border-radius: 6px;
-  font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.875rem; line-height: 1.7;
+  font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "TheOne Accidentals", monospace; font-size: 0.875rem; line-height: 1.7;
   white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink);
 }
 .prompt-zh { font-family: var(--font-voice); font-weight: 500; font-size: 0.9375rem; line-height: 1.8; color: var(--ink-2); }
@@ -313,7 +334,7 @@ a.wordmark { color: inherit; text-decoration: none; }
 table.tags { border-collapse: collapse; width: 100%; min-width: 720px; font-size: 0.875rem; }
 .tags th, .tags td { padding: 9px 10px 9px 0; text-align: left; border-bottom: 1px solid var(--rule); vertical-align: top; }
 .tags th { font-weight: 600; color: var(--ink-3); font-size: 0.75rem; letter-spacing: 0.03em; }
-.tags .tag-en { font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.8125rem; font-weight: 600; min-width: 11rem; }
+.tags .tag-en { font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "TheOne Accidentals", monospace; font-size: 0.8125rem; font-weight: 600; min-width: 11rem; }
 .tags .tag-zh { font-weight: 600; min-width: 7rem; }
 .tags .tag-group { color: var(--ink-3); white-space: nowrap; font-size: 0.8125rem; }
 .tags .tag-why { color: var(--ink-2); line-height: 1.6; }
@@ -332,6 +353,83 @@ table.tags { border-collapse: collapse; width: 100%; min-width: 720px; font-size
 .steps-cell i { display: block; width: 100%; height: 100%; background: var(--accent); }
 .steps-cell.is-beat { box-shadow: inset 0 0 0 1px var(--ink-3); }
 .steps-cap { grid-column: 1 / -1; font-size: 0.75rem; color: var(--ink-3); margin-top: 6px; }
+
+/* 只给读屏的文字 */
+.vh { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+.prompt-copies { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.prompt-mark { background: var(--accent-wash); color: inherit; border-radius: 2px; box-shadow: 0 1.5px 0 var(--accent); }
+.prompt-brief-zh { display: flex; flex-direction: column; gap: 10px; }
+/* 完整描述很长：先露出开头一截，底部渐隐，按钮展开 */
+.prompt-fold { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.prompt-fold.is-folded { max-height: 24rem; overflow: hidden; -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 6rem), transparent); mask-image: linear-gradient(to bottom, #000 calc(100% - 6rem), transparent); }
+.prompt-more { align-self: flex-start; padding: 7px 14px; font-size: 0.875rem; }
+.prompt-brief-zh b { font-weight: 900; color: var(--ink); }
+.prompt-changes { display: flex; flex-direction: column; gap: 6px; }
+.prompt-changes-head { font-size: 0.8125rem; color: var(--ink-3); }
+.prompt-changes ul { display: flex; flex-direction: column; border-top: 1px solid var(--rule); }
+.prompt-changes li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; padding-block: 8px; border-bottom: 1px solid var(--rule); }
+.prompt-change-en { font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "TheOne Accidentals", monospace; font-size: 0.8125rem; font-weight: 600; }
+.prompt-change-zh { font-weight: 600; font-size: 0.875rem; }
+.prompt-change-why { flex-basis: 100%; font-size: 0.8125rem; color: var(--ink-2); line-height: 1.6; }
+.prompt-change-out { flex-basis: 100%; font-size: 0.8125rem; color: var(--ink-3); line-height: 1.6; }
+.prompt-changes-foot { font-size: 0.8125rem; color: var(--ink-3); line-height: 1.6; }
+.prompt-del { font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "TheOne Accidentals", monospace; color: var(--ink-2); text-decoration: line-through; text-decoration-color: var(--ink-3); }
+
+.vocal-hint { flex-basis: 100%; font-size: 0.8125rem; color: var(--ink-3); line-height: 1.6; margin-top: 2px; }
+.tags tr.is-elevate .tag-group { color: var(--accent-ink); font-weight: 600; }
+
+/* 编曲图：行是声部，列是段落；和鼓型图同一套格子。每列有最小宽度，段落再多就在框里左右滑，行名那一列钉在左边 */
+.s2p-arr-fig { min-width: 0; max-width: 52rem; }
+.s2p-arr-fig figcaption, .s2p-melody figcaption { font-size: 0.75rem; color: var(--ink-3); margin-bottom: 4px; }
+/* 滚动框自己当定位容器：格子里只给读屏的 .vh 是绝对定位的，不然会跑到框外把整页撑宽 */
+.s2p-arr, .mel-scroll { position: relative; }
+.scroll-hint { display: none; margin-left: 0.25em; color: var(--ink-2); }
+.is-scrollable > figcaption .scroll-hint { display: inline; }
+table.arr { --lab: 5.6rem; --col: 2.25rem; border-collapse: separate; border-spacing: 3px; width: 100%; table-layout: fixed; min-width: calc(var(--lab) + var(--n, 4) * (var(--col) + 3px) + 6px); }
+.s2p-arr.is-crowded table.arr { --col: 1.25rem; }
+.arr-corner { width: var(--lab); }
+.arr-corner, .arr-label, .arr-group th > span { position: sticky; left: 0; z-index: 1; background: var(--bg); }
+.arr-label { box-shadow: -3px 0 0 var(--bg), 3px 0 0 var(--bg); }
+.arr-group th { text-align: left; font-weight: 700; font-size: 0.6875rem; letter-spacing: 0.06em; color: var(--ink-3); padding: 8px 0 1px; }
+.arr-group th > span { display: inline-block; padding-right: 6px; }
+.arr-energy .arr-group th { padding-top: 2px; }
+.arr-head { font-weight: 400; text-align: left; vertical-align: bottom; padding: 0 0 2px; min-width: 0; }
+.arr-sec { display: block; font-size: 0.75rem; font-weight: 700; color: var(--ink-2); line-height: 1.25; overflow-wrap: anywhere; }
+.arr-head.is-main .arr-sec { color: var(--accent-ink); }
+.arr-time { display: block; font-size: 0.6875rem; color: var(--ink-3); line-height: 1.3; }
+.arr-label { font-size: 0.8125rem; font-weight: 400; color: var(--ink-2); text-align: left; line-height: 1.25; padding-right: 6px; overflow-wrap: anywhere; }
+.arr-cell { padding: 0; }
+.arr-box { display: block; height: 18px; background: var(--track); border-radius: 2px; overflow: hidden; }
+.arr-box i { display: block; width: 100%; height: 100%; background: var(--accent); }
+/* 超过 16 段：宽屏上列名也竖排，时间只留给读屏 */
+.s2p-arr.is-crowded .arr-head { text-align: center; }
+.s2p-arr.is-crowded .arr-sec { width: 1em; margin-inline: auto; font-size: 0.6875rem; line-height: 1.12; word-break: break-all; overflow-wrap: anywhere; }
+.s2p-arr.is-crowded .arr-time { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* 主旋律音域图：每段一根竖条，纵轴是音高。柱子有最小宽度，段落再多就在框里左右滑，纵轴钉在左边 */
+.s2p-melody { min-width: 0; }
+.mel-scroll { overflow-x: auto; max-width: 40rem; }
+.mel {
+  --axis: 2.4rem; --col: 1.75rem; --gap: 6px;
+  display: grid; grid-template-columns: var(--axis) repeat(var(--n, 4), minmax(0, 1fr)); grid-template-rows: 170px auto; gap: 4px var(--gap);
+  padding: 16px 4px 0 0; min-width: calc(var(--axis) + var(--n, 4) * (var(--col) + var(--gap)) + 4px);
+}
+.mel.is-crowded { --col: 1.25rem; }
+.mel.is-crowded .mel-hi:not(.is-key) { display: none; }
+.mel.is-crowded .mel-lab { width: 1em; justify-self: center; line-height: 1.12; word-break: break-all; overflow-wrap: anywhere; }
+.mel-axis { grid-column: 1; grid-row: 1; position: sticky; left: 0; z-index: 4; background: var(--bg); }
+.mel-corner { grid-column: 1; grid-row: 2; position: sticky; left: 0; z-index: 4; background: var(--bg); }
+.mel-axis span { position: absolute; right: 4px; transform: translateY(50%); font-size: 0.6875rem; line-height: 1; color: var(--ink-3); }
+.mel-grid { grid-column: 2 / -1; grid-row: 1; position: relative; z-index: 1; pointer-events: none; }
+.mel-grid i { position: absolute; left: 0; right: 0; height: 1px; margin-bottom: -0.5px; background: var(--surface); }
+.mel-col { grid-row: 1; position: relative; display: block; min-width: 0; background: var(--track); border-radius: 2px; }
+.mel-bar { position: absolute; left: 20%; right: 20%; z-index: 2; background: var(--accent); border-radius: 2px; }
+.mel-med { position: absolute; left: 8%; right: 8%; z-index: 3; height: 2px; margin-bottom: -1px; background: var(--ink); }
+.mel-hi { position: absolute; left: -4px; right: -4px; z-index: 3; padding-bottom: 2px; text-align: center; font-size: 0.6875rem; line-height: 1; color: var(--ink-2); white-space: nowrap; }
+.mel-hi.is-peak { color: var(--ink); font-weight: 700; }
+.mel-none { position: absolute; left: 0; right: 0; top: 50%; transform: translateY(-50%); text-align: center; font-size: 0.75rem; color: var(--ink-3); }
+.mel-lab { grid-row: 2; font-size: 0.6875rem; color: var(--ink-3); text-align: center; line-height: 1.25; overflow-wrap: anywhere; min-width: 0; }
 
 .chord-strips { display: flex; flex-direction: column; gap: 12px; }
 .chord-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
@@ -356,4 +454,16 @@ table.tags { border-collapse: collapse; width: 100%; min-width: 720px; font-size
   .steps-label { font-size: 0.6875rem; white-space: normal; line-height: 1.2; }
   .steps-head { font-size: 0.625rem; }
   .one-fact b { font-size: 1.6rem; }
+  /* 窄屏：行名一列放得下五个字，格子矮一点；段落多时列名竖排，时间只留给读屏 */
+  table.arr { --lab: 4rem; --col: 2rem; border-spacing: 2px; min-width: calc(var(--lab) + var(--n, 4) * (var(--col) + 2px) + 4px); }
+  .s2p-arr.is-dense table.arr { --col: 1.125rem; }
+  .arr-label { font-size: 0.6875rem; padding-right: 4px; box-shadow: -2px 0 0 var(--bg), 2px 0 0 var(--bg); }
+  .arr-box { height: 14px; }
+  .s2p-arr.is-dense .arr-head { text-align: center; }
+  .s2p-arr.is-dense .arr-sec { width: 1em; margin-inline: auto; font-size: 0.6875rem; line-height: 1.12; word-break: break-all; overflow-wrap: anywhere; }
+  .s2p-arr.is-dense .arr-time { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .mel { --axis: 2rem; --col: 2rem; --gap: 3px; grid-template-rows: 150px auto; }
+  .mel.is-dense { --col: 1.125rem; }
+  .mel.is-dense .mel-hi:not(.is-key) { display: none; }
+  .mel.is-dense .mel-lab { width: 1em; justify-self: center; line-height: 1.12; word-break: break-all; overflow-wrap: anywhere; }
 }

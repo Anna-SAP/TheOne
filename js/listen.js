@@ -9,6 +9,11 @@
  *   和声       调音偏差、逐拍和弦、每个段落的和弦进行、换和弦的速度、七和弦色彩
  *   段落       按小节切分、按素材归类、按能量和位置命名
  *   质感与混音 打击乐 / 持续音的能量比、噪声度、高频滚降、分频段声场宽度、倍频程频谱
+ * 节拍、段落、调定下来以后，再把它们交给三个专门的模块接着听，结果并进同一份 d：
+ *   melody.js  主旋律（音域、音程、节奏、颤音滑音、像不像人声）        → d.melody
+ *   timbre.js  配器（乐器家族、贝斯类型、拍手 / 镲片 / 加花 / 滚奏）     → d.instruments
+ *   space.js   空间与时间（混响、回声、底噪、扫频、上升音效、断点、首尾）→ d.space
+ * 每个段落再带一份 arr：这一段里在响的乐器、谁进谁出、旋律音区、各频段电平、进出的过渡。
  *
  * 这里只做测量。怎么解读、写成什么提示词，在 prompt.js。
  * 不依赖 DOM，浏览器和 Node 都能跑。
@@ -17,6 +22,9 @@
   'use strict';
 
   var analysis = (root.TheOne && root.TheOne.analysis) || (typeof require === 'function' ? require('./analysis.js') : null);
+  var melodyMod = (root.TheOne && root.TheOne.melody) || (typeof require === 'function' ? require('./melody.js') : null);
+  var timbreMod = (root.TheOne && root.TheOne.timbre) || (typeof require === 'function' ? require('./timbre.js') : null);
+  var spaceMod = (root.TheOne && root.TheOne.space) || (typeof require === 'function' ? require('./space.js') : null);
 
   var SR = 22050;
   var NOTE = ['C', 'C♯', 'D', 'E♭', 'E', 'F', 'F♯', 'G', 'A♭', 'A', 'B♭', 'B'];
@@ -148,7 +156,7 @@
     }
     var onset = new Float32Array(nFr), kick = new Float32Array(nFr), snare = new Float32Array(nFr), hat = new Float32Array(nFr);
     var pad = new Float32Array(nFr), pow = new Float32Array(nFr), flat = new Float32Array(nFr);
-    var low = new Float32Array(nFr), mid = new Float32Array(nFr), high = new Float32Array(nFr);
+    var low = new Float32Array(nFr), mid = new Float32Array(nFr), high = new Float32Array(nFr), sub = new Float32Array(nFr);
     var hb = new Float32Array(nFr * nH), ltas = new Float64Array(half + 1);
 
     for (var fr = 0; fr < nFr; fr++) {
@@ -174,7 +182,9 @@
       snare[fr] = (sf / (S1 - S0)) * (sPos / (S1 - S0));
       hat[fr] = hf / (T1 - T0);
       pad[fr] = pp; pow[fr] = tot; low[fr] = lo; mid[fr] = md; high[fr] = hi;
-      flat[fr] = psum > 0 ? Math.exp(lsum / (F1 - F0)) / (psum / (F1 - F0)) : 0;
+      sub[fr] = pw[1] + pw[2]; // 60 Hz 以下（46 ms 一帧，比低频那一遍的 371 ms 窗短得多，分得清长音和一下一下的鼓头）
+      // 200 Hz–8 kHz 几乎没有能量（直流、静音）时几何均值只剩 1e-14 的垫底，比值会爆掉：记 0，并且不超过 1
+      flat[fr] = psum > 1e-10 * (F1 - F0) ? Math.min(1, Math.exp(lsum / (F1 - F0)) / (psum / (F1 - F0))) : 0;
       if ((fr & 1023) === 1023) { if (onProgress) onProgress(0.8 * fr / nFr); await tick(); }
     }
 
@@ -217,7 +227,7 @@
     return {
       fps: fps, t0: A_N / 2 / SR, n: nFr,
       onset: onset, kick: kick, snare: snare, hat: hat, pad: pad, pow: pow, flat: flat,
-      low: low, mid: mid, high: high, harmE: harmE, percE: percE,
+      low: low, mid: mid, high: high, sub: sub, harmE: harmE, percE: percE,
       octave: octave, rolloffHz: roll
     };
   }
@@ -426,12 +436,11 @@
       var v0 = Math.max(ac[i0 - 1] || 0, ac[i0], ac[i0 + 1] || 0), v1 = Math.max(ac[i0], ac[i0 + 1] || 0, ac[i0 + 2] || 0);
       return v0 * (1 - f) + v1 * f;
     }
-    var best = null, all = [];
+    function comb(l) { return at(l) + 0.5 * at(2 * l) + 0.25 * at(4 * l) + 0.6 * at(l / 2) + 0.2 * at(l / 3); }
+    var best = null;
     for (var l = lagMin; l <= lagMax; l += 0.25) {
       var T = 60 * fps / l;
-      var comb = at(l) + 0.5 * at(2 * l) + 0.25 * at(4 * l) + 0.6 * at(l / 2) + 0.2 * at(l / 3);
-      var oct = Math.log2(T / 115), sc = comb * Math.exp(-0.5 * (oct / 0.9) * (oct / 0.9));
-      all.push([T, sc]);
+      var oct = Math.log2(T / 115), sc = comb(l) * Math.exp(-0.5 * (oct / 0.9) * (oct / 0.9));
       if (!best || sc > best[1]) best = [T, sc];
     }
     // 在 4 倍周期处细化
@@ -444,21 +453,144 @@
       var y0 = ac[pk - 1], y1 = ac[pk], y2 = ac[pk + 1], den = y0 - 2 * y1 + y2;
       if (den < 0) frac = clamp(0.5 * (y0 - y2) / den, -0.5, 0.5);
     }
-    return { bpm: 60 * fps * m / (pk + frac), score: best[1] };
+    // comb(帧数)：任意一个拍长在这段起音上的梳状分，用来比较“这段自己的速度”和“全曲的速度”谁更贴
+    return { bpm: 60 * fps * m / (pk + frac), score: best[1], comb: comb };
+  }
+
+  /**
+   * 起音密度：几段帧区间 [a, b) 里每秒有几个起音。
+   * 起音包络先去掉 0.4 秒的局部均值、半波整流，每段按自己的 98 分位乘 rel 定门槛（和响度无关），
+   * 局部峰之间至少隔 3 帧（35 ms，十六分音符在 200 BPM 也有 75 ms）。不到 8 秒的区间不算
+   */
+  function onsetDensity(O, fps, ranges, rel) {
+    var n = O.length, w = Math.round(fps * 0.4), pre = new Float64Array(n + 1), count = 0, frames = 0;
+    for (var i = 0; i < n; i++) pre[i + 1] = pre[i] + O[i];
+    ranges.forEach(function (r) {
+      var a = clamp(r[0], 0, n), b = clamp(r[1], 0, n);
+      if (b - a < 8 * fps) return;
+      var e = new Float32Array(b - a);
+      for (var t = a; t < b; t++) {
+        var x = Math.max(0, t - w), y = Math.min(n, t + w + 1);
+        e[t - a] = Math.max(0, O[t] - (pre[y] - pre[x]) / (y - x));
+      }
+      var thr = rel * percentile(e, 0.98);
+      if (!(thr > 0)) return;
+      for (var p = 3; p < e.length - 3; p++) {
+        if (e[p] < thr) continue;
+        var peak = true;
+        for (var q = p - 3; q <= p + 3; q++) if (e[q] > e[p]) { peak = false; break; }
+        if (peak) { count++; p += 2; }
+      }
+      frames += b - a;
+    });
+    return frames ? count / (frames / fps) : 0;
+  }
+  /** 几段帧区间里（有声的帧）瞬态能量占持续音 + 瞬态的比例，和 percShareOf 同一个算法 */
+  function spanPercShare(A, ranges) {
+    var ps = 0, hs = 0, ref = percentile(Array.prototype.slice.call(A.pow), 0.5);
+    ranges.forEach(function (r) {
+      for (var q = clamp(r[0], 0, A.n); q < clamp(r[1], 0, A.n); q++) if (A.pow[q] >= 0.1 * ref) { ps += A.percE[q]; hs += A.harmE[q]; }
+    });
+    return ps / (ps + hs || 1);
+  }
+  /** 一组（可能互相重叠的）[t0, t1] 秒区间并成不重叠的帧区间 */
+  function frameRanges(spans, fps) {
+    var s = spans.map(function (w) { return [Math.round(w.t0 * fps), Math.round(w.t1 * fps)]; }).sort(function (x, y) { return x[0] - y[0]; }), out = [];
+    s.forEach(function (r) {
+      var last = out[out.length - 1];
+      if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1]); else out.push(r.slice());
+    });
+    return out;
+  }
+
+  /**
+   * 速度有没有在中途换：20 秒一窗、10 秒一跳，各估一次速度。
+   * 连着至少两窗自己的速度一致、和全曲差 8% 以上（又不是 2 倍 / 一半的关系），
+   * 而且这几窗的起音用它自己的拍长解释，比用全曲的拍长好一倍以上（拍子是真的变了，不是同一个律动换了种数法），
+   * 就是两段不同的速度。返回 { offFirst, off, match, oct, t0, t1, density }（t0–t1 是和全曲速度不一样的那一段），否则 null。
+   * oct：和全曲速度对得上的那一段，自己选的八度比全曲的高（1）/ 低（−1）/ 一样（0）；deepListen 把网格挪到这个八度上
+   */
+  function tempoChange(O, fps, bpm, onset, A) {
+    var W = Math.round(20 * fps), H = Math.round(10 * fps), Lg = 60 * fps / bpm, win = [];
+    if (O.length < W + 2 * H) return null;
+    for (var a = 0; a + W <= O.length; a += H) {
+      var e = estimateTempo(O.subarray(a, a + W), fps);
+      if (!e) { win.push(null); continue; }
+      var own = e.comb(60 * fps / e.bpm), ratio = e.bpm / bpm;
+      var other = Math.abs(ratio - 1) > 0.08 && Math.abs(ratio - 2) > 0.12 && Math.abs(ratio - 0.5) > 0.03;
+      win.push({ t0: a / fps, t1: (a + W) / fps, bpm: e.bpm, off: other && own >= 0.8 && own >= 2 * e.comb(Lg) });
+    }
+    var best = null;
+    for (var i = 0; i < win.length; i++) {
+      if (!win[i] || !win[i].off) continue;
+      var j = i;
+      while (j + 1 < win.length && win[j + 1] && win[j + 1].off && Math.abs(win[j + 1].bpm / win[i].bpm - 1) < 0.04) j++;
+      if (j > i && (!best || j - i > best.j - best.i)) best = { i: i, j: j };
+      i = j;
+    }
+    if (!best) return null;
+    var run = win.slice(best.i, best.j + 1), other2 = percentile(run.map(function (w) { return w.bpm; }), 0.5);
+    var t0 = run[0].t0, t1 = run[run.length - 1].t1;
+    // 另一段（和全曲速度对得上的那几窗，不和换过速度的那一段重叠）也报它自己数出来的速度，不直接拿全曲的：
+    // 全曲的速度是两段混在一起数的，八度可能跟着另一段走（90 → 140 的歌全曲读成 70，140 那一段就被报成 70）。
+    // 各窗先折到全曲速度的八度上取中位数，再换到多数窗自己选的八度（平票时用全曲的八度）
+    var fold = [], votes = {}, mWin = [];
+    win.forEach(function (w) {
+      if (!w || w.off || (w.t1 > t0 && w.t0 < t1)) return;
+      var oct = Math.round(Math.log2(w.bpm / bpm));
+      if (Math.abs(oct) > 1 || Math.abs(w.bpm / (bpm * Math.pow(2, oct)) - 1) > 0.08) return;
+      fold.push(w.bpm / Math.pow(2, oct));
+      votes[oct] = (votes[oct] || 0) + 1;
+      mWin.push(w);
+    });
+    var bestOct = 0;
+    [-1, 1].forEach(function (o) { if ((votes[o] || 0) > (votes[bestOct] || 0)) bestOct = o; });
+    var match = fold.length ? percentile(fold, 0.5) * Math.pow(2, bestOct) : bpm;
+    // 换过速度的那一段的八度：每一窗的读数用的是同一个梳状打分加 115 BPM 的先验，
+    // 底鼓、军鼓、八分踩镲铺满的段落，梳状分在慢一倍处更高（150 BPM 读成 75），和另一段一比方向就反了（100 → 150 报成 100 → 75）。
+    // 拍子快了，单位时间里的起音就多：两段的起音密度之比是速度之比的一个和八度无关的读数。
+    // 数两种起音取几何平均：跟拍用的（底鼓、军鼓加重，门槛 0.25）数的是鼓点，全频段的（门槛 0.1）连踩镲、和弦一起数，
+    // 单用哪一种都有合成例子偏出 0.4–0.6 个八度（只有鼓时踩镲低于门槛、门控合成贝斯的收尾也算一下），
+    // 两种的几何平均在 26 个合成换速度例子（90 → 140、100 → 150、80 → 120、150 → 100、128 → 96、100 → 75，两套鼓）里都在实际比值的 0.3 个八度以内。
+    // 在 {一半, 原读数, 两倍}（50–210 BPM）里挑和这个比值最贴的；比原读数贴近不到 0.2 个八度就不改，留给先验
+    var whole = [[0, Math.round(t0 * fps)], [Math.round(t1 * fps), O.length]], rOff = frameRanges([{ t0: t0, t1: t1 }], fps), rMatch = mWin.length ? frameRanges(mWin, fps) : whole;
+    var dOff = Math.sqrt(onsetDensity(O, fps, rOff, 0.25) * onsetDensity(onset, fps, rOff, 0.1));
+    var dMatch = Math.sqrt(onsetDensity(O, fps, rMatch, 0.25) * onsetDensity(onset, fps, rMatch, 0.1));
+    if (dOff > 0 && dMatch > 0) {
+      var lr = Math.log2(dOff / dMatch), errOf = function (x) { return Math.abs(Math.log2(x / match) - lr); }, e0 = errOf(other2), pick = other2;
+      [other2 / 2, other2 * 2].forEach(function (x) { if (x >= 50 && x <= 210 && errOf(x) < e0 - 0.2 && errOf(x) < errOf(pick)) pick = x; });
+      other2 = pick;
+    }
+    // 交叉节奏不是换速度：两段速度之比（折到一个八度里）正好是 3:2 或 4:3（差不到 1.5%），
+    // 而换过速度的那一段没有自己的鼓（瞬态能量占比不到另一段的一半），这一段读到的“速度”只是持续音乐器的附点音型：
+    // 130 BPM 的电子流行，没有鼓的前奏里一组附点四分（每 3 个八分一下）的合成器，窗口读成 86.7（= 130 × 2/3），
+    // 鼓一进来就回到 130，跟拍的局部速度全曲都在 128–130 之间。真的按 3:2 换速度（100 → 150）两段都有鼓，照样报
+    if (A) {
+      var q = other2 / match;
+      while (q >= 2) q /= 2;
+      while (q < 1) q *= 2;
+      var simple = Math.abs(q / 1.5 - 1) < 0.015 || Math.abs(q / (4 / 3) - 1) < 0.015;
+      if (simple && spanPercShare(A, rOff) < 0.5 * spanPercShare(A, rMatch)) return null;
+    }
+    // bpms 在 deepListen 里定（判完半速再写）：offFirst 说换过速度的那一段在前还是在后
+    return { offFirst: best.i === 0, off: other2, match: match, oct: bestOct, t0: t0, t1: t1, density: [dOff, dMatch] };
   }
 
   /** 同一个速度的拍点网格可能整体错了半拍（跟到了反拍的开镲上）：看底鼓更多落在拍上还是拍中间 */
   function halfBeatCheck(beats, A) {
-    var on = 0, mid = 0, sOn = 0, sMid = 0, n = 0;
+    var on = 0, mid = 0, sOn = 0, sMid = 0, sEven = 0, sOdd = 0, n = 0;
     for (var i = 1; i + 1 < beats.length; i++) {
-      var m = (beats[i] + beats[i + 1]) / 2;
+      var m = (beats[i] + beats[i + 1]) / 2, so = maxNear(A.snare, A, beats[i], 1);
       on += maxNear(A.kick, A, beats[i], 1); mid += maxNear(A.kick, A, m, 1);
-      sOn += maxNear(A.snare, A, beats[i], 1); sMid += maxNear(A.snare, A, m, 1);
+      sOn += so; sMid += maxNear(A.snare, A, m, 1);
+      if (i & 1) sOdd += so; else sEven += so;
       n++;
     }
     if (!n) return false;
-    // 底鼓明显落在“拍中间”，并且军鼓也不反对，才整体挪半拍
-    return mid > 1.35 * on && sMid >= 0.8 * sOn;
+    // 底鼓明显落在“拍中间”，并且军鼓也不反对，才整体挪半拍。
+    // 军鼓落在网格的 2、4 拍上（隔拍一强一弱）才算反对；每拍都一样响的是反拍开镲漏进军鼓频段
+    var backbeatOnGrid = Math.max(sEven, sOdd) >= 1.6 * Math.min(sEven, sOdd);
+    return mid > 1.35 * on && (sMid >= 0.8 * sOn || !backbeatOnGrid);
   }
 
   /** 速度稳不稳：每 16 拍算一次局部速度，看它们的离散程度（MAD，抗个别跟错的拍） */
@@ -532,16 +664,20 @@
     }
     var zC = zscore(novelty(tc)), zB = zscore(novelty(bc)), zK = zscore(K), zS = zscore(S);
     var acc = zC.map(function (v, j) { return v + zB[j] + 0.5 * zK[j]; });
-    function corrAt(lag) {
-      var n = acc.length - lag;
+    function corrAt(lag, x) {
+      x = x || acc;
+      var n = x.length - lag;
       if (n < 8) return 0;
-      var a = acc.slice(0, n), b = acc.slice(lag);
+      var a = x.slice(0, n), b = x.slice(lag);
       var ma = mean(a), mb = mean(b), num = 0, da = 0, db2 = 0;
       for (var j = 0; j < n; j++) { num += (a[j] - ma) * (b[j] - mb); da += (a[j] - ma) * (a[j] - ma); db2 += (b[j] - mb) * (b[j] - mb); }
       return da && db2 ? num / Math.sqrt(da * db2) : 0;
     }
     var r3 = corrAt(3), r4 = corrAt(4), r6 = corrAt(6), r8 = corrAt(8);
-    var meter = r3 > 0.12 && (r3 + r6) > (r4 + r8) + 0.15 ? 3 : 4;
+    // 鼓自己说是 4 拍（军鼓或底鼓明显按 2、4 拍的周期走）就不判 3 拍：
+    // 没有和声的长鼓循环里，色度新颖度只是帧量化的噪声，曲子越长它在 3 拍处的相关越会稳定在一个假的正值上
+    var drums4 = Math.max(corrAt(4, zS) - corrAt(3, zS), corrAt(4, zK) - corrAt(3, zK)) > 0.2;
+    var meter = r3 > 0.12 && (r3 + r6) > (r4 + r8) + 0.15 && !drums4 ? 3 : 4;
     var best = { phase: 0, score: -Infinity }, scores = [];
     for (var ph = 0; ph < meter; ph++) {
       var on = [], off = [], sOn = [], sOff = [];
@@ -563,20 +699,26 @@
 
   // ---------- 鼓型 ----------
 
-  /** 一小节里 4×拍数 个十六分位置的时间 */
-  function gridTimes(beats, i0, meter) {
+  /**
+   * 一小节里 4×拍数 个十六分位置的时间。
+   * sw：量出来的摇摆。八分摇摆把 & 拖到 ratio 处（e、a 跟着落在两边的正中）；十六分摇摆把每半拍里的 e、a 往后拖
+   */
+  function gridTimes(beats, i0, meter, sw) {
+    var pos = [0, 0.25, 0.5, 0.75];
+    if (sw && sw.level === 16) pos = [0, sw.ratio / 2, 0.5, 0.5 + sw.ratio / 2];
+    else if (sw) pos = [0, sw.ratio / 2, sw.ratio, sw.ratio + (1 - sw.ratio) / 2];
     var out = [];
     for (var j = 0; j < meter; j++) {
       var a = beats[i0 + j], b = beats[i0 + j + 1];
-      for (var q = 0; q < 4; q++) out.push(a + (b - a) * q / 4);
+      for (var q = 0; q < 4; q++) out.push(a + (b - a) * pos[q]);
     }
     return out;
   }
 
-  function drumGrid(bars, beats, meter, A) {
+  function drumGrid(bars, beats, meter, A, sw) {
     var steps = meter * 4, raw = { kick: [], snare: [], hat: [] };
     bars.forEach(function (bar) {
-      var ts = gridTimes(beats, bar.i0, meter);
+      var ts = gridTimes(beats, bar.i0, meter, sw);
       ['kick', 'snare', 'hat'].forEach(function (k) { raw[k].push(ts.map(function (t) { return maxNear(A[k], A, t, 2); })); });
     });
     // 每一路按它自己的 95 分位归一，让三路可以放在一张图上比
@@ -591,6 +733,42 @@
     var act = bars.map(function (_, i) { return (mean(raw.kick[i]) + mean(raw.snare[i]) + mean(raw.hat[i])) / 3; });
     var ref = percentile(act, 0.8) || 1;
     return { steps: steps, rows: raw, activity: act.map(function (a) { return a / ref; }) };
+  }
+
+  /** 有声帧里打击乐（瞬态）能量占持续音 + 瞬态的比例 */
+  function percShareOf(A) {
+    var ps = 0, hs = 0, ref = percentile(Array.prototype.slice.call(A.pow), 0.5);
+    for (var q = 0; q < A.n; q++) if (A.pow[q] >= 0.1 * ref) { ps += A.percE[q]; hs += A.harmE[q]; }
+    return ps / (ps + hs || 1);
+  }
+
+  /**
+   * 有没有鼓组：镲片、军鼓、拍手都是宽带噪声，6 kHz 以上一定有起音。
+   * 踩镲这一路最响的那 1% 帧还不到全频段起音 95 分位的三成（真实的鼓 0.9–2.5，独奏钢琴 0.12 以下），就是没有鼓组：
+   * 底鼓、军鼓那两路里的起音只是琴、贝斯的音头，按各自的 95 分位一归一就会冒充成鼓型。
+   * 例外：只有底鼓、或者高频被切掉（电话音质、重度低通）时 6 kHz 以上本来就没东西，
+   * 这时看瞬态能量占比——到 0.4 以上只能是鼓（独奏钢琴、琶音 0.08–0.13，钢琴柱式和弦 0.36）。
+   * 返回 'yes' / 'weak' / 'no'。'weak'：踩镲那一路还剩起音 95 分位的一到三成、瞬态占比 0.25 以上——
+   * 高频被滚降掉一截的真鼓（lo-fi 的 3–5 kHz 低通：低通过的 lo-fi 0.13–0.25 / 0.38、R&B 0.14 / 0.25）是这样，
+   * 但扫弦、拨弦的原声吉他也是这样（语料里的原声吉他 0.26 / 0.27），这两个读数分不开它们，
+   * 所以 'weak' 还要鼓型图上读出一个标准的鼓型才算（见 kitPattern）。独奏钢琴（0.12 / 0.11）、琶音连 'weak' 都到不了。
+   * 高频整个没了（8 kHz 那个倍频程比最响的倍频程低 35 dB 以上）时，踩镲那一路是空的，不能拿它当“没有镲”的证据：
+   * 24 dB/倍频程的 3 kHz 低通把语料里所有带鼓的歌的这一读数压到 0.01–0.14（全频段的带鼓歌这里是 −9 到 −28 dB，
+   * 低通后 −39 到 −59 dB），这时只看瞬态占比到没到 0.25，再交给 kitPattern
+   */
+  function hasKit(A, onsetRef, percShare) {
+    var hat = percentile(A.hat, 0.99);
+    if (hat >= 0.3 * onsetRef || percShare >= 0.4) return 'yes';
+    var dark = A.octave[A.octave.length - 1] - Math.max.apply(null, A.octave) <= -35;
+    return (hat >= 0.1 * onsetRef || dark) && percShare >= 0.25 ? 'weak' : 'no';
+  }
+  /**
+   * 证据弱时：鼓型得是一眼能认出的鼓——2、4 拍军鼓、半速（军鼓只在第 3 拍）、dembow。
+   * 不认四踩：每拍一下的下扫弦在低频那一路就是四个一样响的起音（合成扫弦低通后读成四踩）。
+   * 语料里的原声吉他重音落在 1、3 拍、八分铺满，这几样都读不出
+   */
+  function kitPattern(p) {
+    return !!p && (p.backbeat || p.halfTime || p.dembow);
   }
 
   /** 若干小节的平均鼓型，以及从中读出的特征 */
@@ -617,7 +795,8 @@
     }
     var kq = quarters.map(function (i) { return k[i]; });
     var kickQ = mean(kq), kickMinQ = Math.min.apply(null, kq), kickOff = at(k, offs);
-    var fourOnFloor = beatsN === 4 && kickMinQ >= 0.45 && kickMinQ >= 0.55 * Math.max.apply(null, kq) && kickQ >= 1.8 * kickOff;
+    // 拍头的底鼓要匀：和中位数比，不和最响的一拍比（贝斯每小节换音时，第 1 拍的低频起音会叠到底鼓上）
+    var fourOnFloor = beatsN === 4 && kickMinQ >= 0.45 && kickMinQ >= 0.55 * percentile(kq, 0.5) && kickQ >= 1.8 * kickOff;
     var backbeat = false, halfTime = false, sBack = 0, sDown = 0;
     if (beatsN === 4) {
       sBack = at(s, [4, 12]); sDown = at(s, [0, 8]);
@@ -627,9 +806,9 @@
     // 军鼓的噪声会漏进踩镲的频段：算踩镲的细分时，避开军鼓打着的那几个位置
     var snareAt = {};
     for (var sx = 0; sx < steps; sx++) if (s[sx] >= 0.5 && s[sx] >= 1.6 * mean(s)) snareAt[sx] = true;
-    var qClean = quarters.filter(function (i) { return !snareAt[i]; });
-    var h8on = at(h, qClean.length ? qClean : quarters), h8off = at(h, eighthsOff.filter(function (i) { return !snareAt[i]; })),
-        h16 = at(h, sixteenths.filter(function (i) { return !snareAt[i]; })), h8 = (h8on + h8off) / 2;
+    // 全被“军鼓”占掉时（反拍开镲的噪声把军鼓频段也填满了），就不避了
+    function clean(idx) { var c = idx.filter(function (i) { return !snareAt[i]; }); return c.length ? c : idx; }
+    var h8on = at(h, clean(quarters)), h8off = at(h, clean(eighthsOff)), h16 = at(h, clean(sixteenths)), h8 = (h8on + h8off) / 2;
     var hatLevel = Math.max(h8on, h8off, h16);
     var hatDiv = hatLevel < 0.25 ? 0 : h16 >= 0.6 * h8 ? 16 : h8off >= 0.45 * hatLevel ? 8 : 4;
     var offbeatHats = hatLevel >= 0.25 && h8off >= 1.5 * h8on && h8off >= 1.3 * h16;
@@ -705,7 +884,11 @@
 
   // ---------- 侧链泵感 ----------
 
-  /** 中频（300 Hz–3 kHz）能量在一拍里的形状：拍头之后先凹下去、拍尾再回来，就是被底鼓压的 */
+  /**
+   * 持续音（铺底 / 和弦，200 Hz–10.5 kHz 里去掉瞬态的那部分）在一拍里的形状：
+   * 拍头之后马上凹下去、拍尾再回来，就是被底鼓压的。
+   * 只看持续音：军鼓、踩镲、沙锤落在拍子后半，会把“拍尾”抬高，冒充出一个凹陷来
+   */
   function pumpOf(beats, kickBeat, A) {
     var B = 24, prof = new Float64Array(B), cnt = new Float64Array(B), used = 0;
     for (var i = 0; i + 1 < beats.length; i++) {
@@ -713,16 +896,23 @@
       var ta = beats[i], tb = beats[i + 1], fa = Math.ceil(frameOf(A, ta)), fb = Math.ceil(frameOf(A, tb));
       for (var f = Math.max(0, fa); f < Math.min(A.n, fb); f++) {
         var pos = ((f / A.fps + A.t0) - ta) / (tb - ta), bin = clamp(Math.floor(pos * B), 0, B - 1);
-        prof[bin] += db(A.pad[f]); cnt[bin]++;
+        prof[bin] += db(A.harmE[f]); cnt[bin]++;
       }
       used++;
     }
     if (used < 16) return null;
-    var pr = [];
-    for (var b = 0; b < B; b++) pr.push(cnt[b] ? prof[b] / cnt[b] : 0);
+    var raw = [];
+    for (var b = 0; b < B; b++) raw.push(cnt[b] ? prof[b] / cnt[b] : 0);
+    // 1-2-1 平滑（一拍首尾相接），免得单个格子的抖动被“取最小值”放大成凹陷
+    var pr = raw.map(function (_, j) { return (raw[mod(j - 1, B)] + 2 * raw[j] + raw[(j + 1) % B]) / 4; });
     var early = Math.min.apply(null, pr.slice(1, Math.round(0.4 * B))), late = mean(pr.slice(Math.round(0.6 * B), Math.round(0.95 * B)));
-    var dip = pr.indexOf(early);
-    return { db: late - early, dipAt: dip / B, profile: pr.map(function (v) { return Math.round((v - Math.max.apply(null, pr)) * 10) / 10; }) };
+    var dip = pr.indexOf(early), top = Math.max.apply(null, pr);
+    var out = { db: late - early, dipAt: dip / B, profile: pr.map(function (v) { return Math.round((v - top) * 10) / 10; }) };
+    // 侧链的形状：拍头之后很快压到最低（前 30% 拍以内），到半拍之前已经回来一截，再一路回到拍尾。
+    // 前半拍一直平着、到后半拍才被别的鼓点抬起来（dembow 的军鼓、摇摆的踩镲、反拍的和弦），不是泵感
+    var rec = late > early ? (mean(pr.slice(Math.round(0.33 * B), Math.round(0.45 * B))) - early) / (late - early) : 0;
+    if (dip / B > 0.3 || late <= early || rec < 0.3) out.db = 0;
+    return out;
   }
 
   // ---------- 和弦 ----------
@@ -737,10 +927,25 @@
 
   function chordName(c) { return c < 0 ? 'N' : CHORDS[c].name; }
 
+  /** 色度有多“平”：和十二个半音一样响的向量的余弦。白噪声 ≈ 0.98，三和弦 ≈ 0.5，真实歌曲多在 0.55–0.9 */
+  function flatCos(t) {
+    var s = 0, n2 = 0;
+    for (var q = 0; q < 12; q++) { s += t[q]; n2 += t[q] * t[q]; }
+    return n2 > 0 ? s / Math.sqrt(12 * n2) : 1;
+  }
+  /** 哪些拍的色度平得没有音高可言：本身几乎全平，或者整首都偏平（噪声、只有鼓）时稍平一点也算 */
+  function flatBeats(tc, n) {
+    var fl = [];
+    for (var i = 0; i < n; i++) fl.push(flatCos(tc[i]));
+    var trackFlat = percentile(fl, 0.5) >= 0.93;
+    return fl.map(function (v) { return v >= 0.97 || (trackFlat && v >= 0.9); });
+  }
+
   /** 逐拍认和弦：上方色度对三和弦模板的余弦 + 低音落在根音上的加分，再用 Viterbi 压掉一拍一换的抖动 */
   function recognizeChords(beats, tc, bc, tonalE) {
     var nb = beats.length - 1, NS = CHORDS.length + 1, N_ID = CHORDS.length;
     var eRef = percentile(tonalE.filter(function (e) { return e > 0; }), 0.6) || 1;
+    var flat = flatBeats(tc, nb);
     var emit = [];
     for (var i = 0; i < nb; i++) {
       var row = new Float64Array(NS), t = tc[i], b = bc[i], bmax = Math.max.apply(null, b) || 1;
@@ -748,8 +953,8 @@
         var ch = CHORDS[c];
         row[c] = cos(t, ch.tpl) + 0.35 * (b[ch.root] / bmax) + 0.1 * (b[(ch.root + 7) % 12] / bmax);
       }
-      // 几乎没有音高能量的拍记作“无和弦”
-      row[N_ID] = tonalE[i] < 0.15 * eRef ? 2 : 0.45;
+      // 几乎没有音高能量、或者色度平得像噪声的拍记作“无和弦”
+      row[N_ID] = tonalE[i] < 0.15 * eRef || flat[i] ? 2 : 0.45;
       emit.push(row);
     }
     var CHANGE = 0.22, score = new Float64Array(NS), back = [], next = new Float64Array(NS);
@@ -777,24 +982,75 @@
     });
   }
 
-  /** 七和弦色彩：认出的和弦上，七音（大七 / 小七）有多响 */
+  /**
+   * 七和弦色彩：认出的和弦上，七音（大七 / 小七）有多响。
+   * 七音要比和弦外的其余七个音明显高出一截才算：平的色度（噪声、鼓）上七音和别的音一样响，不是颜色。
+   * 平得像噪声的拍算进分母（那里没有七音），所以几乎只有鼓的歌不会因为剩下零星几拍就显得“全是七和弦”
+   */
   function seventhColor(seq, tc) {
-    var hit = 0, tot = 0;
+    var hit = 0, tot = 0, flat = flatBeats(tc, seq.length);
     seq.forEach(function (c, i) {
-      if (c < 0) return;
+      if (flat[i]) { tot++; return; }
+      if (c < 0 || flatCos(tc[i]) >= 0.9) return;
       var ch = CHORDS[c], t = tc[i], tones = QUAL[ch.q].map(function (iv) { return t[(ch.root + iv) % 12]; });
-      var base = mean(tones), s7 = Math.max(t[(ch.root + 10) % 12], t[(ch.root + 11) % 12]);
+      var base = mean(tones), s7 = Math.max(t[(ch.root + 10) % 12], t[(ch.root + 11) % 12]), rest = 0;
+      for (var q = 0; q < 12; q++) {
+        var iv = mod(q - ch.root, 12);
+        if (QUAL[ch.q].indexOf(iv) < 0 && iv !== 10 && iv !== 11) rest += t[q];
+      }
       tot++;
-      if (base > 0 && s7 >= 0.7 * base) hit++;
+      if (base > 0 && s7 >= 0.7 * base && s7 >= 1.5 * rest / 7) hit++;
     });
     return tot ? hit / tot : 0;
+  }
+
+  // ---------- 转调 ----------
+
+  var SCALE = { major: [0, 2, 4, 5, 7, 9, 11], minor: [0, 2, 3, 5, 7, 8, 10] };
+  /** 调的自然音阶（关系大小调是同一套） */
+  function scaleSet(k) { return SCALE[k.mode].map(function (iv) { return (iv + k.tonic) % 12; }).sort(function (a, b) { return a - b; }).join(); }
+  /** 音高能量有多少落在这个调的自然音阶里 */
+  function inScale(c, k) {
+    var s = 0, t = 0, sc = SCALE[k.mode];
+    for (var i = 0; i < 12; i++) { t += c[i]; if (sc.indexOf(mod(i - k.tonic, 12)) >= 0) s += c[i]; }
+    return t > 0 ? s / t : 0;
+  }
+  function sum12(rows, a, b) {
+    var out = new Float64Array(12);
+    for (var i = a; i < b; i++) for (var k = 0; k < 12; k++) out[k] += rows[i][k];
+    return out;
+  }
+
+  /**
+   * 转调点（小节号）：左右各 8 小节（靠近首尾时少一点，至少 4 小节）各做一次 K-S，
+   * 两边的调都清楚（≥ 0.6）、不是同一套音阶（关系大小调不算转调），
+   * 而且两边各自用自己的调解释音高能量，都比用对方的调多出 25% 以上。前后 8 小节里只留最强的一处
+   */
+  function modulationCuts(barTc) {
+    var nb = barTc.length, m = new Float64Array(nb + 1), cuts = [];
+    for (var t = 4; t <= nb - 4; t++) {
+      var W = Math.min(8, t, nb - t), L = sum12(barTc, t - W, t), R = sum12(barTc, t, t + W);
+      var kL = analysis._internals.detectKey(L), kR = analysis._internals.detectKey(R);
+      if (kL.clarity < 0.6 || kR.clarity < 0.6 || scaleSet(kL) === scaleSet(kR)) continue;
+      m[t] = Math.min(inScale(R, kR) - inScale(R, kL), inScale(L, kL) - inScale(L, kR));
+    }
+    for (var u = 4; u <= nb - 4; u++) {
+      if (m[u] < 0.25) continue;
+      var peak = true;
+      for (var v = Math.max(4, u - 8); v <= Math.min(nb - 4, u + 8); v++) if (m[v] > m[u] || (m[v] === m[u] && v < u)) { peak = false; break; }
+      if (peak) cuts.push(u);
+    }
+    return cuts;
   }
 
   // ---------- 段落 ----------
 
   var MIN_NOVELTY = 0.2;
 
-  function segment(barF, hookBars) {
+  /**
+   * @param forced 必须切开的小节号（转调处），不靠新颖度，也不和相邻段落并回去
+   */
+  function segment(barF, hookBars, forced) {
     var nb = barF.length;
     var S = [];
     for (var i = 0; i < nb; i++) S.push(new Float64Array(nb));
@@ -844,6 +1100,14 @@
       for (var u = Math.max(2, t3 - 2); u <= Math.min(nb - 2, t3 + 2); u++) if (score[u] > score[t3] || (score[u] === score[t3] && u < t3)) { isPeak = false; break; }
       if (isPeak && score[t3] > thr) cuts.push(t3);
     }
+    // 转调：音高集合整体换了，哪怕和弦、鼓、响度的新颖度都不显著，也是段落交界（附近一小节内已经有边界就用原来的）
+    var hard = {};
+    (forced || []).forEach(function (fc) {
+      var near = cuts.filter(function (c) { return Math.abs(c - fc) <= 1; })[0];
+      if (near == null) { cuts.push(fc); near = fc; }
+      hard[near] = true;
+    });
+    cuts.sort(function (a, b) { return a - b; });
     cuts.push(nb);
     var segs = [];
     for (var z = 0; z + 1 < cuts.length; z++) segs.push({ b0: cuts[z], b1: cuts[z + 1] });
@@ -882,9 +1146,9 @@
     });
     // 相邻两段是同一段素材（比如副歌后半句换了和弦被切开），并回一段
     for (var m2 = segs.length - 1; m2 > 0; m2--) {
-      if (segs[m2].letter === segs[m2 - 1].letter) { segs[m2 - 1].b1 = segs[m2].b1; segs.splice(m2, 1); }
+      if (segs[m2].letter === segs[m2 - 1].letter && !hard[segs[m2].b0]) { segs[m2 - 1].b1 = segs[m2].b1; segs.splice(m2, 1); }
     }
-    return { segs: segs, S: S, novelty: Array.prototype.slice.call(score), tau: tau };
+    return { segs: segs, S: S, novelty: Array.prototype.slice.call(score), tau: tau, hard: Object.keys(hard).map(Number).sort(function (a, b) { return a - b; }) };
   }
 
   /**
@@ -985,7 +1249,56 @@
     return { loop: false };
   }
 
+  // ---------- 每段的编曲：谁在响、谁进谁出、旋律音区、电平、过渡 ----------
+
+  /**
+   * 把三个模块的逐段结果对齐到段落上。
+   * layers：这一段里至少一半小节活跃（逐小节活跃度 ≥ 0.5）的乐器家族；只看 timbre 已经报出来的（置信度 ≥ 0.45）。
+   * act：每个报出来的家族在这一段里活跃小节的占比（0–1，画编曲图用）。
+   * enter / exit：和上一段比新进来 / 退出去的家族（第一段没有上一段，两个都是空的）。
+   * lead：这一段的主旋律音区（没有主旋律时 null；这一段几乎没有旋律时 lo / hi / median 是 null）。
+   * 电平、宽度、明暗、起音密度、扫频、上升音效、断点来自 space；镲片进、加花出来自 timbre
+   */
+  function arrangement(sections, nBars, mel, tim, spc) {
+    var layers = tim && tim.layers ? tim.layers : [], perBar = tim && tim.perBar ? tim.perBar : {};
+    var mSecs = mel && mel.present && Array.isArray(mel.sections) ? mel.sections : null;
+    var pSecs = tim && tim.perc && Array.isArray(tim.perc.perSection) ? tim.perc.perSection : [];
+    var sSecs = spc && Array.isArray(spc.perSection) ? spc.perSection : [];
+    var prev = [];
+    return sections.map(function (s, i) {
+      var act = {}, on = [];
+      layers.forEach(function (L) {
+        var row = perBar[L.id];
+        if (!row || row.length !== nBars) return;
+        var n = 0, hit = 0;
+        for (var b = s.b0; b < s.b1 && b < row.length; b++) { n++; if (row[b] >= 0.5) hit++; }
+        act[L.id] = n ? r2(hit / n) : 0;
+        if (n && hit / n >= 0.5) on.push(L.id);
+      });
+      var ms = mSecs && mSecs[i], ps = pSecs[i] || {}, ss = sSecs[i] || {};
+      var lv = ss.levels || {};
+      var out = {
+        layers: on, act: act,
+        enter: i ? on.filter(function (id) { return prev.indexOf(id) < 0; }) : [],
+        exit: i ? prev.filter(function (id) { return on.indexOf(id) < 0; }) : [],
+        lead: ms ? { voiced: ms.voiced, lo: ms.lo, hi: ms.hi, median: ms.median, density: ms.density } : null,
+        levels: { sub: numOr(lv.sub), low: numOr(lv.low), harm: numOr(lv.harm), perc: numOr(lv.perc), high: numOr(lv.high) },
+        level: numOr(ss.level), width: numOr(ss.width), bright: numOr(ss.bright), density: numOr(ss.density),
+        crashIn: !!ps.crashIn, fillOut: !!ps.fillOut,
+        riserOut: !!ss.riserOut, gapOut: numOr(ss.gapOut) || 0, sweep: ss.sweep || null
+      };
+      prev = on;
+      return out;
+    });
+  }
+  function numOr(x) { return typeof x === 'number' && isFinite(x) ? x : null; }
+
   // ---------- 主流程 ----------
+
+  // deepListen 的进度分段，按各步的耗时分（Node 里 5 分钟的歌：总览 20%、三遍细听 42%、拍子段落 2%、旋律 14%、配器 13%、空间 9%）：
+  // 0–P_ONE The One 的总览（响度、速度、调）| –P_C 三遍细听（瞬态、色度、低频）| –P_GRID 拍子、和弦、段落 |
+  // –P_MEL 主旋律 | –P_TIM 配器 | –1 空间
+  var P_ONE = 0.2, P_A = 0.42, P_B = 0.51, P_C = 0.62, P_GRID = 0.64, P_MEL = 0.78, P_TIM = 0.91;
 
   /**
    * @param {{channels: Float32Array[], sampleRate: number}} input
@@ -993,16 +1306,19 @@
    * @returns {Promise<{f: object, d: object}>} f：analysis.js 的测量（The One 用的同一套），d：细听的结果
    */
   async function deepListen(input, onProgress, opts) {
-    var prog = function (a, b) { return function (x) { if (onProgress) onProgress(a + (b - a) * x); }; };
-    var f = await analysis.analyzeTrack(input, prog(0, 0.5), { keep: true });
+    // 进度按各步大致的耗时分（Node 里 5 分钟的歌）。只增不减：子模块内部的进度偶尔回头，这里截住
+    var shown = 0;
+    var report = function (p) { if (onProgress && p > shown) { shown = Math.min(1, p); onProgress(shown); } };
+    var prog = function (a, b) { return function (x) { report(a + (b - a) * clamp(x, 0, 1)); }; };
+    var f = await analysis.analyzeTrack(input, prog(0, P_ONE), { keep: true });
     var raw = f.raw;
     delete f.raw;
     var duration = f.duration, mono = raw.mono;
-    var A = await passTransient(mono, prog(0.5, 0.78));
-    var B = await passChroma(mono, prog(0.78, 0.88));
-    var C = await passBass(mono, B.tuning, prog(0.88, 0.94));
+    var A = await passTransient(mono, prog(P_ONE, P_A));
+    var B = await passChroma(mono, prog(P_A, P_B));
+    var C = await passBass(mono, B.tuning, prog(P_B, P_C));
     var width = widthByBand(raw.chans);
-    if (onProgress) onProgress(0.95);
+    report(P_C);
     await tick();
 
     function lufsAt(ta, tb) {
@@ -1014,7 +1330,9 @@
     // 和 The One 测的差不到 3%，就沿用 The One 的数，两个模块报同一个速度；差得多（常见的是 2/3、3/2），用这里的
     var O = beatOnset(A);
     var est = estimateTempo(O, A.fps);
-    var hasTempo = !!est && f.pulse >= 0.08;
+    // 起音包络要有起伏：噪声的起音包络是平的（95 分位只比中位数高一成多），哪怕自相关凑出一点周期也不算有拍子
+    var onsetRef = percentile(A.onset, 0.95), onsetPeak = onsetRef / (percentile(A.onset, 0.5) || 1e-12), percShare = percShareOf(A);
+    var hasTempo = !!est && f.pulse >= 0.08 && onsetPeak >= 1.5;
     var bpm = 120, tempoSource = 'none';
     if (hasTempo) {
       var ratio = est.bpm / (f.bpm || est.bpm);
@@ -1022,6 +1340,11 @@
       else if (f.bpm > 0 && (Math.abs(ratio - 2) < 0.06 || Math.abs(ratio - 0.5) < 0.015)) { bpm = f.bpm; tempoSource = 'same'; }
       else { bpm = est.bpm; tempoSource = 'listen'; }
     }
+    // 中途换速度（90 → 140 这种）：一个拍长的跟拍会把另一段硬套在错的网格上，局部速度也看不出漂。分窗再看一遍。
+    // 全曲的速度是两段混着数的，八度可能和两段都不一样（80 → 120 的歌全曲读成 160）：
+    // 网格挪到和它对得上的那一段自己选的八度上再跟拍，报出来的速度、鼓型图和段落的网格才是同一个数
+    var change = hasTempo ? tempoChange(O, A.fps, bpm, A.onset, A) : null;
+    if (change && change.oct) bpm *= Math.pow(2, change.oct);
     var tr = trackBeats(O, A.fps, A.t0, bpm, duration);
     var beats = tr.beats;
     var shifted = hasTempo && halfBeatCheck(beats, A);
@@ -1033,13 +1356,17 @@
     // 半速律动：军鼓每小节只在第 3 拍打一下、踩镲不比八分音符密，在 115 BPM 以上时，
     // 按习惯记成一半的速度（lo-fi、R&B、慢歌都这么记：72 BPM 的 2、4 拍军鼓，而不是 144 BPM 的半速）
     var gridBpm = bpm, halved = false;
+    // 换过速度的那一段要赶在判半速之前排除：它套在错的网格上读出来的鼓型（满格的底鼓）不能拿来判半速
+    function offGridBar(t0, t1) { return !!change && t0 >= change.t0 && t1 <= change.t1; }
     if (hasTempo && bpm >= 115) {
       var pre = findDownbeat(beats, A, B, C);
       if (pre.meter === 4) {
         var preBars = [];
         for (var pi = pre.phase; pi + 4 < beats.length; pi += 4) preBars.push({ i0: pi, t0: beats[pi], t1: beats[pi + 4] });
         var G0 = drumGrid(preBars, beats, 4, A), act0 = [];
-        G0.activity.forEach(function (a, i) { if (a >= 0.35) act0.push(i); });
+        G0.activity.forEach(function (a, i) { if (a >= 0.35 && !offGridBar(preBars[i].t0, preBars[i].t1)) act0.push(i); });
+        // 这里不看 hasKit：判半速只要求军鼓位置的规律（第 3 拍一下、踩镲不密），
+        // 高频被切掉的鼓过不了 hasKit，却照样该记成半速（lo-fi 低通后 144 → 72）
         var p0 = act0.length >= 8 ? patternOf(G0, act0) : null;
         if (p0 && p0.halfTime && (p0.hatDiv === 4 || p0.hatDiv === 8) && bpm / 2 >= 55) {
           beats = beats.filter(function (_, i) { return mod(i - pre.phase, 2) === 0; });
@@ -1049,6 +1376,12 @@
     }
     var strength = beats.map(function (t) { return maxNear(tr.ls, A, t, 1); });
     var drift = tempoDrift(beats, strength);
+    if (change) {
+      // 半速是在和全曲速度对得上的那一段上判的（换过速度的小节不进 act0），所以只改那一段：记成判完半速的速度；
+      // 换过速度的那一段报它自己的读数，不跟着减半。网格已经在这一段的八度上：和网格差不到 3% 就报网格的数，两处写的是同一个速度
+      var r1c = function (x) { return Math.round(x * 10) / 10; }, mv = halved || Math.abs(bpm / change.match - 1) < 0.03 ? bpm : change.match;
+      change.bpms = change.offFirst ? [r1c(change.off), r1c(mv)] : [r1c(mv), r1c(change.off)];
+    }
     var db0 = findDownbeat(beats, A, B, C);
     var meter = hasTempo ? db0.meter : 4;
     var phase = mod(db0.phase, meter);
@@ -1065,7 +1398,24 @@
     var seventh = seventhColor(seq, db0.tc);
 
     // 鼓型（逐小节），以及每小节用于分段的特征
-    var G = drumGrid(bars, beats, meter, A);
+    var G = drumGrid(bars, beats, meter, A), kitEv = hasTempo ? hasKit(A, onsetRef, percShare) : 'no';
+
+    // 摇摆：只在有鼓的小节里看。先在平直的网格上量出来；摇得明显（56% 起反拍就跑出 ±2 帧的读数窗口），
+    // 就把反拍的格子挪到摇摆的位置上重新读一遍鼓型，免得摇摆的踩镲和底鼓从图上消失
+    var activeBeat = new Array(nb).fill(false), kickBeat = new Array(nb).fill(false);
+    var kRef = percentile(db0.K, 0.75) || 1;
+    bars.forEach(function (bar, i) {
+      if (G.activity[i] < 0.35) return;
+      for (var j = bar.i0; j < bar.i0 + meter; j++) { activeBeat[j] = true; if (db0.K[j] >= 0.5 * kRef) kickBeat[j] = true; }
+    });
+    var activeBars0 = [];
+    G.activity.forEach(function (a, i) { if (a >= 0.35) activeBars0.push(i); });
+    var pat0 = kitEv !== 'no' && activeBars0.length ? patternOf(G, activeBars0) : null;
+    var kit = kitEv === 'yes' || (kitEv === 'weak' && kitPattern(pat0));
+    if (!kit) pat0 = null;
+    var hatsOn = pat0 && pat0.levels.hat >= 0.35 && pat0.hatDiv > 0;
+    var swing = hasTempo ? swingOf(beats, activeBeat, hatsOn ? A.hat : A.onset, A) : null;
+    if (swing && swing.clear && swing.ratio >= 0.53 && swing.ratio <= 0.75) G = drumGrid(bars, beats, meter, A, swing);
     var lufs = f.lufs;
     var barF = bars.map(function (bar, i) {
       var ch = new Float64Array(12), bs = new Float64Array(12);
@@ -1091,7 +1441,13 @@
     }
     var hookBars = f.hook && f.hook.returns >= 2 ? f.hook.spans.map(function (sp) { return [barAt(sp[0]), Math.max(barAt(sp[0]) + 1, barAt(sp[1]))]; }) : [];
 
-    var sg = segment(barF, hookBars);
+    // 每小节的音高能量（逐拍色度按音高能量加权），找转调点、算每段自己的调用
+    var barTc = bars.map(function (bar) {
+      var v = new Float64Array(12);
+      for (var j = bar.i0; j < Math.min(bar.i0 + meter, db0.tc.length); j++) for (var k = 0; k < 12; k++) v[k] += db0.tc[j][k] * (tonalE[j] || 0);
+      return v;
+    });
+    var sg = segment(barF, hookBars, modulationCuts(barTc));
     var naming = nameSections(sg.segs, barF, hookBars, {
       loop: !!(f.hook && f.hook.returns === 1 && f.hook.coverage > 0.8),
       chords: bars.map(barChords)
@@ -1117,11 +1473,15 @@
       var idx = [];
       for (var i = s.b0; i < s.b1; i++) idx.push(i);
       var active = idx.filter(function (i) { return G.activity[i] >= 0.35; });
-      var pat = hasTempo && active.length ? patternOf(G, active) : null;
+      // 速度换过的那一段，网格是按另一个速度铺的，鼓型读出来是错的
+      var t0 = bars[s.b0].t0, t1 = s.b1 < bars.length ? bars[s.b1].t0 : bars[bars.length - 1].t1;
+      var offGrid = change && Math.min(t1, change.t1) - Math.max(t0, change.t0) > 0.5 * (t1 - t0);
+      var pat = kit && active.length && !offGrid ? patternOf(G, active) : null;
       return {
         role: s.role, letter: s.letter, start: bars[s.b0].t0, end: s.b1 < bars.length ? bars[s.b1].t0 : bars[bars.length - 1].t1,
         b0: s.b0, b1: s.b1, bars: s.b1 - s.b0, loud: s.loud, drums: s.drums, slope: s.slope, hook: s.hook, match: s.match,
-        pattern: pat, loop: progressionOf(idx.map(function (i) { return barChordList[i]; })),
+        // 没有拍子时小节是按 120 BPM 假设出来的，不能在上面读“和弦循环”；换过速度的那一段同理，小节是按另一个速度铺的
+        pattern: pat, loop: hasTempo && !offGrid ? progressionOf(idx.map(function (i) { return barChordList[i]; })) : { bars: [], repeats: 0, cover: 0 },
         bands: { lo: mean(idx.map(function (i) { return barF[i].lo - med.lo; })), md: mean(idx.map(function (i) { return barF[i].md - med.md; })), hi: mean(idx.map(function (i) { return barF[i].hi - med.hi; })) },
         perc: mean(idx.map(function (i) { return barF[i].perc; }))
       };
@@ -1132,50 +1492,96 @@
 
     // 全曲的主鼓型：鼓最满的那一类段落（通常是副歌）
     var activeBars = [];
-    G.activity.forEach(function (a, i) { if (a >= 0.35) activeBars.push(i); });
+    G.activity.forEach(function (a, i) { if (a >= 0.35 && !offGridBar(bars[i].t0, bars[i].t1)) activeBars.push(i); });
     var mainSec = sections.filter(function (s) { return s.pattern; }).sort(function (a, b) { return (b.drums * b.bars) - (a.drums * a.bars); })[0];
     var chorusSecs = sections.filter(function (s) { return (s.role === 'chorus' || s.role === 'loop') && s.pattern; });
     var mainPattern = chorusSecs.length ? patternOf(G, [].concat.apply([], chorusSecs.map(function (s) { var a = []; for (var i = s.b0; i < s.b1; i++) if (G.activity[i] >= 0.35) a.push(i); return a; })))
       : mainSec ? mainSec.pattern : null;
-    var songPattern = hasTempo && activeBars.length ? patternOf(G, activeBars) : null;
+    var songPattern = kit && activeBars.length ? patternOf(G, activeBars) : null;
 
-    // 摇摆、泵感：只在有鼓的小节里看
-    var activeBeat = new Array(nb).fill(false), kickBeat = new Array(nb).fill(false);
-    var kRef = percentile(db0.K, 0.75) || 1;
-    bars.forEach(function (bar, i) {
-      if (G.activity[i] < 0.35) return;
-      for (var j = bar.i0; j < bar.i0 + meter; j++) { activeBeat[j] = true; if (db0.K[j] >= 0.5 * kRef) kickBeat[j] = true; }
-    });
-    var hatsOn = songPattern && songPattern.levels.hat >= 0.35 && songPattern.hatDiv > 0;
-    var swing = hasTempo ? swingOf(beats, activeBeat, hatsOn ? A.hat : A.onset, A) : null;
+    // 泵感：只在有底鼓的拍里看
     var pump = hasTempo ? pumpOf(beats, kickBeat, A) : null;
 
     // 低频
     var subAll = 0, bassAll = 0, subFrames = [];
     for (var c = 0; c < C.n; c++) { subAll += C.sub[c]; bassAll += C.bass[c]; subFrames.push(db(C.sub[c])); }
-    var subTop = percentile(subFrames, 0.9);
-    var activeSub = subFrames.filter(function (v) { return v > subTop - 30; });
-    var sustain = activeSub.length ? activeSub.filter(function (v) { return v >= subTop - 6; }).length / activeSub.length : 0;
+    // 持续度：有超低频的帧里，有多少离最响的那 10% 不到 6 dB。
+    // 低频那一遍的窗有 371 ms，快歌里一下一下的底鼓、短促的贝斯会被抹成一片长音；再用 46 ms 一帧的超低频包络量一遍，取小的
+    function sustainOf(frames) {
+      var top = percentile(frames, 0.9), act = frames.filter(function (v) { return v > top - 30; });
+      return act.length ? act.filter(function (v) { return v >= top - 6; }).length / act.length : 0;
+    }
+    var sustain = Math.min(sustainOf(subFrames), sustainOf(Array.prototype.map.call(A.sub, db)));
 
     // 质感
-    var flatAct = [], percSum = 0, harmSum = 0, powRef = percentile(Array.prototype.slice.call(A.pow), 0.5);
-    for (var q = 0; q < A.n; q++) {
-      if (A.pow[q] < 0.1 * powRef) continue;
-      flatAct.push(A.flat[q]); percSum += A.percE[q]; harmSum += A.harmE[q];
+    var flatAct = [], powRef = percentile(Array.prototype.slice.call(A.pow), 0.5);
+    for (var q = 0; q < A.n; q++) if (A.pow[q] >= 0.1 * powRef) flatAct.push(A.flat[q]);
+
+    // 调性：整体音高分布给出调（和 The One 一致），和弦落点决定是不是读成它的关系大小调。
+    // The One 的色度没按调音校正：整体偏了 10 音分以上时会漏到邻近半音，改用这里校正过调音的逐拍色度重新做 K-S 匹配
+    var chromaSum = db0.tc.reduce(function (acc, v, i) {
+      for (var k = 0; k < 12; k++) acc[k] += v[k] * (tonalE[i] || 0);
+      return acc;
+    }, new Float64Array(12));
+    var pk = f.key;
+    if (Math.abs(B.tuning) >= 10) {
+      var rk = analysis._internals.detectKey(chromaSum);
+      pk = { tonic: rk.tonic, mode: rk.mode, name: rk.name, clarity: rk.clarity, penta: rk.penta };
     }
+    var key = keyFromChords(pk, seq, beats);
 
-    // 调性：整体音高分布给出调（和 The One 一致），和弦落点决定是不是读成它的关系大小调
-    var key = keyFromChords(f.key, seq, beats);
+    // 每段自己的调（转调）：转调点把全曲分成几块，哪一块的音高集合清楚地换成了另一个调，这一块里的段落就带上那个调，否则 null。
+    // 只在全曲的调本身清楚时才谈转调；关系大小调、同一套音阶里换个中心（副歌落在 vi 上）都不算
+    sections.forEach(function (s) { s.key = null; });
+    var edges = [0].concat(sg.hard, [bars.length]);
+    for (var r = 0; sg.hard.length && key.clarity >= 0.5 && r + 1 < edges.length; r++) {
+      var rb0 = edges[r], rb1 = edges[r + 1];
+      if (rb1 - rb0 < 4) continue;
+      var rsum = sum12(barTc, rb0, rb1), rk = analysis._internals.detectKey(rsum);
+      if (rk.clarity < 0.6 || scaleSet(rk) === scaleSet(key) || inScale(rsum, rk) - inScale(rsum, key) < 0.15) continue;
+      var ri0 = bars[rb0].i0, ri1 = Math.min(seq.length, rb1 < bars.length ? bars[rb1].i0 : bars[bars.length - 1].i0 + meter);
+      var kk = keyFromChords(rk, seq.slice(ri0, ri1), beats.slice(ri0, ri1 + 1));
+      sections.forEach(function (s) {
+        if (s.b0 >= rb0 && s.b1 <= rb1) s.key = { tonic: kk.tonic, mode: kk.mode, name: kk.name, en: kk.en, clarity: kk.clarity };
+      });
+    }
+    report(P_GRID);
+    await tick();
 
-    if (onProgress) onProgress(1);
+    // ---------- 旋律、配器、空间：拍子、段落、调都定了，交给三个模块接着听 ----------
+    // 没有拍子时小节、拍点是按 120 BPM 假设出来的，照样传（段落要用），但 bpm 记 0：模块就不在上面读节奏位置、扫频、上升音效
+    var barsOut = bars.map(function (b) { return { t0: b.t0, t1: b.t1 }; });
+    var secCtx = sections.map(function (s) { return { start: s.start, end: s.end, role: s.role, b0: s.b0, b1: s.b1 }; });
+    var perBeat = seq.map(function (c, i) { return { t: beats[i], c: chordName(c) }; });
+    var keyCtx = { tonic: key.tonic, mode: key.mode, clarity: key.clarity };
+    var ctxBpm = hasTempo ? bpm : 0;
+    var mel = melodyMod ? await melodyMod.analyze(mono, {
+      sr: SR, tuning: B.tuning, beats: beats, bars: barsOut, sections: secCtx, key: keyCtx, duration: duration, bpm: ctxBpm
+    }, prog(P_GRID, P_MEL)) : null;
+    report(P_MEL);
+    await tick();
+    var tim = timbreMod ? await timbreMod.analyze({ mono: mono, chans: raw.chans }, {
+      sr: SR, beats: beats, bars: barsOut, meter: meter, sections: secCtx, chords: perBeat, key: keyCtx, melody: mel,
+      lanes: A, pattern: mainPattern, bpm: ctxBpm, tuning: B.tuning
+    }, prog(P_MEL, P_TIM)) : null;
+    report(P_TIM);
+    await tick();
+    var spc = spaceMod ? await spaceMod.analyze({ mono: mono, chans: raw.chans }, {
+      sr: SR, beats: beats, bars: barsOut, meter: meter, sections: secCtx, lanes: A, bpm: ctxBpm, duration: duration, lufs: f.lufs
+    }, prog(P_TIM, 0.995)) : null;
+    var arrs = arrangement(sections, bars.length, mel, tim, spc);
+
+    report(1);
     return {
       f: f,
       d: {
         tuning: B.tuning,
         tempo: {
           bpm: hasTempo ? bpm : 0, oneBpm: f.bpm, source: tempoSource, halfBeatShift: shifted, halved: halved, gridBpm: hasTempo ? gridBpm : 0,
-          reliable: hasTempo && f.pulse >= 0.2 && !(drift.drift > 0.01), free: !hasTempo || f.pulse < 0.2 || drift.drift > 0.01,
-          pulse: f.pulse, drift: drift.drift, range: drift.range || null
+          reliable: hasTempo && f.pulse >= 0.2 && !(drift.drift > 0.01) && !change, free: !hasTempo || f.pulse < 0.2 || drift.drift > 0.01 || !!change,
+          pulse: f.pulse, drift: drift.drift, range: drift.range || null,
+          // 两段明显不同的速度：[先, 后]（BPM），否则 null
+          changing: change ? change.bpms : null
         },
         meter: meter, meterEvidence: { r3: db0.r3, r4: db0.r4 }, downbeatMargin: db0.margin,
         beats: beats, bars: bars.map(function (b) { return { t0: b.t0, t1: b.t1 }; }),
@@ -1183,7 +1589,7 @@
         swing: swing, pump: pump,
         low: { subShare: subAll / (subAll + bassAll || 1), sustain: sustain, width: width ? width.low : null },
         width: width,
-        texture: { flatness: percentile(flatAct, 0.5), perc: percSum / (percSum + harmSum || 1), rolloffHz: A.rolloffHz, octave: A.octave, octaveHz: OCT },
+        texture: { flatness: percentile(flatAct, 0.5), perc: percShare, rolloffHz: A.rolloffHz, octave: A.octave, octaveHz: OCT },
         chords: {
           perBeat: seq.map(function (c, i) { return { t: beats[i], c: chordName(c) }; }),
           perBar: barChordList.map(function (cs) { return cs.map(chordName); }),
@@ -1191,19 +1597,26 @@
           changesPerBar: changesPerBar(barChordList)
         },
         key: key,
-        chroma: Array.prototype.map.call(norm12(db0.tc.reduce(function (acc, v, i) {
-          for (var k = 0; k < 12; k++) acc[k] += v[k] * (tonalE[i] || 0);
-          return acc;
-        }, new Float64Array(12))), r2),
-        sections: sections.map(function (s) {
+        chroma: Array.prototype.map.call(norm12(chromaSum), r2),
+        sections: sections.map(function (s, i) {
           s.chords = s.loop.bars.map(function (bar) { return bar.map(chordName); });
           s.chordRepeats = s.loop.repeats; s.chordCover = s.loop.cover;
           delete s.loop;
+          s.arr = arrs[i];
           return s;
         }),
-        loop: naming.loop
+        loop: naming.loop,
+        // 主旋律（melody.js 的结果原样放进来；没有那个模块时是 null）
+        melody: mel,
+        // 配器：乐器家族（只列置信度 ≥ 0.45 的）、贝斯、打击乐细节；perBar 是每一小节各家族的活跃度（和 bars 对齐）
+        instruments: tim ? { layers: tim.layers, bass: tim.bass, perc: tim.perc, perBar: tim.perBar, error: tim._error || undefined } : null,
+        // 空间与时间处理；每段的电平 / 宽度 / 过渡在 sections[i].arr 里
+        space: spc ? {
+          reverb: spc.reverb, echo: spc.echo, width: spc.width, noise: spc.noise, wobble: spc.wobble,
+          sweeps: spc.sweeps, risers: spc.risers, gaps: spc.gaps, ending: spc.ending, intro: spc.intro, error: spc._error || undefined
+        } : null
       },
-      _debug: opts && opts.debug ? { novelty: sg.novelty, tau: sg.tau, segs: sg.segs, grid: G, barF: barF, hookBars: hookBars, A: A, B: B, C: C } : undefined
+      _debug: opts && opts.debug ? { novelty: sg.novelty, tau: sg.tau, segs: sg.segs, grid: G, barF: barF, hookBars: hookBars, A: A, B: B, C: C, change: change, kit: { ev: kitEv, hat: percentile(A.hat, 0.99) / (onsetRef || 1), percShare: percShare } } : undefined
     };
   }
 
@@ -1264,13 +1677,18 @@
       en: NOTE[k.tonic].replace('♯', '#').replace('♭', 'b') + (k.mode === 'major' ? ' major' : ' minor'),
       clarity: pk.clarity, penta: pk.penta, switched: useRel,
       profile: { tonic: pk.tonic, mode: pk.mode, name: pk.name },
-      tonicShare: total ? (dur[idx(k.tonic, k.mode)] || 0) / total : 0
+      tonicShare: total ? (dur[idx(k.tonic, k.mode)] || 0) / total : 0,
+      // 第一个 / 最后一个认出来的和弦是不是主和弦（关系大小调的切换常常靠它）
+      startsOn: first !== null && first === idx(k.tonic, k.mode),
+      endsOn: last !== null && last === idx(k.tonic, k.mode)
     };
   }
 
   var api = {
     deepListen: deepListen, NOTE: NOTE, CHORDS: CHORDS,
-    _internals: { trackBeats: trackBeats, describePattern: describePattern, recognizeChords: recognizeChords, progressionOf: progressionOf, swingOf: swingOf }
+    // 进度条旁边的说明可以按这几个分界换字：总览 → 三遍细听 → 拍子段落 → 旋律 → 配器 → 空间
+    STAGES: { one: P_ONE, passes: P_C, grid: P_GRID, melody: P_MEL, timbre: P_TIM },
+    _internals: { trackBeats: trackBeats, describePattern: describePattern, recognizeChords: recognizeChords, progressionOf: progressionOf, swingOf: swingOf, estimateTempo: estimateTempo, tempoChange: tempoChange, beatOnset: beatOnset, passTransient: passTransient, hasKit: hasKit, percShareOf: percShareOf }
   };
   root.TheOne = root.TheOne || {};
   root.TheOne.listen = api;

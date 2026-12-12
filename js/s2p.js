@@ -6,6 +6,351 @@
 (function () {
   'use strict';
 
+  // ---------- 不碰 DOM 的小函数（node --test 直接测） ----------
+
+  var SUB = ['', 'e', '&', 'a'];
+  function posName(i) { return (Math.floor(i / 4) + 1) + SUB[i % 4]; }
+  function hzName(hz) { return hz >= 1000 ? hz / 1000 + ' kHz' : hz + ' Hz'; }
+  /** 相对最强一带的 dB，取整；图上和读屏用同一个数，不写“−0” */
+  function relDb(v) { var d = Math.round(-v); return d > 0 ? '−' + d : '0'; }
+
+  /** 倍频程图的读屏文字：每一带的频率和图上写的那个数 */
+  function octaveLabel(oct) {
+    var max = Math.max.apply(null, oct.db);
+    return '倍频程能量，相对最强的一带：' + oct.hz.map(function (hz, i) { return hzName(hz) + ' ' + relDb(oct.db[i] - max) + ' dB'; }).join('，');
+  }
+
+  var DRUM_ROWS = [['kick', '底鼓'], ['snare', '军鼓 / 拍手'], ['hat', '踩镲']];
+
+  /** 鼓型图的读屏文字：每一路力度过半（格子至少半深）的位置；几乎铺满的只说缺哪几格 */
+  function drumSummary(grid) {
+    var steps = grid.kick.length;
+    return '鼓型图，一小节 ' + steps + ' 个十六分里力度过半的位置：' + DRUM_ROWS.map(function (row) {
+      var hits = [], miss = [];
+      grid[row[0]].forEach(function (v, j) { (v >= 0.5 ? hits : miss).push(posName(j)); });
+      return row[1] + ' ' + (!hits.length ? '没有' : !miss.length ? '每一格都有' :
+        miss.length <= 4 && miss.length < hits.length ? '除了 ' + miss.join('、') + ' 每一格都有' : hits.join('、'));
+    }).join('；');
+  }
+
+  /**
+   * 鼓型图的读屏文字以解读正文为准：鼓型块给了 summary（正文里那句鼓的落点）就原样用，
+   * 免得图说一套、字说一套；没有才按格子自己数
+   */
+  function drumLabel(grid, summary) {
+    var s = typeof summary === 'string' ? summary.trim().replace(/[。.]+$/, '') : '';
+    if (!s) return drumSummary(grid);
+    return '鼓型图，一小节 ' + grid.kick.length + ' 个十六分：' + s;
+  }
+
+  // ---------- 图上的数和字 ----------
+
+  // 中性拼法：数据里没给这首歌的拼法时才用
+  var NOTE = ['C', 'C♯', 'D', 'E♭', 'E', 'F', 'F♯', 'G', 'A♭', 'A', 'B♭', 'B'];
+  /**
+   * 这首歌的音名表：旋律块的 range.notes 是按调号拼好的 C 到 B 十二个音名（升号调全用 ♯，降号调全用 ♭），
+   * 有就照它写，图上的音名才和正文、人声提示一致；没给或不像一张音名表才退回中性拼法
+   */
+  function spelling(range) {
+    var t = range && range.notes;
+    if (!Array.isArray(t) || t.length !== 12) return NOTE;
+    for (var i = 0; i < 12; i++) if (typeof t[i] !== 'string' || !/^[A-G][♯♭]?$/.test(t[i])) return NOTE;
+    return t;
+  }
+  /** MIDI 音高 → 音名（C4 是中央 C）；names 是这首歌的音名表，不给就用中性拼法 */
+  function noteName(m, names) { m = Math.round(m); return (names || NOTE)[((m % 12) + 12) % 12] + (Math.floor(m / 12) - 1); }
+  function clock(sec) { sec = Math.max(0, Math.round(sec || 0)); return Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0'); }
+  function finite(x) { return typeof x === 'number' && isFinite(x); }
+  function clamp01(x) { return finite(x) ? Math.max(0, Math.min(1, x)) : 0; }
+  /** 相对的 dB：和正文一样带正负号、一位小数（−0.0 写成 +0.0） */
+  function signedDb(x) { var r = Math.round(x * 10) / 10; return (r >= 0 ? '+' : '−') + Math.abs(r).toFixed(1) + ' dB'; }
+  function isMain(role) { return role === 'chorus' || role === 'loop'; }
+
+  /** 编曲图一格的读数：响度和频段写相对全曲中位数的 dB，占比写百分数，其余写这一格的深浅 */
+  function arrCellText(row, j) {
+    var raw = row.raw && finite(row.raw[j]) ? row.raw[j] : null;
+    if (raw != null && row.unit === 'dB') return signedDb(raw);
+    if (raw != null && row.unit === '%') return Math.round(raw * 100) + '%';
+    var v = row.cells ? row.cells[j] : null;
+    return finite(v) ? Math.round(clamp01(v) * 100) + '%' : '—';
+  }
+
+  // 编曲图的行分两组：整段的能量和频段（编曲块固定给的这几行），其余是声部（乐器家族、主旋律）
+  var ENERGY_ROWS = { loud: 1, drums: 1, low: 1, mid: 1, high: 1, perc: 1 };
+  var ARR_GROUPS = [['energy', '能量与频段'], ['part', '声部']];
+
+  /**
+   * 编曲图（行是声部 / 能量层，列是段落）要画的东西：列名和时间、每一格的深浅和读数。
+   * grid 来自编曲块：{sections:[{label, start, end, role}], rows:[{id, zh, cells:[0–1], raw?, unit?}]}
+   * 两组行都有时 groups 给出分组（能量与频段在前、声部在后），只有一组就不分
+   */
+  function arrangementModel(grid) {
+    if (!grid || !grid.sections || !grid.sections.length || !grid.rows || !grid.rows.length) return null;
+    var cols = grid.sections.map(function (s, j) {
+      var label = s.label || String(j + 1);
+      return { label: label, time: clock(s.start), main: isMain(s.role) };
+    });
+    var rows = grid.rows.filter(function (r) { return r && r.cells && r.cells.length; }).map(function (r) {
+      var name = r.zh || r.id;
+      return {
+        id: r.id, label: name, group: ENERGY_ROWS[r.id] ? 'energy' : 'part',
+        cells: cols.map(function (c, j) {
+          var text = arrCellText(r, j);
+          return { v: clamp01(r.cells[j]), text: text, title: name + ' · ' + c.label + '（' + c.time + ' 起）· ' + text };
+        })
+      };
+    });
+    if (!rows.length) return null;
+    var groups = ARR_GROUPS.map(function (g) {
+      return { id: g[0], label: g[1], rows: rows.filter(function (r) { return r.group === g[0]; }) };
+    }).filter(function (g) { return g.rows.length; });
+    // 分组后行的先后以分组为准（能量在前），和画出来的一致
+    if (groups.length > 1) rows = groups[0].rows.concat(groups[1].rows);
+    return { cols: cols, rows: rows, groups: groups.length > 1 ? groups : null };
+  }
+
+  /** 编曲图的说明：只说图上真有的那几种行 */
+  function arrangementCaption(grid) {
+    var rows = (grid && grid.rows) || [];
+    var db = rows.some(function (r) { return r.unit === 'dB'; }), share = rows.some(function (r) { return r.unit !== 'dB'; });
+    return '编曲图：每一行是一层，每一列是一段（按时间先后）；格子越深，这一层在这一段越满、越响。' +
+      (db ? '响度和各频段按相对全曲中位数的 dB 上色' + (share ? '，其余几行是这一段里它出现的比例' : '') + '。' : share ? '数是这一段里它出现的比例。' : '') +
+      '鼠标停在格子上看读数。';
+  }
+
+  /**
+   * 主旋律音域图：每段一根竖条，从这一段的最低音画到最高音，横线是中位音高；纵轴标出每个 C。
+   * range 来自旋律块：{lo, hi, notes, sections:[{label, lo, hi, median}]}，都是 MIDI 音高；某段没有主旋律时 lo / hi 是 null；
+   * notes 是这首歌的音名表，刻度、条上的音名和读屏文字都照它拼
+   */
+  function melodyModel(range) {
+    if (!range || !range.sections || !range.sections.length) return null;
+    var names = spelling(range), nm = function (m) { return noteName(m, names); };
+    var ok = function (s) { return s && finite(s.lo) && finite(s.hi); };
+    var have = range.sections.filter(ok);
+    if (!have.length) return null;
+    var lo = Math.min.apply(null, have.map(function (s) { return s.lo; }));
+    var hi = Math.max.apply(null, have.map(function (s) { return s.hi; }));
+    // 全曲音域写块里给的稳健音域（和正文、人声提示同一对数）；纵轴要把各段的极端音也装下
+    var songLo = finite(range.lo) ? range.lo : lo, songHi = finite(range.hi) ? range.hi : hi;
+    lo = Math.min(lo, songLo); hi = Math.max(hi, songHi);
+    // 上下各留两个半音；太窄的音域也至少画 14 个半音高，免得一两个半音被拉成满屏
+    var min = Math.floor(lo) - 2, max = Math.ceil(hi) + 2;
+    if (max - min < 14) { var pad = 14 - (max - min); min -= Math.floor(pad / 2); max += Math.ceil(pad / 2); }
+    var span = max - min;
+    var pos = function (m) { return Math.round(1000 * (m - min) / span) / 10; };
+    var ticks = [];
+    for (var c = Math.ceil(min / 12) * 12; c <= max; c += 12) if (c > min && c < max) ticks.push({ midi: c, name: nm(c), pos: pos(c) });
+    var top = Math.round(hi);
+    var cols = range.sections.map(function (s, j) {
+      var label = (s && s.label) || String(j + 1);
+      if (!ok(s)) return { label: label, lo: null, hi: null, median: null, text: '几乎没有主旋律' };
+      var med = finite(s.median) ? s.median : null;
+      return {
+        label: label, lo: s.lo, hi: s.hi, median: med,
+        // 每个音占一个半音的高度：只有一个音的段落也看得见
+        bottom: pos(s.lo - 0.5), top: pos(s.hi + 0.5), med: med != null ? pos(med) : null,
+        hiName: nm(s.hi), peak: Math.round(s.hi) === top,
+        text: Math.round(s.lo) === Math.round(s.hi) ? '只有 ' + nm(s.lo) + ' 一个音' : nm(s.lo) + '–' + nm(s.hi) + (med != null ? '，中位 ' + nm(med) : '')
+      };
+    });
+    // 段落多、柱子窄时只给最高的那几段标音名；相邻两段都到顶只标前一段，两个音名才不会挤在一起
+    var prevKey = false;
+    cols.forEach(function (c) { c.key = !!c.peak && !prevKey; prevKey = c.key; });
+    return { min: min, max: max, lo: songLo, hi: songHi, loName: nm(songLo), hiName: nm(songHi), names: names, ticks: ticks, cols: cols };
+  }
+
+  /** 音域图的读屏文字：全曲音域，再逐段说从哪个音到哪个音 */
+  function melodyLabel(range) {
+    var m = melodyModel(range);
+    if (!m) return '';
+    return '主旋律音域图，全曲 ' + m.loName + '–' + m.hiName + '。按段落：' +
+      m.cols.map(function (c) { return c.label + ' ' + c.text; }).join('；');
+  }
+
+  /**
+   * 在一串逗号分隔的描述词里标出整条命中的那几条（升华版新加的词），返回连起来就是原文的若干段。
+   * 只认整条：'lift' 不会把 'big chorus lift' 的一半标出来
+   */
+  function markPhrases(text, phrases) {
+    var spans = [];
+    (phrases || []).forEach(function (p) {
+      if (!p) return;
+      for (var from = 0, i; (i = text.indexOf(p, from)) >= 0; from = i + 1) {
+        var end = i + p.length;
+        var startOk = i === 0 || /,\s*$/.test(text.slice(Math.max(0, i - 2), i));
+        var endOk = end === text.length || text.charAt(end) === ',';
+        if (startOk && endOk) { spans.push([i, end]); break; }
+      }
+    });
+    spans.sort(function (a, b) { return a[0] - b[0]; });
+    var out = [], at = 0;
+    spans.forEach(function (s) {
+      if (s[0] < at) return;  // 重叠的只标前一条
+      if (s[0] > at) out.push({ text: text.slice(at, s[0]), mark: false });
+      out.push({ text: text.slice(s[0], s[1]), mark: true });
+      at = s[1];
+    });
+    if (at < text.length) out.push({ text: text.slice(at), mark: false });
+    return out;
+  }
+
+  /**
+   * 把逗号连起来的 Style 拆回一条一条。描述词自己也可能带逗号（'narrow, mono-focused mix'），
+   * 所以在逗号处切开后，相邻几块拼起来正好是一条已知描述词（依据表里的 en）就合成一条，取能拼成的最长那条
+   */
+  function splitStyle(text, known) {
+    var parts = String(text || '').split(', ').filter(function (s) { return s !== ''; }), set = {}, out = [];
+    (known || []).forEach(function (k) { if (k) set['=' + k] = true; });
+    for (var i = 0; i < parts.length;) {
+      var take = 1;
+      for (var n = parts.length - i; n > 1; n--) if (set['=' + parts.slice(i, i + n).join(', ')]) { take = n; break; }
+      out.push(parts.slice(i, i + take).join(', '));
+      i += take;
+    }
+    return out;
+  }
+
+  /**
+   * 升华版和完整版逐条比，说清楚升华版到底动了哪几条：
+   * 每一处改动换下了完整版里哪几条（两条放在一起自相矛盾，clash(原词, 新词) 给出原因，留下新的），
+   * 其余从完整版里拿掉的放在 dropped；放回去会超过 1000 字符时 overLimit 为真（是为了不超上限才拿掉的）。
+   * E = prompts.elevate，full = suno.full，known = 依据表里所有的 en，clash 一般是 prompt.conflicts 包一层
+   */
+  function elevateDiff(E, full, known, clash) {
+    var a = splitStyle(full, known), b = splitStyle(E && E.en, known);
+    var left = {};
+    b.forEach(function (p) { left['=' + p] = (left['=' + p] || 0) + 1; });
+    var removed = a.filter(function (p) { if (left['=' + p]) { left['=' + p]--; return false; } return true; });
+    var changes = ((E && E.changes) || []).map(function (c) {
+      var rep = [];
+      removed = removed.filter(function (r) {
+        var why = clash ? clash(r, c.en) : null;
+        if (why == null || why === false) return true;
+        rep.push({ en: r, why: typeof why === 'string' ? why : '' });
+        return false;
+      });
+      return { en: c.en, zh: c.zh, why: c.why, replaces: rep };
+    });
+    var back = removed.reduce(function (n, r) { return n + r.length + 2; }, 0);
+    return { changes: changes, dropped: removed, overLimit: removed.length > 0 && String((E && E.en) || '').length + back > 1000 };
+  }
+
+  /**
+   * 编曲图和音域图按段落数排版：超过 8 段，窄屏上列名竖排（is-dense）；超过 16 段，宽屏上也竖排（is-crowded）。
+   * 每一列另有最小宽度，再多的段落就在图里左右滑动，不挤成一团
+   */
+  function chartDensity(n) {
+    return (n > 8 ? ' is-dense' : '') + (n > 16 ? ' is-crowded' : '');
+  }
+
+  /**
+   * 提示词卡片的先后和宽窄：Suno 完整版 → 精简版（选了纯音乐时旁边是 Exclude）→ 升华版 → 完整描述 → Udio → Musicful →
+   * 歌词框两版并排。精简版旁边没有 Exclude 时占满一行，免得右边空一块
+   */
+  function cardPlan(P) {
+    var exclude = !!(P && P.suno && P.suno.exclude);
+    var plan = [{ id: 'full', wide: true }, { id: 'short', wide: !exclude }];
+    if (exclude) plan.push({ id: 'exclude', wide: false });
+    if (P && P.elevate && P.elevate.en && P.elevate.changes && P.elevate.changes.length) plan.push({ id: 'elevate', wide: true });
+    if (P && P.brief && P.brief.en) plan.push({ id: 'brief', wide: true });
+    return plan.concat([{ id: 'udio', wide: true }, { id: 'musicful', wide: true }, { id: 'lyricsRich', wide: false }, { id: 'lyricsBare', wide: false }]);
+  }
+
+  /**
+   * 进度条旁边的一句。分界不在这里抄一份数，而是读 listen.js 导出的 STAGES（deepListen 自己的 P_ONE、P_C、P_GRID、P_MEL、P_TIM）：
+   * 那边改了分界，这里跟着走。每一段到 STAGES 里同名的分界为止；空间那一步一直到 deepListen 报 1，报了 1 就是在写描述词
+   */
+  var STAGE_TEXT = [
+    ['one', '测响度、速度和调'], ['passes', '细听：鼓、和弦、低频'], ['grid', '跟拍、切段落'],
+    ['melody', '听主旋律'], ['timbre', '认乐器'], [null, '听混响和空间']
+  ];
+  var STAGE_DONE = '写描述词', STAGE_ANY = '细听中';
+  var listenStages = null;
+  function stagesOf() {
+    if (!listenStages) {
+      var root = typeof self !== 'undefined' ? self : globalThis;
+      var L = (root.TheOne && root.TheOne.listen) || (typeof require === 'function' ? require('./listen.js') : null);
+      listenStages = (L && L.STAGES) || null;
+    }
+    return listenStages;
+  }
+  /** p 是 deepListen 报的进度（0–1）；S 默认是 listen.STAGES（测试可以传别的分界） */
+  function stageText(p, S) {
+    S = S && typeof S === 'object' ? S : stagesOf();
+    if (!S) return p >= 1 ? STAGE_DONE : STAGE_ANY;
+    for (var i = 0; i < STAGE_TEXT.length; i++) {
+      var k = STAGE_TEXT[i][0];
+      if (k && !finite(S[k])) continue;  // listen 那边没有这一步：跳过它的说明，不拿别的分界顶替
+      if (p < (k ? S[k] : 1)) return STAGE_TEXT[i][1];
+    }
+    return STAGE_DONE;
+  }
+
+  // 依据表的“类别”一栏：prompt.js 里每个 group 都要有中文名
+  var GROUP_ZH = {
+    genre: '曲风', tempo: '速度', key: '调', mood: '情绪', rhythm: '鼓与律动', sound: '音色与制作', form: '结构与和声', vocal: '人声',
+    melody: '旋律', instrument: '配器', space: '空间与效果', arrange: '编曲', elevate: '升华版'
+  };
+
+  // “我听这几层”：和解读块一一对应（曲风判断对“曲风”；“听不出的”不在这里）
+  var LAYERS = [
+    ['速度与律动', 'BPM、拍号、拍点稳不稳、反拍有没有摇摆'],
+    ['鼓型', '底鼓、军鼓、踩镲落在十六分网格的哪一格，主歌和副歌换没换'],
+    ['段落与能量', '前奏、主歌、副歌、桥段从哪一小节开始，各响多少'],
+    ['编曲', '每一段有哪些声部、谁进谁出，鼓什么时候进来，响度和高中低频在哪一段撑满、哪一段抽空'],
+    ['低频', '60 Hz 以下的超低频占多少，是长音还是短促，是不是单声道'],
+    ['和声', '调、每段的和弦循环，罗马数字和简谱级数'],
+    ['旋律与人声', '主旋律从哪个音到哪个音、每段在哪个音区，级进还是大跳，颤音和滑音多不多；男声女声听不出，你来选'],
+    ['配器', '从起音、衰减和泛音推断乐器家族（只认钢琴、失真吉他、Pad、合成器主音四类），贝斯是超低频长音、合成器还是拨弦，有没有拍手、镲和加花'],
+    ['音色与混音', '响度、动态、亮度、各频段的声场宽度、侧链泵感'],
+    ['空间与效果', '混响长短和干湿、底噪和 lo-fi 质感、段落交界的上扬音效和骤停，开头怎么进、结尾怎么收'],
+    ['曲风', '上面这些加起来像什么，每条依据都给数字']
+  ];
+
+  function looksAudio(file) {
+    return /^audio\//.test(file.type) || /\.(mp3|wav|m4a|aac|flac|ogg|oga|opus|aif|aiff|wma|webm)$/i.test(file.name);
+  }
+
+  /** 一次拖进来好几个文件：听第一个音频，其余的说一声。一个音频都没有就交回第一个，由调用方报错 */
+  function chooseFile(files) {
+    var list = Array.prototype.slice.call(files || []), audio = list.filter(looksAudio);
+    var skipped = list.filter(function (f) { return !looksAudio(f); }).map(function (f) { return f.name; });
+    var file = audio[0] || list[0] || null, note = '';
+    if (audio.length > 1) note += '一次只听一首，先听第一首：' + file.name + '。';
+    if (audio.length && skipped.length) note += '跳过了不是音频的：' + (skipped.length > 3 ? skipped.slice(0, 3).join('、') + ' 等 ' + skipped.length + ' 个' : skipped.join('、')) + '。';
+    return { file: file, note: note };
+  }
+
+  /** 带修饰键或不是左键的点击交给浏览器（新标签页 / 新窗口） */
+  function plainClick(ev) { return ev.button === 0 && !ev.metaKey && !ev.ctrlKey && !ev.shiftKey && !ev.altKey; }
+
+  // 段落名：和 prompt.js 的同一张表（它导出了就用它的）
+  var ROLE_ZH = {
+    intro: '前奏', verse: '主歌', pre: '预副歌', build: '铺垫', chorus: '副歌', bridge: '桥段',
+    breakdown: '抽空段', interlude: '间奏', outro: '尾奏', loop: '循环', other: '过渡段'
+  };
+  var ROLE_ZH_EDM = { chorus: 'Drop 主段', pre: 'Build 铺垫', build: 'Build 铺垫' };
+
+  /** 图和和弦条上的段落名跟解读正文一致：正文用了舞曲叫法，这里也用 */
+  function sectionNamer(blocks, base, edm) {
+    base = base || ROLE_ZH; edm = edm || ROLE_ZH_EDM;
+    var form = (blocks || []).filter(function (b) { return b.id === 'form'; })[0];
+    var text = form ? [form.lead].concat(form.body || []).join('\n') : '';
+    var useEdm = Object.keys(edm).some(function (k) { return edm[k] && text.indexOf(edm[k]) >= 0; });
+    return function (role) { return (useEdm && edm[role]) || base[role] || base.other; };
+  }
+
+  var pure = {
+    posName: posName, relDb: relDb, octaveLabel: octaveLabel, drumSummary: drumSummary, drumLabel: drumLabel, looksAudio: looksAudio,
+    chooseFile: chooseFile, plainClick: plainClick, sectionNamer: sectionNamer, ROLE_ZH: ROLE_ZH, ROLE_ZH_EDM: ROLE_ZH_EDM,
+    noteName: noteName, arrCellText: arrCellText, arrangementModel: arrangementModel, arrangementCaption: arrangementCaption,
+    melodyModel: melodyModel, melodyLabel: melodyLabel, markPhrases: markPhrases, splitStyle: splitStyle, elevateDiff: elevateDiff, stageText: stageText, GROUP_ZH: GROUP_ZH, LAYERS: LAYERS,
+    chartDensity: chartDensity, cardPlan: cardPlan
+  };
+  if (typeof module !== 'undefined' && module.exports) module.exports = pure;
+  if (typeof document === 'undefined') return;
+
   var T = window.TheOne;
   var ui = T.ui, listen = T.listen, prompt = T.prompt, demo = T.demo;
   var h = ui.h, fmtTime = ui.fmtTime;
@@ -19,7 +364,7 @@
   var NOTES = { one: '爆款试听室 · 只选一首', s2p: '扒带室 · 一首歌，一串提示词' };
   var TITLES = { one: 'THE ONE 爆款试听室', s2p: 'Song2Prompt · THE ONE' };
 
-  var state = { busy: false, seq: 0, track: null, res: null, vocal: '', hosts: null };
+  var state = { busy: false, seq: 0, track: null, res: null, vocal: '', hosts: null, briefOpen: false };
 
   // ---------- 两个模块之间切换（#song2prompt） ----------
 
@@ -40,6 +385,7 @@
   window.addEventListener('hashchange', function () { show(currentView()); window.scrollTo(0, 0); });
   // “THE ONE”回到评级页：清掉 #，不在地址里留一个空的井号
   document.querySelector('.mast-nav a[data-view="one"]').addEventListener('click', function (ev) {
+    if (!plainClick(ev)) return;
     ev.preventDefault();
     if (currentView() === 'one') return;
     history.pushState('', document.title, location.pathname + location.search);
@@ -50,15 +396,6 @@
 
   // ---------- 上传页 ----------
 
-  var LAYERS = [
-    ['速度与律动', 'BPM、拍号、拍点稳不稳、反拍有没有摇摆'],
-    ['鼓型', '底鼓、军鼓、踩镲落在十六分网格的哪一格，主歌和副歌换没换'],
-    ['段落与能量', '前奏、主歌、副歌、桥段从哪一小节开始，各响多少'],
-    ['低频', '60 Hz 以下的超低频占多少，是长音还是短促，是不是单声道'],
-    ['和声', '调、每段的和弦循环，罗马数字和简谱级数'],
-    ['音色与混音', '响度、动态、亮度、各频段的声场宽度、侧链泵感'],
-    ['曲风', '上面这些加起来像什么，每条依据都给数字']
-  ];
   LAYERS.forEach(function (l) { el.criteria.appendChild(h('li', {}, [h('b', { text: l[0] }), h('span', { text: l[1] })])); });
 
   demo.DEMOS.forEach(function (d, i) {
@@ -88,17 +425,12 @@
     return bar;
   }
 
-  function looksAudio(file) {
-    return /^audio\//.test(file.type) || /\.(mp3|wav|m4a|aac|flac|ogg|oga|opus|aif|aiff|wma|webm)$/i.test(file.name);
-  }
-
   function pickFile(files) {
     if (state.busy || !files || !files.length) return;
-    var file = files[0];
+    var pick = chooseFile(files), file = pick.file;
     if (!looksAudio(file)) { setStatus(file.name + ' 不是音频文件。', true); return; }
     if (file.size > ui.MAX_BYTES) { setStatus(file.name + ' 超过 200 MB。', true); return; }
-    var extra = files.length > 1 ? '一次只听一首，先听第一首：' + file.name + '。' : '';
-    run({ id: 's' + (++state.seq), name: file.name.replace(/\.[^.]+$/, ''), file: file }, extra);
+    run({ id: 's' + (++state.seq), name: file.name.replace(/\.[^.]+$/, '').trim() || file.name, file: file }, pick.note);
   }
 
   function runDemo(i) {
@@ -110,27 +442,32 @@
   function nextFrame() { return new Promise(function (r) { setTimeout(r, 30); }); }
 
   async function run(track, extraNote) {
+    extraNote = extraNote || '';
     setBusy(true);
+    state.vocal = '';  // 人声是给这一首选的，换歌就清空
+    state.briefOpen = false;
     ui.stopPlayback();
     el.result.hidden = true;
     el.result.textContent = '';
-    setStatus(extraNote || '');
+    state.hosts = null;
+    // 进度条不是 live region：开始和听完都写进状态行，读屏才知道（和“只选一首”一样）
+    setStatus(extraNote + '正在听：' + track.name + '…');
     var bar = fileRow(track.name, '解码中', 0);
     try {
       await nextFrame();
       var pcm = track.spec ? demo.renderSong(track.spec) : await ui.decodeFile(track.file);
       if (track.spec) track.pcm = pcm;
-      fileRow(track.name, '细听中：速度、鼓型、和弦、段落', 0);
+      fileRow(track.name, '细听中：速度、鼓型、和弦、旋律、配器、段落', 0);
       bar = el.file.querySelector('.q-bar i');
       var stageEl = el.file.querySelector('.s2p-file-stage');
       var res = await listen.deepListen(pcm, function (p) {
         bar.style.width = Math.round(p * 100) + '%';
-        stageEl.textContent = p < 0.5 ? '测响度、速度和调' : p < 0.95 ? '细听：鼓、和弦、低频' : '切段落、写描述词';
+        stageEl.textContent = stageText(p);
       });
       state.track = track;
       state.res = res;
       el.file.hidden = true;
-      setStatus(extraNote || '');
+      setStatus(extraNote + '听完了。解读和提示词在下面。');
       render();
     } catch (err) {
       fileRow(track.name, '没能听', 0);
@@ -165,15 +502,29 @@
     });
   }
 
-  function copyButton(getText, label) {
-    var btn = h('button', { class: 'copy', type: 'button', text: label || '复制' });
+  /** 读屏用的状态行：复制的结果念出来。先清空再写，同一句连着两次也会念 */
+  function announce(text) {
+    var live = el.result.querySelector('.s2p-live');
+    if (!live) return;
+    live.textContent = '';
+    setTimeout(function () { live.textContent = text; }, 60);
+  }
+
+  /** 复制按钮看上去大多叫“复制”，读屏名字里带上复制的是哪一张卡；一张卡有两个按钮时 base 写清复制哪一份 */
+  function copyButton(getText, name, base) {
+    base = base || '复制';
+    var btn = h('button', { class: 'copy', type: 'button', text: base, 'aria-label': base + '：' + name });
+    function show(text, ms) {
+      btn.textContent = text; btn.setAttribute('aria-label', text + '：' + name);
+      announce(text + '：' + name);
+      setTimeout(function () { btn.classList.remove('is-done'); btn.textContent = base; btn.setAttribute('aria-label', base + '：' + name); }, ms);
+    }
     btn.addEventListener('click', function () {
       copyText(getText()).then(function () {
-        btn.classList.add('is-done'); btn.textContent = '已复制';
-        setTimeout(function () { btn.classList.remove('is-done'); btn.textContent = label || '复制'; }, 1600);
+        btn.classList.add('is-done');
+        show('已复制', 1600);
       }, function () {
-        btn.textContent = '复制失败，请手动选中';
-        setTimeout(function () { btn.textContent = label || '复制'; }, 2400);
+        show('复制失败，请手动选中', 2400);
       });
     });
     return btn;
@@ -189,34 +540,123 @@
     return h('dl', { class: 'stats' }, stats.map(function (st) { return h('div', { class: 'stat' }, [h('dt', { text: st[0] }), h('dd', { text: st[1] })]); }));
   }
 
-  function promptCard(tool, label, text, zh, limit, wide) {
-    var pre = h('pre', { class: 'prompt-text', text: text });
-    var count = text.length + ' 字符' + (limit ? ' / 上限 ' + limit : '');
-    return h('div', { class: 'prompt-card' + (wide ? ' is-wide' : '') }, [
-      h('div', { class: 'prompt-head' }, [h('span', { class: 'prompt-tool', text: tool }), h('span', { class: 'prompt-label', text: label })]),
-      pre,
-      zh ? h('p', { class: 'prompt-zh', text: zh }) : null,
-      h('div', { class: 'prompt-foot' }, [h('span', { class: 'prompt-count num', text: count }), copyButton(function () { return text; })])
+  /**
+   * 一张提示词卡：工具名、用途、可复制的英文（pre）、中文释义，底下是字数和复制按钮。
+   * o = {tool, label, text, zh?, limit?, wide?, pre? (自己拼好的 pre), after? (释义下面再放的东西), copies? [{base, name, get}], countPrefix?,
+   *      fold? {open, close, expanded?, onToggle?}（正文太长时先收起一部分，按钮展开；复制的永远是全文）}
+   */
+  var foldSeq = 0;
+  function card(o) {
+    var name = o.tool + ' · ' + o.label;
+    var count = (o.countPrefix || '') + o.text.length + ' 字符' + (o.limit ? ' / 上限 ' + o.limit : '');
+    var copies = o.copies || [{ name: name, get: function () { return o.text; } }];
+    var body = [
+      o.pre || h('pre', { class: 'prompt-text', text: o.text }),
+      o.zh ? (typeof o.zh === 'string' ? h('p', { class: 'prompt-zh', text: o.zh }) : o.zh) : null
+    ];
+    var box = h('div', { class: 'prompt-card' + (o.wide ? ' is-wide' : '') });
+    var parts = [h('div', { class: 'prompt-head' }, [h('span', { class: 'prompt-tool', text: o.tool }), h('span', { class: 'prompt-label', text: o.label })])];
+    if (o.fold) {
+      var id = 's2p-fold-' + (++foldSeq);
+      var start = !!o.fold.expanded;
+      var fold = h('div', { class: 'prompt-fold' + (start ? '' : ' is-folded'), id: id }, body);
+      var more = h('button', { class: 'btn btn-ghost prompt-more', type: 'button', 'aria-expanded': start ? 'true' : 'false', 'aria-controls': id, text: start ? o.fold.close : o.fold.open });
+      more.addEventListener('click', function () {
+        var open = fold.classList.contains('is-folded');
+        fold.classList.toggle('is-folded', !open);
+        more.setAttribute('aria-expanded', open ? 'true' : 'false');
+        more.textContent = open ? o.fold.close : o.fold.open;
+        if (o.fold.onToggle) o.fold.onToggle(open);
+        // 在卡片中间收起：卡片的开头已经滚出屏幕，就把它拉回来，读到哪儿不至于跟丢
+        if (!open && box.getBoundingClientRect().top < 0) box.scrollIntoView({ block: 'start' });
+      });
+      parts.push(fold, more);
+    } else parts = parts.concat(body);
+    parts = parts.concat(o.after || []).concat([
+      h('div', { class: 'prompt-foot' }, [
+        h('span', { class: 'prompt-count num', text: count }),
+        h('span', { class: 'prompt-copies' }, copies.map(function (c) { return copyButton(c.get, c.name, c.base); }))
+      ])
     ]);
+    parts.forEach(function (c) { if (c) box.appendChild(c); });
+    return box;
+  }
+
+  function promptCard(tool, label, text, zh, limit, wide) {
+    return card({ tool: tool, label: label, text: text, zh: zh, limit: limit, wide: wide });
+  }
+
+  /** 划掉的原词：英文照抄，词与词之间用顿号 */
+  function struck(list) {
+    var out = [];
+    list.forEach(function (en, i) { if (i) out.push('、'); out.push(h('del', { class: 'prompt-del', text: en })); });
+    return out;
+  }
+
+  /**
+   * 升华版：pre 里把新加的几条标出来，下面逐条写改了什么、原曲量到的是多少。
+   * 和完整版逐条比过：为某一处改动换下的原词写在那一处下面（两条为什么不能同时写），其余拿掉的原词列在最后，都划线
+   */
+  function elevateCard(E, full, tags) {
+    var known = (tags || []).map(function (t) { return t.en; });
+    var D = elevateDiff(E, full, known, function (a, b) { var c = prompt.conflicts([a, b]); return c.length ? c[0].why || true : null; });
+    var pre = h('pre', { class: 'prompt-text' }, markPhrases(E.en, E.changes.map(function (c) { return c.en; })).map(function (s) {
+      return s.mark ? h('mark', { class: 'prompt-mark', text: s.text }) : document.createTextNode(s.text);
+    }));
+    var out = D.dropped.length + D.changes.reduce(function (n, c) { return n + c.replaces.length; }, 0);
+    var list = h('div', { class: 'prompt-changes' }, [
+      h('p', { class: 'prompt-changes-head', text: '比完整版多改了 ' + E.changes.length + ' 处（上面标色的' + (E.changes.length > 1 ? '那几条），每一处都' : '那一条），') + '对着原曲量到的一个短板' +
+        (out ? '；完整版里拿掉的 ' + out + ' 条也列在下面，划了线：' : '：') }),
+      h('ul', {}, D.changes.map(function (c) {
+        return h('li', {}, [h('b', { class: 'prompt-change-en', text: c.en }), h('span', { class: 'prompt-change-zh', text: c.zh }), h('span', { class: 'prompt-change-why', text: c.why })].concat(
+          c.replaces.length ? [h('span', { class: 'prompt-change-out' }, ['换下了完整版里的 '].concat(struck(c.replaces.map(function (r) { return r.en; })),
+            c.replaces.some(function (r) { return r.why; }) ? ['（两条不能同时写：' + c.replaces.map(function (r) { return r.why; }).filter(Boolean).join('；') + '）'] : []))] : []));
+      }))
+    ].concat(D.dropped.length ? [h('p', { class: 'prompt-changes-foot' }, [(D.overLimit ? '为了不超过 1000 字符，' : '') + '升华版还拿掉了完整版里的 '].concat(struck(D.dropped)))] : []));
+    return card({
+      tool: 'Suno', label: 'Style 升华版（可选）', text: E.en, limit: 1000, wide: true, pre: pre,
+      zh: E.zh ? '中文释义：' + E.zh : null, after: [list]
+    });
+  }
+
+  /** 完整描述：英文放 pre（复制它），中文逐段放在下面；两份各有一个复制按钮。全文很长，先收起，按钮展开 */
+  function briefCard(B) {
+    var paras = B.parts && B.parts.length ? B.parts.map(function (p) { return p.zh; }) : String(B.zh || '').split(/\n{2,}/);
+    var zh = B.zh ? h('div', { class: 'prompt-zh prompt-brief-zh' }, paras.filter(Boolean).map(function (t) {
+      // 段首的“概览：”“律动与鼓：”是这一段的标签
+      var m = /^([^：]{1,8})：/.exec(t);
+      return h('p', {}, m ? [h('b', { text: m[1] + '：' }), t.slice(m[0].length)] : [t]);
+    })) : null;
+    var name = 'Song Brief · 完整描述';
+    var long = B.en.length + String(B.zh || '').length > 1200;
+    return card({
+      tool: 'Song Brief', label: '完整描述（复刻用）', text: B.en, wide: true, zh: zh, countPrefix: B.zh ? '英文 ' : '',
+      // 换人声会重画卡片：展开过的就保持展开
+      fold: long ? { open: '展开完整描述', close: '收起完整描述', expanded: state.briefOpen, onToggle: function (v) { state.briefOpen = v; } } : null,
+      copies: [{ base: B.zh ? '复制英文' : '复制', name: name + '（英文）', get: function () { return B.en; } }].concat(B.zh ? [{ base: '复制中文', name: name + '（中文）', get: function () { return B.zh; } }] : [])
+    });
   }
 
   function promptsSection(w) {
     var P = w.prompts, box = h('div', { class: 'prompts' });
-    box.appendChild(promptCard('Suno', 'Style 完整版（v4.5 及以后）', P.suno.full, '中文释义：' + P.suno.zh, 1000, true));
-    box.appendChild(promptCard('Suno', 'Style 精简版（v4 等 200 字符上限的版本）', P.suno.short, null, 200));
-    if (P.suno.exclude) box.appendChild(promptCard('Suno', 'Exclude Styles（排除）', P.suno.exclude, '你选了纯音乐：把人声排除掉。', null));
-    box.appendChild(promptCard('Udio', '描述（自然语言）', P.udio.en, '中文释义：' + P.udio.zh, null, true));
-    box.appendChild(promptCard('Musicful', '描述（曲风 / 速度 / 乐器 / 人声 / 时长）', P.musicful.en, '中文释义：' + P.musicful.zh, null));
-    box.appendChild(promptCard('Suno', '歌词框 · 结构标签（带段落说明）', P.lyrics.rich, '贴进 Lyrics 框，在标签之间写你的歌词。方括号里冒号后面的说明是社区常用写法；如果生成时被唱出来，就换右边只有标签的版本。', null));
-    box.appendChild(promptCard('Suno', '歌词框 · 结构标签（只有标签）', P.lyrics.bare, '[End] 让歌在这里收尾。', null));
+    var make = {
+      full: function (wide) { return promptCard('Suno', 'Style 完整版（v4.5 及以后）', P.suno.full, '中文释义：' + P.suno.zh, 1000, wide); },
+      short: function (wide) { return promptCard('Suno', 'Style 精简版（v4 等 200 字符上限的版本）', P.suno.short, P.suno.shortZh ? '中文释义：' + P.suno.shortZh : null, 200, wide); },
+      exclude: function (wide) { return promptCard('Suno', 'Exclude Styles（排除）', P.suno.exclude, '你选了纯音乐：把人声排除掉。', null, wide); },
+      elevate: function () { return elevateCard(P.elevate, P.suno.full, w.tags); },
+      brief: function () { return briefCard(P.brief); },
+      udio: function (wide) { return promptCard('Udio', '描述（自然语言）', P.udio.en, '中文释义：' + P.udio.zh, null, wide); },
+      musicful: function (wide) { return promptCard('Musicful', '描述（曲风 / 速度 / 配器、鼓与音色 / 人声 / 时长）', P.musicful.en, '中文释义：' + P.musicful.zh, null, wide); },
+      lyricsRich: function (wide) { return promptCard('Suno', '歌词框 · 结构标签（带段落说明）', P.lyrics.rich, '贴进 Lyrics 框，在标签之间写你的歌词。方括号里冒号后面的说明是社区常用写法；如果生成时被唱出来，就换成「只有标签」那一版。', null, wide); },
+      lyricsBare: function (wide) { return promptCard('Suno', '歌词框 · 结构标签（只有标签）', P.lyrics.bare, '[End] 让歌在这里收尾。', null, wide); }
+    };
+    cardPlan(P).forEach(function (c) { box.appendChild(make[c.id](c.wide)); });
     return box;
   }
 
-  var GROUP_ZH = { genre: '曲风', tempo: '速度', key: '调', mood: '情绪', rhythm: '鼓与律动', sound: '音色与制作', form: '结构与和声', vocal: '人声' };
-
   function tagTable(w) {
     var rows = w.tags.map(function (t) {
-      return h('tr', { class: t.user ? 'is-user' : '' }, [
+      return h('tr', { class: t.user ? 'is-user' : t.group === 'elevate' ? 'is-elevate' : '' }, [
         h('td', { class: 'tag-en', text: t.en }),
         h('td', { class: 'tag-zh', text: t.zh }),
         h('td', { class: 'tag-group', text: GROUP_ZH[t.group] || '' }),
@@ -229,9 +669,10 @@
     ])]);
   }
 
-  function vocalPicker() {
+  /** 人声选择：男女听不出来，由你选；量到了主旋律就在下面给一句音区读数做参考，但不替你选 */
+  function vocalPicker(hint) {
     var box = h('div', { class: 'vocal-pick', role: 'group', 'aria-label': '人声' });
-    box.appendChild(h('span', { class: 'vocal-label', text: '人声我听不出来，你来选：' }));
+    box.appendChild(h('span', { class: 'vocal-label', text: '唱的是谁我听不出来，你来选：' }));
     VOCAL_CHOICES.forEach(function (c) {
       var on = state.vocal === c[0];
       box.appendChild(h('button', {
@@ -239,23 +680,27 @@
         onclick: function () { if (state.vocal !== c[0]) { state.vocal = c[0]; renderPrompts(); } }
       }));
     });
+    if (hint) {
+      box.setAttribute('aria-describedby', 's2p-vocal-hint');
+      box.appendChild(h('p', { id: 's2p-vocal-hint', class: 'vocal-hint', text: hint }));
+    }
     return box;
   }
 
   /** 十六分网格的鼓型图：三行（底鼓 / 军鼓·拍手 / 踩镲），格子的深浅是这一格的平均力度 */
-  function drumGrid(grid) {
+  function drumGrid(grid, summary) {
     var steps = grid.kick.length, beats = steps / 4;
-    var box = h('div', { class: 'steps', role: 'img', 'aria-label': '鼓型图：底鼓、军鼓、踩镲在一小节 ' + steps + ' 个十六分音符上的平均力度' });
+    var box = h('div', { class: 'steps', role: 'img', 'aria-label': drumLabel(grid, summary) });
     box.style.setProperty('--n', steps);
     box.appendChild(h('span', { class: 'steps-corner' }));
     for (var i = 0; i < steps; i++) {
       var sub = i % 4;
-      box.appendChild(h('span', { class: 'steps-head' + (sub === 0 ? ' is-beat' : ''), text: sub === 0 ? String(i / 4 + 1) : ['', 'e', '&', 'a'][sub] }));
+      box.appendChild(h('span', { class: 'steps-head' + (sub === 0 ? ' is-beat' : ''), text: sub === 0 ? String(i / 4 + 1) : SUB[sub] }));
     }
-    [['kick', '底鼓'], ['snare', '军鼓 / 拍手'], ['hat', '踩镲']].forEach(function (row) {
+    DRUM_ROWS.forEach(function (row) {
       box.appendChild(h('span', { class: 'steps-label', text: row[1] }));
       grid[row[0]].forEach(function (v, j) {
-        var cell = h('span', { class: 'steps-cell' + (j % 4 === 0 ? ' is-beat' : ''), title: row[1] + ' · ' + (Math.floor(j / 4) + 1) + ['', 'e', '&', 'a'][j % 4] + ' · ' + v.toFixed(2) }, [h('i')]);
+        var cell = h('span', { class: 'steps-cell' + (j % 4 === 0 ? ' is-beat' : ''), title: row[1] + ' · ' + posName(j) + ' · ' + v.toFixed(2) }, [h('i')]);
         cell.firstChild.style.opacity = Math.max(0.04, Math.min(1, v)).toFixed(2);
         box.appendChild(cell);
       });
@@ -264,9 +709,9 @@
     return box;
   }
 
-  function chordStrip(pr) {
+  function chordStrip(pr, roleName) {
     return h('div', { class: 'chord-row' }, [
-      h('span', { class: 'chord-role', text: { chorus: '副歌', verse: '主歌', loop: '循环', pre: '预副歌', bridge: '桥段' }[pr.role] || '' }),
+      h('span', { class: 'chord-role', text: pr.role ? roleName(pr.role) : '' }),
       h('ol', { class: 'chords' }, pr.chords.map(function (c, i) {
         return h('li', { class: 'chord' }, [h('b', { text: c }), h('span', { text: pr.roman[i] }), h('span', { text: pr.degrees[i] })]);
       }))
@@ -275,18 +720,120 @@
 
   function octaveChart(oct) {
     var max = Math.max.apply(null, oct.db), floor = max - 30;
-    var box = h('div', { class: 'octave', role: 'img', 'aria-label': '倍频程能量分布，相对最强的一带' });
+    var box = h('div', { class: 'octave', role: 'img', 'aria-label': octaveLabel(oct) });
     oct.db.forEach(function (v, i) {
       var fill = h('i');
       fill.style.height = Math.max(2, Math.round(100 * (v - floor) / (max - floor))) + '%';
       var hz = oct.hz[i];
-      box.appendChild(h('span', { class: 'octave-bar', title: (hz >= 1000 ? hz / 1000 + ' kHz' : hz + ' Hz') + ' · ' + (v - max).toFixed(1) + ' dB' }, [
+      box.appendChild(h('span', { class: 'octave-bar', title: hzName(hz) + ' · ' + (v - max).toFixed(1) + ' dB' }, [
         h('span', { class: 'octave-track' }, [fill]),
-        h('span', { class: 'octave-val num', text: (v - max <= -0.05 ? '−' + Math.abs(v - max).toFixed(0) : '0') }),
+        h('span', { class: 'octave-val num', text: relDb(v - max) }),
         h('span', { class: 'octave-hz', text: hz >= 1000 ? hz / 1000 + 'k' : String(hz) })
       ]));
     });
     return box;
+  }
+
+  /**
+   * 图里装不下的段落就左右滑动：图比外框宽时给外框打上 is-scrollable（图名里显示一句“可以左右滑动”），
+   * 外框也变成能用键盘聚焦、滚动的区域，名字就是图名
+   */
+  var chartSeq = 0;
+  function scroller(fig, box, capId) {
+    var sync = function () {
+      var more = box.scrollWidth > box.clientWidth + 1;
+      fig.classList.toggle('is-scrollable', more);
+      if (more) { box.setAttribute('tabindex', '0'); box.setAttribute('role', 'region'); box.setAttribute('aria-labelledby', capId); }
+      else { box.removeAttribute('tabindex'); box.removeAttribute('role'); box.removeAttribute('aria-labelledby'); }
+    };
+    if (typeof ResizeObserver === 'function') new ResizeObserver(sync).observe(box);
+    else setTimeout(sync, 0);
+  }
+  var SWIPE = '段落多，图可以左右滑动。';
+
+  /**
+   * 编曲图：一张真正的表格（读屏能按行列走），行是声部 / 能量层，列是段落；
+   * 格子的深浅和鼓型图同一套画法，数写在悬停提示和读屏文字里。两组行之间有一行组名；
+   * 段落多时表格比外框宽，左右滑动，行名那一列钉在左边
+   */
+  function arrangementChart(grid) {
+    var m = arrangementModel(grid);
+    if (!m) return null;
+    var n = m.cols.length, capId = 's2p-arr-cap-' + (++chartSeq);
+    var head = h('tr', {}, [h('td', { class: 'arr-corner' })].concat(m.cols.map(function (c) {
+      return h('th', { scope: 'col', class: 'arr-head' + (c.main ? ' is-main' : ''), title: c.label + ' · ' + c.time + ' 起' }, [
+        h('span', { class: 'arr-sec', text: c.label }), h('span', { class: 'arr-time num', text: c.time })
+      ]);
+    })));
+    var row = function (r) {
+      return h('tr', {}, [h('th', { scope: 'row', class: 'arr-label', text: r.label })].concat(r.cells.map(function (c) {
+        var fill = h('i');
+        fill.style.opacity = Math.max(0.04, c.v).toFixed(2);
+        return h('td', { class: 'arr-cell', title: c.title }, [h('span', { class: 'arr-box', 'aria-hidden': 'true' }, [fill]), h('span', { class: 'vh', text: c.text })]);
+      })));
+    };
+    var bodies = m.groups ? m.groups.map(function (g) {
+      return h('tbody', { class: 'arr-' + g.id }, [
+        h('tr', { class: 'arr-group' }, [h('th', { scope: 'rowgroup', colspan: String(n + 1) }, [h('span', { text: g.label })])])
+      ].concat(g.rows.map(row)));
+    }) : [h('tbody', {}, m.rows.map(row))];
+    var table = h('table', { class: 'arr', 'aria-labelledby': capId }, [h('thead', {}, [head])].concat(bodies));
+    table.style.setProperty('--n', n);
+    var box = h('div', { class: 's2p-arr table-scroll' + chartDensity(n) }, [table]);
+    var fig = h('figure', { class: 's2p-arr-fig' }, [
+      h('figcaption', { id: capId }, [arrangementCaption(grid), h('span', { class: 'scroll-hint', text: SWIPE })]),
+      box
+    ]);
+    scroller(fig, box, capId);
+    return fig;
+  }
+
+  /**
+   * 主旋律音域图：每段一根竖条（最低到最高），横线是中位音高，纵轴标 C；有图名，整张图一句读屏文字。
+   * 段落多时柱子有最小宽度，图在外框里左右滑动，纵轴钉在左边
+   */
+  function melodyChart(range) {
+    var m = melodyModel(range);
+    if (!m) return null;
+    var n = m.cols.length, capId = 's2p-mel-cap-' + (++chartSeq);
+    var box = h('div', { class: 'mel' + chartDensity(n), role: 'img', 'aria-label': melodyLabel(range) });
+    box.style.setProperty('--n', n);
+    var axis = h('div', { class: 'mel-axis' }), lines = h('div', { class: 'mel-grid' });
+    m.ticks.forEach(function (t) {
+      var lab = h('span', { class: 'num', text: t.name }), line = h('i');
+      lab.style.bottom = t.pos + '%'; line.style.bottom = t.pos + '%';
+      axis.appendChild(lab); lines.appendChild(line);
+    });
+    box.appendChild(axis);
+    box.appendChild(h('span', { class: 'mel-corner' }));
+    box.appendChild(lines);
+    m.cols.forEach(function (c, i) {
+      var col = h('span', { class: 'mel-col', title: c.label + ' · ' + c.text });
+      col.style.gridColumn = String(i + 2);
+      if (c.lo != null) {
+        var bar = h('i', { class: 'mel-bar' });
+        bar.style.bottom = c.bottom + '%'; bar.style.height = Math.max(1, c.top - c.bottom) + '%';
+        col.appendChild(bar);
+        if (c.med != null) { var med = h('i', { class: 'mel-med' }); med.style.bottom = c.med + '%'; col.appendChild(med); }
+        var top = h('span', { class: 'mel-hi num' + (c.peak ? ' is-peak' : '') + (c.key ? ' is-key' : ''), text: c.hiName });
+        top.style.bottom = c.top + '%';
+        col.appendChild(top);
+      } else col.appendChild(h('span', { class: 'mel-none', text: '—' }));
+      box.appendChild(col);
+      var lab = h('span', { class: 'mel-lab', text: c.label });
+      lab.style.gridColumn = String(i + 2);
+      box.appendChild(lab);
+    });
+    var wrap = h('div', { class: 'mel-scroll' }, [box]);
+    var fig = h('figure', { class: 's2p-melody' }, [
+      h('figcaption', { id: capId }, [
+        '主旋律音域：每一段一根色条，从这一段最低的音画到最高的音，横线是中位音高；条上标的是这一段的最高音，段落多、柱子窄时只标到达全曲最高音的那几段。纵轴标的是每个 C（C4 是中央 C）。',
+        h('span', { class: 'scroll-hint', text: SWIPE })
+      ]),
+      wrap
+    ]);
+    scroller(fig, wrap, capId);
+    return fig;
   }
 
   function analysisBlock(b, i, extra) {
@@ -295,15 +842,14 @@
       h('div', { class: 'reason-body' }, [
         h('span', { class: 'reason-label', text: '解读 ' + (i + 1) + ' · ' + b.title }),
         h('h3', { text: b.lead })
-      ].concat(b.body.map(voice)).concat([b.stats.length ? statsList(b.stats) : null]).concat(extra || []))
+      ].concat((b.body || []).map(voice)).concat([b.stats && b.stats.length ? statsList(b.stats) : null]).concat(extra || []))
     ]);
   }
-
-  var ROLE_ZH = { intro: '前奏', verse: '主歌', pre: '预副歌', build: '铺垫', chorus: '副歌', bridge: '桥段', breakdown: '抽空', interlude: '间奏', outro: '尾奏', loop: '循环', other: '过渡' };
 
   function render() {
     var res = state.res, track = state.track, f = res.f, d = res.d;
     var w = prompt.write(res, { vocal: state.vocal || undefined });
+    var roleName = sectionNamer(w.blocks, prompt.ROLE_ZH, prompt.ROLE_ZH_EDM);
     var root = el.result;
     root.textContent = '';
 
@@ -317,7 +863,7 @@
     play.addEventListener('click', function () { ui.togglePlay(track, 0, Infinity, play); });
     root.appendChild(h('div', { class: 'one' }, [h('div', { class: 'wrap' }, [
       h('span', { class: 'one-eyebrow', text: 'SONG2PROMPT' }),
-      h('h2', { class: 'one-name', text: track.name }),
+      h('h2', { class: 'one-name', tabindex: '-1', text: track.name }),
       h('p', { class: 'one-tag', text: w.quick }),
       h('div', { class: 'one-row' }, head.map(function (x) {
         return h('div', { class: 'one-fact' }, [h('span', { text: x[0] }), h('b', { text: x[1] })]);
@@ -332,18 +878,16 @@
     body.appendChild(h('section', { class: 'block', 'aria-labelledby': 's2p-h-prompts' }, [
       h('div', { class: 'block-head' }, [
         h('h2', { id: 's2p-h-prompts', text: '提示词' }),
-        h('p', { text: '顺序按 Suno 推荐的写法：曲风 → 速度 → 调 → 情绪 → 鼓与律动 → 人声 → 音色与制作。没写歌手名字：这些工具不认，也不该认。BPM 和调只是方向，生成出来的歌不一定严格照做。' })
+        h('p', { text: 'Suno 完整版的顺序按它推荐的写法：曲风 → 速度与律动 → 调与和声 → 情绪 → 人声或主旋律 → 配器 → 鼓 → 编曲 → 混音与空间。「完整描述」把量到的全部写成一份长文，不受字数上限，复刻时当说明书用。没写歌手名字：这些工具不认，也不该认。BPM 和调只是方向，生成出来的歌不一定严格照做。' })
       ]),
-      promptHost
+      promptHost,
+      h('p', { class: 's2p-live', role: 'status', 'aria-live': 'polite' })
     ]));
 
     // 3. 每个词从哪儿来
-    var tagHost = h('div');
+    var tagHost = h('div'), tagNote = h('p');
     body.appendChild(h('section', { class: 'block' }, [
-      h('div', { class: 'block-head' }, [
-        h('h2', { text: '每个词从哪儿来' }),
-        h('p', { text: '提示词里的每一个描述词，以及它背后量到的数。人声那一行是你选的，不是听出来的。' })
-      ]),
+      h('div', { class: 'block-head' }, [h('h2', { text: '每个词从哪儿来' }), tagNote]),
       tagHost
     ]));
 
@@ -353,8 +897,10 @@
     blocks.forEach(function (b, i) {
       var extra = [];
       if (b.id === 'form') extra.push(h('figure', { class: 's2p-chart' }, [h('figcaption', { text: '能量曲线：短时响度相对全曲平均（dB）。色带是段落，点一下听这一段。' }), chartHost]));
-      if (b.id === 'drums' && b.grid) extra.push(drumGrid(b.grid));
-      if (b.id === 'harmony' && b.progressions && b.progressions.length) extra.push(h('div', { class: 'chord-strips' }, b.progressions.map(chordStrip)));
+      if (b.id === 'drums' && b.grid) extra.push(drumGrid(b.grid, b.summary));
+      if (b.id === 'arrangement' && b.grid) extra.push(arrangementChart(b.grid));
+      if (b.id === 'melody' && b.range) extra.push(melodyChart(b.range));
+      if (b.id === 'harmony' && b.progressions && b.progressions.length) extra.push(h('div', { class: 'chord-strips' }, b.progressions.map(function (pr) { return chordStrip(pr, roleName); })));
       if (b.id === 'sound' && b.octave) extra.push(h('figure', { class: 's2p-octave' }, [h('figcaption', { text: '倍频程能量，相对最强的一带（dB）' }), octaveChart(b.octave)]));
       list.appendChild(analysisBlock(b, i, extra));
     });
@@ -371,30 +917,37 @@
     ]));
 
     root.hidden = false;
-    state.hosts = { prompt: promptHost, tag: tagHost };
+    state.hosts = { prompt: promptHost, tag: tagHost, tagNote: tagNote };
     renderPrompts(w);
 
     var sections = d.sections.map(function (sc) {
-      return { t: sc.start, len: Math.max(0.5, sc.end - sc.start), label: ROLE_ZH[sc.role] || '', title: ROLE_ZH[sc.role], cls: sc.role === 'chorus' || sc.role === 'loop' ? 'is-main' : 'is-alt' };
+      var name = roleName(sc.role);
+      return { t: sc.start, len: Math.max(0.5, sc.end - sc.start), label: name, title: name, cls: sc.role === 'chorus' || sc.role === 'loop' ? 'is-main' : 'is-alt' };
     });
     ui.energyChart(chartHost, { id: track.id, name: track.name, f: f }, { height: window.innerWidth < 600 ? 200 : 240, accent: true, bands: sections, track: track });
+    // 发起分析的按钮在听的时候被禁用，焦点掉到了 body：挪到结果的标题上，读屏从这儿接着念
+    var lost = document.activeElement;
+    var moveFocus = !lost || lost === document.body || el.upload.contains(lost);
     root.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' });
+    if (moveFocus) root.querySelector('.one-name').focus({ preventScroll: true });
   }
 
   /** 换人声只重写提示词和标签表，解读和图不动 */
   function renderPrompts(w) {
     if (!state.res || !state.hosts) return;
     if (!w) w = prompt.write(state.res, { vocal: state.vocal || undefined });
-    var promptHost = state.hosts.prompt, tagHost = state.hosts.tag;
+    var promptHost = state.hosts.prompt, tagHost = state.hosts.tag, tagNote = state.hosts.tagNote;
     var focusIdx = -1;
     var oldPick = promptHost.querySelector('.vocal-pick');
     if (oldPick && oldPick.contains(document.activeElement)) focusIdx = Array.prototype.indexOf.call(oldPick.querySelectorAll('.chip'), document.activeElement);
     promptHost.textContent = '';
-    promptHost.appendChild(vocalPicker());
+    promptHost.appendChild(vocalPicker(w.vocalHint));
     promptHost.appendChild(promptsSection(w));
     if (focusIdx >= 0) promptHost.querySelectorAll('.vocal-pick .chip')[focusIdx].focus();
     tagHost.textContent = '';
     tagHost.appendChild(tagTable(w));
+    tagNote.textContent = '提示词里的每一个描述词，以及它背后量到的数。人声那一行是你选的，不是听出来的。' +
+      (w.tags.some(function (t) { return t.group === 'elevate'; }) ? '类别写着「升华版」的几行只在升华版里：不是原曲的样子，是照着原曲量到的数往前推一步的建议。' : '');
   }
 
   function reset() {
@@ -405,6 +958,7 @@
     el.file.hidden = true;
     setStatus('');
     el.upload.scrollIntoView({ block: 'start' });
+    el.input.focus({ preventScroll: true });  // “换一首再来”随结果一起没了，焦点交给选文件
   }
 
   show(currentView());
