@@ -451,6 +451,45 @@ test('图表排版按段落数：超过 8 段窄屏竖排，超过 16 段宽屏�
   assert.equal(s2p.chartDensity(17), ' is-dense is-crowded');
 });
 
+test('制作人描述独占首行，旧结果缺少双语描述时仍以 Suno 卡片开头', () => {
+  const legacy = { suno: { full: 'x', short: 'y', exclude: 'vocals' } };
+  const original = s2p.cardPlan(legacy);
+  assert.deepEqual(s2p.cardPlan({ ...legacy, producer: { en: 'text', zh: '描述' } }), [{ id: 'producer', wide: true }, ...original]);
+  for (const producer of [undefined, {}, { en: '' }, { en: 'text' }, { zh: '描述' }]) {
+    assert.deepEqual(s2p.cardPlan({ ...legacy, producer }), original);
+  }
+});
+
+test('人声细节默认不选，从主唱切到纯音乐或不写人声后清空', () => {
+  const details = s2p.voiceDetailsFor('male');
+  assert.deepEqual(details, {});
+  details.language = 'mandarin';
+  for (const vocal of ['female', 'male', 'duet']) {
+    assert.deepEqual(s2p.voiceDetailsFor(vocal, details), { language: 'mandarin' });
+  }
+  for (const vocal of ['instrumental', '', undefined, 'unknown']) {
+    const cleared = s2p.voiceDetailsFor(vocal, details);
+    assert.equal(cleared, null);
+    assert.deepEqual(s2p.voiceDetailsFor('male', cleared), {});
+  }
+});
+
+test('人声校对菜单的选项唯一，每个选项都能对应一条人工确认的描述词', async () => {
+  const [{ res }] = await runs();
+  const fields = prompt.VOICE_DETAILS;
+  assert.ok(fields.length > 0);
+  assert.equal(new Set(fields.map(f => f.id)).size, fields.length);
+  for (const field of fields) {
+    assert.ok(field.id && field.label && field.choices.length);
+    assert.equal(new Set(field.choices.map(c => c.id)).size, field.choices.length);
+    for (const choice of field.choices) {
+      assert.ok(choice.id && choice.zh && choice.en);
+      const { tags } = prompt.write(res, { vocal: 'male', voiceDetails: { [field.id]: choice.id } });
+      assert.ok(tags.some(t => t.user && t.zh.includes(choice.zh) && t.en.includes(choice.en)), field.label + '/' + choice.zh);
+    }
+  }
+});
+
 test('提示词卡片的顺序：Suno 完整版 → 精简版（→ Exclude）→ 升华版 → 完整描述 → Udio → Musicful → 歌词框', () => {
   const P = { suno: { full: 'x', short: 'y' }, brief: { en: 'b' }, elevate: { en: 'e', changes: [{ en: 'c' }] } };
   assert.deepEqual(s2p.cardPlan(P).map(c => c.id), ['full', 'short', 'elevate', 'brief', 'udio', 'musicful', 'lyricsRich', 'lyricsBare']);
@@ -469,7 +508,7 @@ test('示例：三首 × 五种人声选择，卡片顺序都对；半宽的卡�
     for (const vocal of [undefined, 'female', 'male', 'duet', 'instrumental']) {
       const w = prompt.write(res, { vocal });
       const plan = s2p.cardPlan(w.prompts), ids = plan.map(c => c.id);
-      assert.deepEqual(ids.slice(0, 2), ['full', 'short'], spec.name);
+      assert.deepEqual(ids.slice(0, 3), ['producer', 'full', 'short'], spec.name);
       const at = id => ids.indexOf(id);
       if (w.prompts.elevate) assert.ok(at('elevate') > at('short') && at('elevate') < at('brief'), spec.name);
       assert.ok(at('brief') > 0 && at('brief') < at('udio') && at('udio') < at('musicful') && at('musicful') < at('lyricsRich'), spec.name);
@@ -496,6 +535,9 @@ test('页面文案只说量得到的：配器只列四类家族，不提没写�
   }
   assert.match(foot, /只在你的浏览器里分析，不会上传/);
   assert.match(foot, /升华版/);
+  assert.match(foot, /手动确认/);
+  assert.match(html, /src="js\/producer\.js"[\s\S]*src="js\/prompt\.js"[\s\S]*src="js\/s2p\.js"/);
   const lede = /<main id="view-s2p"[\s\S]*?<p class="lede">([\s\S]*?)<\/p>/.exec(html)[1];
   assert.match(lede, /浏览器里/);
+  assert.match(lede, /制作人描述/);
 });

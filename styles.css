@@ -298,7 +298,7 @@ a.wordmark { color: inherit; text-decoration: none; }
 .s2p-file[hidden] { display: none; }
 
 /* ---------- Song2Prompt：结果 ---------- */
-.one-fact { display: flex; flex-direction: column; gap: 2px; }
+.one-fact { display: flex; flex-direction: column; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
 .one-fact span { font-size: 0.75rem; letter-spacing: 0.06em; }
 .one-fact b { font-family: var(--font-display); font-weight: 900; font-size: 2rem; line-height: 1; font-variant-numeric: tabular-nums; }
 /* 品红底上，品红的焦点框看不见；标题只是读屏的落脚点，不画框 */
@@ -312,6 +312,12 @@ a.wordmark { color: inherit; text-decoration: none; }
 .chip { border: 1.5px solid var(--rule); background: none; border-radius: 999px; padding: 6px 14px; font-size: 0.875rem; font-weight: 600; color: var(--ink-2); cursor: pointer; }
 .chip:hover { border-color: var(--ink-3); color: var(--ink); }
 .chip[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: var(--bg); }
+.voice-details { flex-basis: 100%; min-width: 0; color: var(--ink-2); font-size: 0.875rem; }
+.voice-details summary { width: fit-content; color: var(--accent-ink); cursor: pointer; font-weight: 600; padding-block: 4px; }
+.voice-details p { color: var(--ink-3); font-size: 0.8125rem; }
+.voice-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); gap: 12px; margin-top: 10px; }
+.voice-fields label { min-width: 0; font-weight: 600; }
+.voice-fields select { display: block; width: 100%; padding: 8px; margin-top: 4px; font: 400 1rem var(--font-ui); color: var(--ink); background: var(--surface); border: 1px solid var(--rule); border-radius: 6px; }
 
 .prompts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 28px 32px; }
 .prompt-card { border-top: 3px solid var(--ink); padding-top: 12px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
@@ -325,6 +331,10 @@ a.wordmark { color: inherit; text-decoration: none; }
   white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink);
 }
 .prompt-zh { font-family: var(--font-voice); font-weight: 500; font-size: 0.9375rem; line-height: 1.8; color: var(--ink-2); }
+.prompt-producer { border-color: var(--accent); }
+.prompt-producer .prompt-tool { color: var(--accent-ink); }
+.prompt-producer .prompt-text { font-family: var(--font-ui); font-size: 1rem; }
+.prompt-producer .prompt-zh { overflow-wrap: anywhere; }
 .prompt-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .prompt-count { font-size: 0.75rem; color: var(--ink-3); }
 .copy { border: 1.5px solid var(--ink); background: none; border-radius: 4px; padding: 6px 14px; font-size: 0.8125rem; font-weight: 600; cursor: pointer; color: var(--ink); }

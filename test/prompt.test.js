@@ -1397,3 +1397,96 @@ test('不认识的人声选项（空串、none、拼错的值）当作不写人�
     }
   }
 });
+
+// 用另一种速度、调和段长做交叉验证。输入只有测量，不传音频文件名、歌词或作者。
+async function bandMix() {
+  const r = structuredClone(await heard(1)), { d, f } = r;
+  const [intro, verse, pre, , chorus, outro] = d.sections;
+  d.tempo.bpm = 152;
+  f.lufs = -10; f.lra = 3.8; f.onsetRate = 3.9;
+  d.pattern = d.songPattern = verse.pattern;
+  d.low.subShare = 0.13; d.texture.perc = 0.39;
+  d.chords.loop = {
+    chords: ['D', 'A/C♯', 'Bm', 'G'], lengths: [2, 2, 2, 2], bass: ['D', 'C♯', 'B', 'G'],
+    bars: 8, repeats: 4, cover: 0.91, confidence: 0.85, descending: true
+  };
+  pre.role = 'pre';
+  chorus.pattern = structuredClone(verse.pattern);
+  const last = structuredClone(chorus);
+  last.pattern.kickHits.push(8);
+  last.pattern.grid.kick[8] = 0.94;
+  d.sections = [intro, verse, pre, chorus, last, outro];
+  let b = 0;
+  const art = [];
+  for (const s of d.sections) {
+    s.b0 = b; b += s.bars; s.b1 = b;
+    s.start = s.b0 * 240 / 152; s.end = s.b1 * 240 / 152;
+    s.arr.width = s.role === 'chorus' ? 0.25 : 0.06;
+    s.arr.act = { distorted_guitar: 1 };
+    art.push(...Array(s.bars).fill(s === intro ? 'muted' : s.role === 'chorus' ? 'open' : null));
+  }
+  f.duration = outro.end;
+  d.instruments.layers = [{
+    id: 'distorted_guitar', en: 'distorted electric guitars', zh: '失真电吉他',
+    conf: 0.73, why: '前奏有 8 小节短闷音', share: 0.8, role: 'riff',
+    evidence: { mutedRiff: true, articulation: art, mutedBars: 8, openBars: 12 }
+  }];
+  d.instruments.bass = { kind: 'none' };
+  d.melody = { present: false, voiced: 0.37, phrasing: {
+    verse: { high: 59, short: 0.8, side: 0.16 }, chorus: { high: 64, short: 0.6, side: 0.72 },
+    rhythmic: true, lift: true, layered: true, preTail: { first: 0.12, last: 0.55, section: 2 }
+  } };
+  d.space.ending = { kind: 'ringout', fastStop: true, sec: 1.8, why: '末击后 0.25 秒电平掉了 20 dB' };
+  return r;
+}
+
+test('制作人描述按照实测写出转位、奏法、分段叠层以及末轮鼓型，所有卡片用同一组证据', async () => {
+  const r = await bandMix();
+  const out = prompt.write(r), p = out.prompts, en = p.producer.en;
+  for (const part of [/pop rock/i, /pop-punk/, /152 BPM/, /4\/4/, /D major/, /8-bar D–A\/C#–Bm–G/, /descending/,
+    /palm-muted/, /power chords/, /pre-chorus/, /higher hook/, /extra kick on beat 3/, /sharp stop/]) assert.match(en, part);
+  assert.doesNotMatch(en, /duet|vocals|Mandarin|rapper|singing|hard rock|aggressive|beatless|undefined|NaN/i);
+  assert.match(p.producer.zh, /D–A\/C♯–Bm–G/);
+  assert.equal(out.structure.list.filter(s => s.tag === 'Chorus').length, 2);
+  assert.match(p.lyrics.rich, /Chorus 2: .*extra kick on 3/);
+  assert.match(p.suno.full, /D–A\/C#–Bm–G/);
+  assert.doesNotMatch(p.brief.en, /No steady loop|No steady lead line/);
+  assert.deepEqual(block(out, 'harmony').progressions[0].roman, ['I', 'V⁶', 'vi', 'IV']);
+  assert.ok(out.tags.every(t => !t.zh.includes('，')));
+  assert.deepEqual(prompt.write(r), out);
+});
+
+test('弱证据不外推，调性不稳、自由速度及转调时不套用跨段和声', async () => {
+  const original = await bandMix();
+  for (const change of [r => r.d.key.clarity = 0.2, r => r.d.tempo.free = true,
+    r => r.d.sections[3].key = { tonic: 10, mode: 'major', name: 'B♭ 大调', clarity: 0.9 },
+    r => r.d.chords.loop.confidence = 0.2, r => r.d.chords.loop.repeats = 1]) {
+    const p = prompt.write(variant(original, change)).prompts;
+    for (const t of [p.producer.en, p.suno.full, p.udio.en]) assert.doesNotMatch(t, /A\/C#/);
+  }
+  const p = prompt.write(variant(original, r => {
+    r.d.melody.phrasing = null; r.d.instruments.layers = [];
+    r.d.sections[4].pattern = r.d.sections[3].pattern;
+    r.d.sections.forEach(s => s.arr.width = null);
+  })).prompts;
+  assert.doesNotMatch(p.producer.en, /pop-punk|muted|overdriven|layers|higher hook|extra kick|wider/);
+});
+
+test('制作人描述与 Suno 都区分选择与测量，未选、纯音乐、未知选项不会夹带人声细节', async () => {
+  const res = await bandMix();
+  const voiceDetails = { language: 'mandarin', tone: 'grainy', delivery: 'melodicRap', layers: 'doubled', adlibs: 'english' };
+  const out = prompt.write(res, { vocal: 'male', voiceDetails });
+  const p = out.prompts;
+  for (const t of [p.producer.en, p.suno.full, p.udio.en, p.brief.en]) {
+    for (const part of [/Mandarin/, /male vocals/i, /melodic rap/i, /grainy/, /doubled/, /English ad-libs/]) assert.match(t, part);
+    assert.doesNotMatch(t, /duet|female/i);
+  }
+  assert.equal(out.tags.filter(t => t.user).length, 6);
+  assert.ok(p.suno.full.length <= 1000 && p.suno.short.length <= 200 && p.udio.en.length <= 1100);
+  assert.ok(out.tags.filter(t => t.user).every(t => t.why.includes('你选')));
+  for (const vocal of [undefined, 'instrumental', 'unknown', 'constructor']) {
+    assert.deepEqual(prompt.write(res, { vocal, voiceDetails }), prompt.write(res, { vocal }));
+  }
+  assert.deepEqual(prompt.write(res, { vocal: 'male', voiceDetails: { tone: 'unknown', language: '<input>' } }),
+    prompt.write(res, { vocal: 'male' }));
+});
