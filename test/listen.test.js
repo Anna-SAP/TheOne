@@ -293,18 +293,22 @@ test('半拍错位：没有咔哒声的底鼓 + 反拍开镲，网格挪回拍�
   assert.equal(d.pattern.offbeatHats, true);
 });
 
-test('中途换速度：90 → 140，报出两个速度，不再标成稳定', async () => {
+test('中途换速度：90 → 140，两段各报自己的速度（不混八度），换过速度的那一段不报鼓型和和弦循环', async () => {
   const m = mix(100);
   m.drums(90, 0, 50, { kick: [0, 8], snare: [4, 12], hat: [0, 2, 4, 6, 8, 10, 12, 14] });
   m.drums(140, 50, 100, { kick: [0, 4, 8, 12], snare: [4, 12], hat: [2, 6, 10, 14] });
   const { d } = await listenTo(m);
   assert.ok(Array.isArray(d.tempo.changing) && d.tempo.changing.length === 2, JSON.stringify(d.tempo.changing));
   const [a, b] = d.tempo.changing;
-  // 两个速度各自可能差一个八度，但彼此不是 2:1，也不相等
-  assert.ok([90, 180, 45].some(v => Math.abs(a - v) / v < 0.03), `前半段 ${a}`);
-  assert.ok(Math.abs(b / a - 1) > 0.15 && Math.abs(b / a - 2) > 0.15 && Math.abs(b / a - 0.5) > 0.08, `${a} → ${b}`);
+  // 全曲的网格是 140 的一半（70）：140 那一段照样报 140，不跟着全曲报成 70
+  assert.ok(Math.abs(a - 90) / 90 < 0.03, `前半段 ${a}`);
+  assert.ok(Math.abs(b - 140) / 140 < 0.03, `后半段 ${b}`);
   assert.equal(d.tempo.free, true);
   assert.equal(d.tempo.reliable, false);
+  // 前半段的小节是按另一个速度铺的：鼓型和和弦循环都不在上面读
+  const off = d.sections.filter(s => Math.min(s.end, 50) - s.start > 0.5 * (s.end - s.start));
+  assert.ok(off.length >= 1, d.sections.map(s => s.start).join(' '));
+  off.forEach(s => { assert.equal(s.pattern, null); assert.deepEqual(s.chords, []); assert.equal(s.chordRepeats, 0); assert.equal(s.chordCover, 0); });
 });
 
 test('转调：C 大调 48 秒后转到 E 大调，转调前那一段带上自己的调', async () => {
@@ -380,4 +384,200 @@ test('拍号：没有和声的 4/4 鼓循环不会翻成 3/4；带鼓的 3/4 还
     if (k % 3 === 0) { const c = TRIADS[P[(k / 3) % 4]]; c.forEach(n => waltz.note(t, 3 * b, n, 0.05)); waltz.note(t, 3 * b, c[0] - 24, 0.12); }
   }
   assert.equal((await listenTo(waltz)).d.meter, 3);
+});
+
+// ---------- 旋律、配器、空间三个模块接进来以后 ----------
+
+/** 结果里所有数都是有限数（或 null） */
+function assertFinite(obj, path) {
+  if (obj === null || obj === undefined) return;
+  if (typeof obj === 'number') { assert.ok(Number.isFinite(obj), `${path} = ${obj}`); return; }
+  if (typeof obj === 'object') for (const k of Object.keys(obj)) assertFinite(obj[k], path + '.' + k);
+}
+const numOrNull = (x, path) => assert.ok(x === null || Number.isFinite(x), `${path} = ${x}`);
+
+test('新字段：每首示例都带主旋律、配器、空间，每个段落都带 arr，类型都对、没有 NaN', async () => {
+  for (let i = 0; i < demo.DEMOS.length; i++) {
+    const { res: { d } } = await heard(i), name = demo.DEMOS[i].name;
+    // 主旋律：melody.js 的结果原样放进来，逐段的读数和段落一一对应
+    assert.equal(typeof d.melody.present, 'boolean', name);
+    assert.ok(Array.isArray(d.melody.notes) && d.melody.notes.length > 0, name);
+    assert.equal(d.melody.sections.length, d.sections.length, name);
+    assertFinite(d.melody, name + '.melody');
+    // 配器：只列置信度 ≥ 0.45 的家族；逐小节活跃度和小节对齐；打击乐的逐段标记和段落对齐
+    const ins = d.instruments;
+    assert.ok(Array.isArray(ins.layers), name);
+    for (const L of ins.layers) {
+      assert.equal(typeof L.id, 'string');
+      assert.ok(L.conf >= 0.45 && L.conf <= 1, `${name} ${L.id} ${L.conf}`);
+      assert.ok(typeof L.en === 'string' && typeof L.zh === 'string' && typeof L.why === 'string', `${name} ${L.id}`);
+      assert.equal(ins.perBar[L.id].length, d.bars.length, `${name} ${L.id} 逐小节`);
+    }
+    assert.ok(['sub', 'synth', 'plucked', 'none'].includes(ins.bass.kind), ins.bass.kind);
+    assert.equal(ins.perc.perSection.length, d.sections.length, name);
+    assertFinite(ins, name + '.instruments');
+    // 空间：约定的那几项都在（逐段的在 arr 里）
+    for (const k of ['reverb', 'echo', 'width', 'noise', 'wobble', 'sweeps', 'risers', 'gaps', 'ending', 'intro']) assert.ok(k in d.space, `${name} 缺 space.${k}`);
+    for (const k of ['sweeps', 'risers', 'gaps']) assert.ok(Array.isArray(d.space[k]), `${name} space.${k}`);
+    assert.ok(['fade', 'ringout', 'cold', 'loop'].includes(d.space.ending.kind), `${name} 结尾 ${d.space.ending.kind}`);
+    assert.ok(['cold', 'fadein', 'filtered', 'sparse', 'full'].includes(d.space.intro.kind), `${name} 开头 ${d.space.intro.kind}`);
+    assert.equal(d.space.error, undefined, d.space.error);
+    assert.equal(ins.error, undefined, ins.error);
+    assertFinite(d.space, name + '.space');
+    // 每段的编曲
+    const ids = ins.layers.map(L => L.id);
+    d.sections.forEach((s, k) => {
+      const a = s.arr, where = `${name} 第 ${k + 1} 段`;
+      assert.ok(a, where + ' 缺 arr');
+      assert.ok(a.layers.every(id => ids.includes(id)), where + ' 只列报出来的乐器');
+      const prev = k ? d.sections[k - 1].arr.layers : [];
+      assert.deepEqual(a.enter, k ? a.layers.filter(id => !prev.includes(id)) : [], where + ' enter');
+      assert.deepEqual(a.exit, k ? prev.filter(id => !a.layers.includes(id)) : [], where + ' exit');
+      for (const id of ids) assert.equal(a.layers.includes(id), a.act[id] >= 0.5, where + ' ' + id);
+      assert.ok(a.lead === null || (a.lead.voiced >= 0 && a.lead.voiced <= 1), where + ' lead');
+      for (const b of ['sub', 'low', 'harm', 'perc', 'high']) numOrNull(a.levels[b], where + ' levels.' + b);
+      for (const b of ['level', 'width', 'bright', 'density']) numOrNull(a[b], where + ' ' + b);
+      for (const b of ['crashIn', 'fillOut', 'riserOut']) assert.equal(typeof a[b], 'boolean', where + ' ' + b);
+      assert.ok(Number.isFinite(a.gapOut) && a.gapOut >= 0, where + ' gapOut');
+      assert.ok(a.sweep === null || a.sweep === 'open' || a.sweep === 'close', where + ' sweep');
+      assertFinite(a, where + '.arr');
+    });
+    // 示例都是铺底和弦从头铺到尾的合成器编曲（配器模块自己的测试里也是这样）
+    assert.ok(ids.includes('pad'), `${name}: ${ids.join(',')}`);
+  }
+  // 示例 A：副歌比主歌响，arr 里的电平也这么说；前奏没有主旋律
+  const a = (await heard(0)).res.d;
+  const lv = role => a.sections.filter(s => s.role === role).map(s => s.arr.level);
+  assert.ok(Math.min(...lv('chorus')) - Math.max(...lv('verse')) > 3, `副歌 ${lv('chorus')} 主歌 ${lv('verse')}`);
+  assert.ok(a.sections[0].arr.lead === null || a.sections[0].arr.lead.lo === null, '前奏没有主旋律');
+});
+
+// 示例的主旋律（照抄 demo.js 的 lead 设定：[拍, 音阶级数, 时值]，基准 MIDI 72 + 12 × 八度 + 主音，每两小节一遍）
+const LEADS = {
+  verse: { lead: [[0, 0, 1], [1.5, 2, 0.5], [2, 1, 1], [3, 0, 1], [4, 2, 1], [5.5, 4, 0.5], [6, 2, 2]], oct: 0 },
+  chorus: { lead: [[0, 4, 0.5], [0.5, 4, 0.5], [1, 6, 1], [2, 4, 0.5], [2.5, 2, 0.5], [3, 4, 1], [4, 7, 1.5], [5.5, 6, 0.5], [6, 4, 1], [7, 2, 1]], oct: 1 },
+  bridge: { lead: [[0, 2, 2], [2, 3, 2], [4, 4, 2], [6, 3, 2]], oct: 0 },
+  loop: { lead: [[0, 0, 0.5], [1, 2, 0.5], [2, 0, 0.5], [3, 4, 0.5], [4, 0, 0.5], [5, 2, 0.5], [6, 0, 0.5], [7, 6, 0.5]], oct: 0 },
+  intro: { lead: null }
+};
+const SCALE = { minor: [0, 2, 3, 5, 7, 8, 10], major: [0, 2, 4, 5, 7, 9, 11] };
+function knownLead(spec) {
+  const beat = 60 / spec.bpm, bar = 4 * beat, sc = SCALE[spec.mode], out = [];
+  let t = 0;
+  spec.sections.forEach((s, si) => {
+    const k = LEADS[s.kind];
+    for (let b = 0; k.lead && b < s.bars; b += 2) for (const n of k.lead) {
+      if (n[0] >= s.bars * 4 - b * 4) continue;
+      const deg = n[1], i = ((deg % 7) + 7) % 7;
+      out.push({ dur: n[2] * beat * 0.9, midi: 72 + 12 * k.oct + spec.tonic + sc[i] + 12 * Math.floor(deg / 7), section: si });
+    }
+    t += s.bars * bar;
+  });
+  return out;
+}
+/** 按时值加权的分位数 */
+function wp(notes, p) {
+  const a = notes.map(n => ({ v: n.midi, w: n.dur })).sort((x, y) => x.v - y.v), tot = a.reduce((s, x) => s + x.w, 0);
+  let acc = 0;
+  for (const x of a) { acc += x.w; if (acc >= p * tot - 1e-9) return x.v; }
+  return a[a.length - 1].v;
+}
+
+test('主旋律：经过真实的跟拍和分段，示例的音域、中位音、每段的音区都对得上写进去的主旋律', async () => {
+  for (let i = 0; i < demo.DEMOS.length; i++) {
+    const { res: { d } } = await heard(i), spec = demo.DEMOS[i], known = knownLead(spec), m = d.melody;
+    assert.equal(m.present, true, spec.name);
+    assert.ok(Math.abs(m.hi - wp(known, 0.95)) <= 1, `${spec.name}: 上沿 ${m.hi} vs ${wp(known, 0.95)}`);
+    assert.ok(m.median >= wp(known, 0.4) - 1 && m.median <= wp(known, 0.6) + 1, `${spec.name}: 中位 ${m.median}`);
+    // 下沿：主旋律休止时铺底和弦的最高声部会被接上，会偏低几个半音（melody.js 的已知局限）
+    const kLo = wp(known, 0.05);
+    assert.ok(m.lo <= kLo + 1 && m.lo >= kLo - 5, `${spec.name}: 下沿 ${m.lo} vs ${kLo}`);
+    // 段落数和示例一致（前面的测试保证），逐段对：有主旋律的主歌 / 副歌，arr.lead 的中位音 ±1 个半音
+    spec.sections.forEach((s, si) => {
+      if (s.kind !== 'verse' && s.kind !== 'chorus') return;
+      const lead = d.sections[si].arr.lead, kn = known.filter(n => n.section === si);
+      assert.ok(lead && lead.voiced > 0.4, `${spec.name} 第 ${si + 1} 段 ${s.kind}`);
+      assert.ok(Math.abs(lead.median - wp(kn, 0.5)) <= 1, `${spec.name} 第 ${si + 1} 段 ${s.kind}: ${lead.median} vs ${wp(kn, 0.5)}`);
+    });
+  }
+  // 示例 A 的副歌高一个八度
+  const a = (await heard(0)).res.d.sections;
+  const med = role => a.find(s => s.role === role).arr.lead.median;
+  assert.ok(med('chorus') - med('verse') >= 10, `副歌 ${med('chorus')} 主歌 ${med('verse')}`);
+});
+
+test('进度：从 0 附近一路只增不减走到 1；没有拍子的白噪声里三个模块都不报东西', async () => {
+  const m = mix(40, 3), seen = [];
+  for (let i = 0; i < m.x.length; i++) m.x[i] = 0.3 * (2 * m.r() - 1);
+  const { d } = await listen.deepListen(m.out(), p => seen.push(p));
+  assert.ok(seen.length > 10 && seen[0] < 0.1, `${seen.length} 次，第一次 ${seen[0]}`);
+  for (let i = 1; i < seen.length; i++) assert.ok(seen[i] >= seen[i - 1], `第 ${i} 次进度往回走：${seen[i - 1]} → ${seen[i]}`);
+  assert.equal(seen[seen.length - 1], 1);
+  assert.equal(d.melody.present, false);
+  assert.deepEqual(d.instruments.layers, []);
+  assert.deepEqual(d.space.risers, []);
+  assert.deepEqual(d.space.sweeps, []);
+  d.sections.forEach(s => { assert.deepEqual(s.arr.layers, []); assert.equal(s.arr.lead, null); });
+});
+
+test('页面在细听引擎之前加载旋律、配器、空间三个模块', () => {
+  const html = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'index.html'), 'utf8');
+  const order = [...html.matchAll(/<script src="js\/([a-z0-9]+)\.js"><\/script>/g)].map(x => x[1]);
+  for (const mod of ['melody', 'timbre', 'space']) {
+    assert.ok(order.includes(mod), `缺少 js/${mod}.js`);
+    assert.ok(order.indexOf(mod) < order.indexOf('listen'), `${mod} 要在 listen 之前`);
+  }
+});
+
+/** 四阶巴特沃斯低通（两级二阶，Q = 0.707），原地改 */
+function lowpass4(x, fc) {
+  const w = 2 * Math.PI * fc / SR, al = Math.sin(w) / (2 * Math.SQRT1_2), c = Math.cos(w), a0 = 1 + al;
+  const b0 = (1 - c) / 2 / a0, b1 = (1 - c) / a0, a1 = -2 * c / a0, a2 = (1 - al) / a0;
+  for (let k = 0; k < 2; k++) {
+    let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+    for (let i = 0; i < x.length; i++) { const v = b0 * x[i] + b1 * x1 + b0 * x2 - a1 * y1 - a2 * y2; x2 = x1; x1 = x[i]; y2 = y1; y1 = v; x[i] = v; }
+  }
+}
+
+test('高频被切掉的鼓（4 kHz 四阶低通，踩镲几乎听不见）：2、4 拍军鼓和速度照样读得出；144 的半速律动照样记成 72', async () => {
+  const bb = mix(50);
+  bb.drums(90, 0, 50, { kick: [0, 8], snare: [4, 12], hat: [0, 2, 4, 6, 8, 10, 12, 14] });
+  bb.chords(90, 0, 50, ['Am', 'F', 'C', 'G'], { amp: 0.04 });
+  lowpass4(bb.x, 4000);
+  const a = (await listenTo(bb)).d;
+  assert.ok(Math.abs(a.tempo.bpm - 90) < 0.5, `速度 ${a.tempo.bpm}`);
+  assert.ok(a.pattern, '有鼓型');
+  assert.equal(a.pattern.backbeat, true);
+  sameSet(a.pattern.kickHits, [0, 8]);
+  assert.ok(a.pattern.snareHits.includes(4) && a.pattern.snareHits.includes(12), `军鼓 ${a.pattern.snareHits}`);
+  // 144 BPM 的半速律动（军鼓只在第 3 拍）：以前判半速要先过 hasKit，低通后过不了，就成了“144 BPM、没有鼓”
+  const ht = mix(50);
+  ht.drums(144, 0, 50, { kick: [0, 6, 10], snare: [8], hat: [0, 2, 4, 6, 8, 10, 12, 14] });
+  ht.chords(144, 0, 50, ['Am', 'F', 'C', 'G'], { amp: 0.04 });
+  lowpass4(ht.x, 4000);
+  const h = (await listenTo(ht)).d;
+  assert.ok(Math.abs(h.tempo.bpm - 72) < 0.5, `速度 ${h.tempo.bpm}`);
+  assert.equal(h.tempo.halved, true);
+  assert.ok(h.pattern && h.pattern.backbeat, '半速记谱后军鼓在 2、4 拍');
+  sameSet(h.pattern.kickHits, [0, 3, 5, 8, 11, 13]);
+});
+
+test('高频被切掉的扫弦（卡普拉斯–斯特朗、弦间 20 ms、4 kHz 低通）：读数和低通过的鼓一样弱，但读不出 2、4 拍军鼓，不给鼓型', async () => {
+  const x = new Float32Array(50 * SR), r = rng(7), b = 60 / 100;
+  const ks = (s0, f, amp) => {
+    const L = Math.max(2, Math.floor(SR / f)), buf = new Float32Array(L + 1), n = Math.min(x.length - s0, Math.round(1.2 * SR));
+    for (let i = 0; i <= L; i++) buf[i] = r() * 2 - 1;
+    for (let i = 0, p = 0; i < n; i++) { const nx = (p + 1) % (L + 1), v = buf[p]; buf[p] = 0.997 * 0.5 * (v + buf[nx]); x[s0 + i] += amp * v * Math.min(1, (n - i) / 200); p = nx; }
+  };
+  const shapes = [[48, 52, 55, 60, 64, 67], [45, 52, 57, 60, 64, 69], [41, 48, 53, 57, 60, 65], [43, 47, 50, 55, 59, 67]];
+  // 八分音符扫弦：拍上下扫、拍间上扫，1、3 拍最重
+  for (let k = 0; k * b / 2 < 49.4; k++) {
+    const down = k % 2 === 0, sh = shapes[Math.floor(k / 8) % 4], acc = k % 4 === 0 ? 1 : down ? 0.6 : 0.4;
+    sh.forEach((m, j) => ks(Math.round((k * b / 2 + 0.02 * (down ? j : sh.length - 1 - j) + 0.003 * (r() - 0.5)) * SR), midiHz(m), 0.06 * acc));
+  }
+  lowpass4(x, 4000);
+  const { d } = await listen.deepListen({ channels: [x], sampleRate: SR });
+  assert.ok(Math.abs(d.tempo.bpm - 100) < 1, `速度 ${d.tempo.bpm}`);
+  assert.equal(d.pattern, null);
+  d.sections.forEach(s => assert.equal(s.pattern, null));
 });

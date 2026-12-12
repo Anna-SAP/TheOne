@@ -24,6 +24,8 @@
   /** 梯形：a→b 上升，b→c 满分，c→d 下降 */
   function trap(x, a, b, c, d) { return x <= b ? ramp(x, a, b) : 1 - ramp(x, c, d); }
   function mean(a) { var s = 0; for (var i = 0; i < a.length; i++) s += a[i]; return a.length ? s / a.length : 0; }
+  /** 真的是一个数（null、undefined、NaN 都不算；isFinite(null) 会把 null 当成 0） */
+  function isNum(x) { return typeof x === 'number' && isFinite(x); }
   function n0(x) { return String(Math.round(x)); }
   function n1(x) { return (Math.round(x * 10) / 10).toFixed(1); }
   function n2(x) { return (Math.round(x * 100) / 100).toFixed(2); }
@@ -69,6 +71,33 @@
     return b + ['', 'e', '&', 'a'][s];
   }
   function posList(steps) { return steps.map(posName).join('、'); }
+
+  // ---------- listen 新加的三份测量：主旋律、配器、空间（没有就是 null / 空：老结果或模块没加载） ----------
+
+  /** 主旋律：present 并且音域是数，才拿来写 */
+  function melodyOf(d) {
+    var m = d.melody;
+    if (!m || !m.present || !isNum(m.lo) || !isNum(m.hi) || !isNum(m.median)) return null;
+    return m;
+  }
+  /**
+   * 配器：只要置信度 ≥ 0.45 的家族。≥ 0.65 用确定的说法（en / zh），0.45–0.65 用含糊的说法（enSoft / zhSoft），更低一个字都不写
+   */
+  var LAYER_SURE = 0.65, LAYER_SOFT = 0.45;
+  function layersOf(d) {
+    var I = d.instruments;
+    if (!I || !Array.isArray(I.layers)) return [];
+    return I.layers.filter(function (L) { return L && L.conf >= LAYER_SOFT && L.en; }).map(function (L) {
+      var sure = L.conf >= LAYER_SURE;
+      return { id: L.id, conf: L.conf, sure: sure, en: sure ? L.en : L.enSoft || L.en, zh: sure ? L.zh : L.zhSoft || L.zh, role: L.role, share: L.share, why: L.why || '', evidence: L.evidence || {} };
+    }).sort(function (a, b) { return b.conf - a.conf; });
+  }
+  /** 贝斯类型：同样按置信度分确定 / 含糊；kind 'none' 或说不准就是 null */
+  function bassOf(d) {
+    var B = d.instruments && d.instruments.bass;
+    if (!B || !B.kind || B.kind === 'none' || !(B.conf >= LAYER_SOFT) || !B.en) return null;
+    return B;
+  }
 
   function features(res) {
     var f = res.f, d = res.d;
@@ -118,9 +147,47 @@
       human: !!(drums && t.bpm && t.drift != null && t.drift >= 0.0012 && t.drift <= 0.01 && !t.free && !(t.changing && t.changing.length === 2)),
       secs: secs, lift: lift, drumLift: drumLift,
       loop: !!d.loop,
-      roles: uniq(secs.map(function (s) { return s.role; }))
+      roles: uniq(secs.map(function (s) { return s.role; })),
+      // 主旋律、配器、空间（listen 新加的；没有就是 null / 空）
+      mel: atonal ? null : melodyOf(d), layers: noise ? [] : layersOf(d), tbass: noise ? null : bassOf(d),
+      tperc: drums && d.instruments && d.instruments.perc ? d.instruments.perc : null, space: d.space || null,
+      measured: { melody: d.melody !== undefined && d.melody !== null, instruments: !!d.instruments, space: !!d.space }
     };
   }
+  /** 某个乐器家族报出来了（置信度 ≥ 0.45）就返回它 */
+  function layer(F, id) { for (var i = 0; i < F.layers.length; i++) if (F.layers[i].id === id) return F.layers[i]; return null; }
+  function layerConf(F, id) { var L = layer(F, id); return L ? L.conf : 0; }
+  /** 混响类型（只在 space 下了结论时有） */
+  function revClass(F) { return F.space && F.space.reverb && F.space.reverb.class || null; }
+
+  // 音区（不分男女，只看主旋律的中位音高，MIDI 数）：< 55（G3 以下）低音区，55–61 中低音区，62–68（D4–G♯4）中音区，
+  // 69–75（A4–D♯5）中高音区，≥ 76（E5 起）高音区
+  var REGISTER = [
+    { max: 55, en: 'low', zh: '低音区' }, { max: 62, en: 'low-mid', zh: '中低音区' }, { max: 69, en: 'mid', zh: '中音区' },
+    { max: 76, en: 'upper-mid', zh: '中高音区' }, { max: Infinity, en: 'high', zh: '高音区' }
+  ];
+  function register(midi) { for (var i = 0; i < REGISTER.length; i++) if (midi < REGISTER[i].max) return REGISTER[i]; return REGISTER[REGISTER.length - 1]; }
+  // 用户选了女声 / 男声时的声部名，只按量到的主旋律中位音高（MIDI）：
+  //   女声：≤ 64（E4）alto，65–69（F4–A4）mezzo，≥ 70（B♭4）soprano；
+  //   男声：≤ 55（G3）bass，56–60（A♭3–C4）baritone，61–66（C♯4–F♯4）tenor，≥ 67（G4）high tenor。
+  //   和选择对不上（女声中位 ≤ 57 即 A3 或 ≥ 82 即 B♭5、男声中位 ≥ 72 即 C5）：量到的多半不是这条人声（伴奏乐器或八度读错），不写声部也不写音域
+  function voiceType(vocal, med) {
+    if (vocal === 'female') {
+      if (med <= 57 || med >= 82) return null;
+      return med <= 64 ? { en: 'alto', zh: '女低音' } : med <= 69 ? { en: 'mezzo', zh: '女中音' } : { en: 'soprano', zh: '女高音' };
+    }
+    if (vocal === 'male') {
+      if (med >= 72) return null;
+      return med <= 55 ? { en: 'bass', zh: '男低音' } : med <= 60 ? { en: 'baritone', zh: '男中音' } : med <= 66 ? { en: 'tenor', zh: '男高音' } : { en: 'high tenor', zh: '高位男高音' };
+    }
+    return null;
+  }
+  // 音域超过两个八度加一个全音（26 个半音）：一个人唱不了这么宽，多半混进了别的声部或八度读错，音域不写进 Style
+  var SPAN_SANE = 26;
+  // 能唱到的音（不算哨音）：C2（36）到 E6（88）。量到的音域超出这一段，就不当成人声的音域写
+  var SING_LO = 36, SING_HI = 88;
+  // 主旋律像人声的程度低于 0.4（钢琴、合成器、弦乐那种稳定的音高）：用户选了人声，也不把这条旋律的音域算到人声头上
+  var VOCAL_LIKE_MIN = 0.4;
 
   // ---------- 段落小工具 ----------
 
@@ -360,13 +427,37 @@
       // 没有鼓组的长音、钢琴、噪声不该落到摇滚
       gate: function (F) { return !F.drums || F.fo ? 0.2 : F.sub > 0.45 ? 0.4 : 1; },
       parts: function (F) {
-        return [
+        var P = [
           [1.5, F.bb ? 1 : (F.hasPattern || !F.drums) ? 0.3 : 0.6, F.bb ? '2、4 拍军鼓' : '鼓被中频盖住，图形读不清', ''],
           lowPart(1.5, F.lra, 3.5, 7, '从头到尾都很满（起伏只有 ' + n1(F.lra) + ' LU）', '段落起伏 ' + n1(F.lra) + ' LU，不够满'),
           [1.2, trap(F.perc, 0.25, 0.32, 0.48, 0.55), '持续音和打击乐各占一半（打击乐 ' + pct(F.perc) + '）', '打击乐占 ' + pct(F.perc)],
           lowPart(1, F.sub, 0.15, 0.35, '超低频很少（' + pct(F.sub) + '），低频在 60 Hz 以上', '超低频占 ' + pct(F.sub) + '，太深'),
           rampPart(0.8, F.onsetRate, 2.5, 4, '每秒 ' + n1(F.onsetRate) + ' 个起音，很密', '每秒只有 ' + n1(F.onsetRate) + ' 个起音'),
           bpmPart(0.6, F, 80, 95, 150, 175, '摇滚')
+        ];
+        // 听出了失真吉他才加这一条（没听出的不扣分：干净的电吉他这里认不出来）
+        var dist = layer(F, 'distorted_guitar');
+        if (dist && dist.sure) P.push(isPart(1.5, true, '听出失真电吉他（置信度 ' + n2(dist.conf) + '）'));
+        return P;
+      },
+      refine: function (F) {
+        var dist = layer(F, 'distorted_guitar');
+        if (dist && dist.sure) return { en: 'hard rock', zh: '硬摇滚（Hard Rock）', why: '失真电吉他撑满中频，置信度 ' + n2(dist.conf) + '：' + dist.why };
+        return null;
+      }
+    },
+    {
+      // 金属：失真吉他是硬门槛，再看失真噪声多不多、母带响不响、和声是不是围着一两个和弦的 riff 转
+      id: 'metal', en: 'metal', zh: '金属（Metal）', family: 'band',
+      gate: function (F) { var d = layer(F, 'distorted_guitar'); return d && d.sure && F.drums ? 1 : 0; },
+      parts: function (F) {
+        var dc = layerConf(F, 'distorted_guitar');
+        return [
+          rampPart(2, dc, 0.72, 0.85, '失真电吉他置信度 ' + n2(dc) + '，大半首都在', '失真吉他置信度只有 ' + n2(dc)),
+          rampPart(1.2, F.flat, 0.07, 0.11, '频谱平坦度 ' + n2(F.flat) + '：失真噪声成分很多', '频谱平坦度只有 ' + n2(F.flat) + '，失真不够重'),
+          rampPart(1, F.lufs, -13, -9.5, '母带很响（' + lufsStr(F.lufs) + ' LUFS）', '母带不够响（' + lufsStr(F.lufs) + ' LUFS）'),
+          lowPart(0.8, F.chg, 0.15, 0.4, '和弦几乎不动（每小节换 ' + n2(F.chg) + ' 次），靠 riff 推进', '和弦在走（每小节换 ' + n2(F.chg) + ' 次），不像 riff 音乐'),
+          rampPart(0.8, F.bright, -12, -8.5, '高频很冲（' + brightStr(F) + '）', '高频不够冲（' + brightStr(F, true) + '）')
         ];
       },
       refine: function () { return null; }
@@ -385,6 +476,24 @@
       refine: function () { return null; }
     },
     {
+      // 钢琴独奏：要听出钢琴（琴弦的非谐和），没有鼓组，低音区就是钢琴左手，也没有别的声部。
+      // 排在新古典前面：同分时按“钢琴独奏”报，新古典作为第二曲风
+      id: 'piano', en: 'solo piano', zh: '钢琴独奏（Solo Piano）', family: 'score',
+      gate: function (F) { var p = layer(F, 'piano'); return !p || F.drums ? 0 : p.sure ? 1 : 0.6; },
+      parts: function (F) {
+        var p = layer(F, 'piano'), others = F.layers.filter(function (L) { return L.id !== 'piano'; });
+        var B = F.d.instruments && F.d.instruments.bass;
+        return [
+          rampPart(2, p ? p.conf : 0, 0.5, 0.65, p ? '听出钢琴（置信度 ' + n2(p.conf) + '，琴弦的非谐和）' : '', '钢琴的证据不够'),
+          isPart(1.2, !others.length, '没有听出钢琴以外的声部', '还有' + others.map(function (L) { return L.zh; }).join('、')),
+          isPart(1, !F.tbass, B && B.kind === 'none' && B.conf >= LAYER_SURE ? '低音区的音和钢琴一样起音后衰减：是钢琴左手，没有单独的贝斯' : '低音区没有单独的贝斯', '低音区还有一条单独的贝斯'),
+          lowPart(0.8, F.sub, 0.03, 0.1, '没有超低频（' + pct(F.sub) + '）', '有超低频（' + pct(F.sub) + '）'),
+          rampPart(0.8, F.plr, 11, 15, '峰值比响度高 ' + plrStr(F.plr) + ' dB，琴的动态没压', '峰值只比响度高 ' + plrStr(F.plr) + ' dB，压过')
+        ];
+      },
+      refine: function () { return null; }
+    },
+    {
       id: 'neoclassical', en: 'neoclassical', zh: '新古典（Neoclassical）', family: 'score',
       gate: function (F) { return F.drums ? 0 : 1; },
       parts: function (F) {
@@ -394,6 +503,65 @@
           rampPart(1.2, F.plr, 13, 17, '峰值比响度高 ' + plrStr(F.plr) + ' dB，没有压缩', '峰值只比响度高 ' + plrStr(F.plr) + ' dB，压过'),
           lowPart(1, F.lufs, -20, -14, '响度只有 ' + lufsStr(F.lufs) + ' LUFS，没按流行母带做', '响度 ' + lufsStr(F.lufs) + ' LUFS，按古典录音来说偏响'),
           lowPart(0.8, F.perc, 0.12, 0.25, '几乎全是持续音（打击乐 ' + pct(F.perc) + '）', '打击乐占 ' + pct(F.perc))
+        ];
+      },
+      refine: function () { return null; }
+    },
+    {
+      // 原声民谣：没有鼓组，也没有电子声部（铺底、确定的合成器领奏、超低频）、失真和确定的钢琴；
+      // 跟着稳定的拍子在弹，动态自然、母带不压，高频偏暖，空间近（混响没被判成板式以上），和声以三和弦为主。
+      // 吉他本身认不出来（扫弦时差在真实录音里分不开），所以这只是“像原声民谣”的判断，描述词里不写吉他
+      id: 'folk', en: 'acoustic folk', zh: '原声民谣（Acoustic Folk）', family: 'band',
+      gate: function (F) {
+        var sl = layer(F, 'synth_lead'), pi = layer(F, 'piano');
+        if (F.drums || F.noise || !F.bpm || layer(F, 'pad') || layer(F, 'distorted_guitar') || (pi && pi.sure) || (sl && sl.sure)) return 0;
+        // 板式以上的长混响是配乐的空间，不是民谣贴耳的近场
+        var rc = revClass(F), wet = rc === 'plate' || rc === 'hall' || rc === 'huge';
+        return (F.free ? 0.5 : 1) * (wet ? 0.7 : 1);
+      },
+      parts: function (F) {
+        var rc = revClass(F), wet = rc === 'plate' || rc === 'hall' || rc === 'huge';
+        return [
+          lowPart(1.5, F.sub, 0.08, 0.2, '几乎没有超低频（' + pct(F.sub) + '）', '超低频占 ' + pct(F.sub) + '，不像原声乐器'),
+          rampPart(1, F.plr, 9, 12, '峰值比响度高 ' + plrStr(F.plr) + ' dB，动态自然', '峰值只比响度高 ' + plrStr(F.plr) + ' dB'),
+          lowPart(0.8, F.lufs, -12, -9, '母带不压（' + lufsStr(F.lufs) + ' LUFS）', '母带压得很响（' + lufsStr(F.lufs) + ' LUFS）'),
+          lowPart(0.8, F.bright, -16, -12, '高频偏暖（' + brightStr(F) + '）', '高频偏亮（' + brightStr(F, true) + '）'),
+          [1, F.bpm ? trap(F.bpm, 60, 72, 130, 150) : 0, n0(F.bpm) + ' BPM，跟着稳定的拍子在弹', F.bpm ? n0(F.bpm) + ' BPM，对民谣来说偏快' : ''],
+          isPart(0.8, !wet, '空间近，混响不长', wet ? '混响很长（约 ' + n1(F.space.reverb.rt) + ' 秒），更像配乐的空间' : ''),
+          lowPart(0.6, F.seventh, 0.3, 0.45, '和声以三和弦为主（七音 ' + pct(F.seventh) + '）', pct(F.seventh) + ' 的和弦带七音，更偏爵士')
+        ];
+      },
+      refine: function () { return null; }
+    },
+    {
+      // Chillout：2、4 拍或半速的鼓（不是四踩），70–105 BPM，母带很轻、高频收着、七和弦有颜色、鼓不抢戏、超低频不重
+      id: 'chillout', en: 'chillout', zh: '弛放（Chillout）', family: 'chill',
+      gate: function (F) { return F.drums && (F.bb || F.ht) && !F.fo && !F.dem && !layer(F, 'distorted_guitar') ? 1 : 0; },
+      parts: function (F) {
+        return [
+          bpmPart(1.5, F, 62, 75, 100, 112, 'Chillout'),
+          lowPart(1.2, F.lufs, -17, -13, '母带很轻（' + lufsStr(F.lufs) + ' LUFS），没往响里做', '母带偏响（' + lufsStr(F.lufs) + ' LUFS）'),
+          lowPart(1, F.bright, -15, -12, '高频收着（' + brightStr(F) + '）', '高频偏亮（' + brightStr(F, true) + '）'),
+          rampPart(0.8, F.seventh, 0.12, 0.25, pct(F.seventh) + ' 的和弦带七音', '七和弦只有 ' + pct(F.seventh)),
+          [0.8, trap(F.perc, 0.2, 0.28, 0.45, 0.55), '鼓不抢戏（打击乐占 ' + pct(F.perc) + '）', '打击乐占 ' + pct(F.perc)],
+          lowPart(0.8, F.sub, 0.25, 0.45, '超低频不重（' + pct(F.sub) + '）', '超低频很重（' + pct(F.sub) + '）')
+        ];
+      },
+      refine: function () { return null; }
+    },
+    {
+      // 酒廊爵士：七和弦占三成以上是硬门槛；再看有没有一条器乐领奏、速度、摇摆、段落起伏小、旋律大跳多（像即兴）
+      id: 'lounge', en: 'lounge jazz', zh: '酒廊爵士（Lounge Jazz）', family: 'jazz',
+      gate: function (F) { return F.tonal && F.seventh >= 0.3 && !F.fo && !F.dem && !layer(F, 'distorted_guitar') ? 1 : 0; },
+      parts: function (F) {
+        var M = F.mel, inst = !!(M && M.vocalLike < 0.55 && M.steady >= 0.5);
+        return [
+          rampPart(2, F.seventh, 0.3, 0.42, pct(F.seventh) + ' 的和弦带七音：爵士和声', '七和弦只有 ' + pct(F.seventh)),
+          [1, F.swing ? ramp(F.swing.pct, 52, 58) : 0, F.swing ? '摇摆 ' + F.swing.pct + '%' : '', '没有摇摆'],
+          isPart(1, inst, M ? '主旋律像一件乐器在领奏（音高稳的长音占 ' + pct(M.steady) + '）' : '', '没有一条器乐领奏'),
+          bpmPart(1, F, 60, 72, 115, 130, '酒廊爵士'),
+          lowPart(0.6, F.lra, 4, 8, '段落之间起伏小（' + n1(F.lra) + ' LU）', '段落起伏 ' + n1(F.lra) + ' LU'),
+          rampPart(0.6, M ? M.leap : 0, 0.3, 0.5, M ? '旋律大跳多（' + pct(M.leap) + ' 的音程在四度以上），像即兴' : '', '旋律大跳不多')
         ];
       },
       refine: function () { return null; }
@@ -561,7 +729,7 @@
     var sparse = F.onsetRate < 2 ? quiet + '，留白多' : quiet + '，能量收着';
     var T = [];
     function add(en, zh, why) { T.push({ en: en, zh: zh, why: why, group: 'mood', slot: 'mood', pri: T.length === 0 ? 80 : T.length === 1 ? 72 : 40, short: T.length < 2 }); }
-    var beat = primary.family === 'hiphop' || primary.family === 'edm' || primary.family === 'latin';
+    var beat = primary.family === 'hiphop' || primary.family === 'edm' || primary.family === 'latin' || primary.family === 'chill';
     if (!F.tonal) {
       // 调性不清楚（或者根本没有音高），大小调靠不住：只按能量说
       var cw = (F.noise ? '整段接近宽频噪声（平坦度 ' + n2(F.flat) + '），听不出调' : F.atonal ? '几乎全是打击乐（占 ' + pct(F.perc) + '），听不出调' : '调性不清晰（' + n2(F.clarity) + '）') + '，只按能量判断：' + eWhy;
@@ -691,10 +859,10 @@
     function add(en, zh, why, slot, pri, short, group) { T.push({ en: en, zh: zh, why: why, group: group || (slot === 'instrument' ? 'instrument' : 'sound'), slot: slot, pri: pri, short: !!short }); }
     // 低频是配器的一部分（贝斯 / 超低频），放在配器的位置上。
     // 超低频：只说量到的长短和多少，不按曲风猜是不是 808；整段是噪声时，低频也只是噪声的一部分
+    // 低频的量（d.low）和贝斯的类型（timbre）合成一句，见 bassTag
+    var bt = bassTag(F);
+    if (bt) add(bt[0], bt[1], bt[2], 'instrument', 56, true);
     if (!F.noise) {
-      if (F.sub >= 0.5 && F.sustain >= 0.6) add('deep sustained sub bass', '持续的超低频', '60 Hz 以下占低频能量的 ' + pct(F.sub) + '，持续度 ' + pct(F.sustain), 'instrument', 56, true);
-      else if (F.sub >= 0.45) add('deep sub bass', '深沉的超低频', '60 Hz 以下占低频能量的 ' + pct(F.sub), 'instrument', 56, true);
-      else if (F.sub <= 0.12 && F.drums) add('tight mid-bass', '紧实的中低频贝斯', '超低频只占 ' + pct(F.sub) + '，低频集中在 60–250 Hz', 'instrument', 56, true);
       // 超低频有一定分量、却是一下一下的：跟着底鼓和贝斯的起音走
       if (F.drums && F.sub >= 0.25 && F.sustain <= 0.35) add('short, punchy low-end hits', '短促有力的低频', '超低频占低频的 ' + pct(F.sub) + '，持续度只有 ' + pct(F.sustain) + '：低频一下一下地跟着起音走', 'instrument', 34);
     }
@@ -735,7 +903,214 @@
       if (F.wLow < 0.02 && F.drums && F.sub >= 0.1) add('mono low end', '低频收在正中', '150 Hz 以下侧声道只占 ' + pct(F.wLow), 'mix', 14);
       else if (F.wLow >= 0.15) add('stereo-wide low end', '低频也铺得很开', '150 Hz 以下侧声道占 ' + pct(F.wLow), 'mix', 24);
     }
-    if (F.penta >= 0.58 && !F.atonal) add('pentatonic melody', '五声音阶旋律', pct(F.penta) + ' 的音高能量落在五声音阶上', 'melody', 50, false, 'melody');
+    // 听出了主旋律就按旋律的音来数五声（melodyTags 里），没有才按整首的音高能量
+    if (F.penta >= 0.58 && !F.atonal && !(F.mel && F.mel.scale)) add('pentatonic melody', '五声音阶旋律', pct(F.penta) + ' 的音高能量落在五声音阶上', 'melody', 50, false, 'melody');
+    return T;
+  }
+
+  /**
+   * 低频的那一条描述词：d.low 量到的超低频分量（多少、长短）和 timbre 听出的贝斯类型合成一句。
+   * 贝斯类型要置信度 ≥ 0.65 才写；“拨弦感”只在有鼓组的歌里写（没有鼓时低音区常是键盘、手风琴、大提琴的左手，衰减的包络分不开）；
+   * 超低频是持续的长音、贝斯却读成拨弦式：两个测量打架，只留 d.low 的那句
+   */
+  function bassTag(F) {
+    if (F.noise) return null;
+    var low = F.sub >= 0.5 && F.sustain >= 0.6 ? 'sus' : F.sub >= 0.45 ? 'deep' : F.sub <= 0.12 && F.drums ? 'tight' : null;
+    var B = F.tbass, kind = B && B.conf >= LAYER_SURE && !(B.kind === 'plucked' && !F.drums) ? B.kind : null;
+    if (kind === 'plucked' && low === 'sus') kind = null;
+    var lowWhy = low === 'sus' ? '60 Hz 以下占低频能量的 ' + pct(F.sub) + '，持续度 ' + pct(F.sustain) : low === 'deep' ? '60 Hz 以下占低频能量的 ' + pct(F.sub) : low === 'tight' ? '超低频只占 ' + pct(F.sub) + '，低频集中在 60–250 Hz' : '';
+    var bWhy = kind ? B.why + '（贝斯类型置信度 ' + n2(B.conf) + '）' : '';
+    var why = [lowWhy, bWhy].filter(Boolean).join('；');
+    if (kind === 'sub' && B.glide >= 0.3) return ['gliding sub bass', '带滑音的超低频贝斯', why];
+    var W = {
+      sus: { synth: ['deep sustained synth bass', '持续的合成器超低频'], _: ['deep sustained sub bass', '持续的超低频'] },
+      deep: { plucked: ['deep plucky bass', '深沉的拨弦感贝斯'], synth: ['deep synth bass', '深沉的合成器贝斯'], _: ['deep sub bass', '深沉的超低频'] },
+      tight: { plucked: ['tight, plucky mid-bass', '紧实的拨弦感中低频贝斯'], synth: ['tight synth bass', '紧实的合成器贝斯'], _: ['tight mid-bass', '紧实的中低频贝斯'] },
+      none: { plucked: ['plucky bass', '拨弦感的贝斯'], synth: ['synth bass', '合成器贝斯'] }
+    }[low || 'none'];
+    var w = W[kind] || W._;
+    return w ? [w[0], w[1], why] : null;
+  }
+
+  /** 每类段落的主旋律：中位音高（按小节数 × 有旋律的比例加权）和最高音；这一类段落几乎没有旋律就是 null */
+  function roleLead(F, role) {
+    var num = 0, den = 0, hi = null, lo = null;
+    F.secs.forEach(function (s) {
+      var L = s.arr && s.arr.lead;
+      if (s.role !== role || !L || !isNum(L.median) || !(L.voiced >= 0.1)) return;
+      var w = Math.max(1, s.bars || 1) * L.voiced;
+      num += L.median * w; den += w;
+      if (isNum(L.hi)) hi = hi == null ? L.hi : Math.max(hi, L.hi);
+      if (isNum(L.lo)) lo = lo == null ? L.lo : Math.min(lo, L.lo);
+    });
+    return den ? { median: num / den, hi: hi, lo: lo } : null;
+  }
+
+  /** 主旋律的几个读数换成中文依据（描述词、完整描述、旋律块共用） */
+  function melWhy(M) {
+    var v = M.vibrato || {};
+    return {
+      range: '主旋律稳健音域 ' + noteName(M.lo, 1) + '–' + noteName(M.hi, 1) + '（按时值取 5% 和 95% 分位，跨 ' + M.span + ' 个半音），中位 ' + noteName(M.median, 1),
+      vib: '0.3 秒以上的长音里 ' + pct(v.share || 0) + ' 带颤音' + (v.rate ? '，约 ' + n1(v.rate) + ' Hz、上下 ' + n0(v.extent || 0) + ' 音分' : ''),
+      glide: pct(M.glide) + ' 的换音是滑过去的（不是跳过去的）',
+      steady: pct(M.steady) + ' 的长音音高抖动不到 8 音分'
+    };
+  }
+
+  /**
+   * 旋律与人声：用户选了人声（女 / 男 / 对唱）才把音域和唱法算到人声头上；声部名按 voiceType 的数字规则。
+   * 没选人声（或选了纯音乐）只说“主旋律”在哪个音区，不提人声。音程、乐句、节奏、五声、动机两种情况都写
+   */
+  function melodyTags(F, opts, primary) {
+    var M = F.mel, T = [];
+    if (!M) return T;
+    var sung = opts.vocal === 'female' || opts.vocal === 'male' || opts.vocal === 'duet';
+    function add(en, zh, why, pri, slot, short) { T.push({ en: en, zh: zh, why: why, group: 'melody', slot: slot, pri: pri, short: !!short }); }
+    var W = melWhy(M), rangeEn = noteName(M.lo) + '–' + noteName(M.hi), rangeZh = noteName(M.lo, 1) + '–' + noteName(M.hi, 1), sane = M.span <= SPAN_SANE, reg = register(M.median);
+    var v = M.vibrato || {}, vl = M.vocalLike || 0;
+    // 选了人声，并且量到的旋律能当成这条人声：像人声（≥ 0.4）、音区和男女选择对得上（对唱不分声部）
+    var vt = sung ? voiceType(opts.vocal, M.median) : null;
+    if (sung && !(vl >= VOCAL_LIKE_MIN && (vt || opts.vocal === 'duet'))) sung = false;
+    var singable = sane && M.lo >= SING_LO && M.hi <= SING_HI;
+    if (sung) {
+      var rangeNote = sane ? (singable ? '' : '；高低两头超出了人声能唱到的 C2–E6，多半混进了伴奏的音，音域不写') : '；跨度超过两个八度，多半混进了别的声部，音域不写';
+      if (vt) add(vt.en + ' range' + (singable ? ' ' + rangeEn : ''), vt.zh + '音域' + (singable ? ' ' + rangeZh : ''),
+        W.range + '：按中位音高读成' + vt.zh + '的音区（只读音区，男女是你选的）' + rangeNote, 70, 'vocal', true);
+      else if (singable) add('melody range ' + rangeEn, '旋律音域 ' + rangeZh, W.range, 66, 'vocal');
+      // 主旋律像人声（≥ 0.45）才把颤音、滑音算到人声的唱法上
+      if (vl >= 0.45) {
+        if (v.share >= 0.18 && v.extent >= 15) add('expressive vibrato', '明显的颤音', W.vib, 52, 'vocal');
+        else if (v.share >= 0.1) add('light vibrato', '轻微的颤音', W.vib, 40, 'vocal');
+        else if (v.share < 0.05 && M.steady >= 0.5) add('straight-toned delivery', '直声几乎不加颤音', W.vib + '，' + W.steady, 40, 'vocal');
+        if (M.glide >= 0.35) add('smooth slides between notes', '音与音之间常滑上去', W.glide, 46, 'vocal');
+      }
+    } else {
+      var chosen = opts.vocal === 'female' || opts.vocal === 'male' || opts.vocal === 'duet';
+      var notVoice = chosen ? '；你选了人声，但这条旋律' + (vl < VOCAL_LIKE_MIN ? '不像人声（像人声程度 ' + n2(vl) + '）' : '的音区和你选的' + VOCALS[opts.vocal].zh + '对不上') + '，只当主旋律写' : '';
+      if (sane) add('lead melody in the ' + reg.en + ' register (' + rangeEn + ')', '主旋律在' + reg.zh + '（' + rangeZh + '）', W.range + notVoice, 62, 'melody', true);
+      else add('lead melody centred on ' + noteName(M.median), '主旋律围绕 ' + noteName(M.median, 1), W.range + '；跨度超过两个八度，多半混进了别的声部，只报中位' + notVoice, 50, 'melody');
+      if (v.share >= 0.18 && v.extent >= 15 && M.glide >= 0.3) add('lead line with vibrato and slides', '主旋律带颤音和滑音', W.vib + '；' + W.glide, 44, 'melody');
+      else if (v.share >= 0.18 && v.extent >= 15) add('lead line with vibrato', '主旋律带颤音', W.vib, 40, 'melody');
+      else if (M.glide >= 0.35) add('gliding lead line', '主旋律多滑音', W.glide, 40, 'melody');
+      else if (v.share >= 0.1) add('lead line with light vibrato', '主旋律带一点颤音', W.vib, 34, 'melody');
+    }
+    var hw = hookWord(primary), hz = hw === 'drop' ? 'Drop' : '副歌';
+    var slot = sung ? 'vocal' : 'melody';
+    // 副歌冲到全曲最高音：最高的长音落在副歌，并且比主歌最高音还高 2 个半音以上
+    var vL = roleLead(F, 'verse'), cL = roleLead(F, 'chorus');
+    var pk = M.peak, pkSec = pk && F.secs[pk.section];
+    // 最高音要在稳健音域上方 3 个半音以内（再高多半是泛音或别的声部），算到人声头上时还得唱得到
+    if (F.bpm && pk && pkSec && pkSec.role === 'chorus' && vL && vL.hi != null && pk.midi >= vL.hi + 2 && sane && pk.midi <= M.hi + 3 && (!sung || pk.midi <= SING_HI)) {
+      add(hw + ' melody soars to ' + noteName(pk.midi), hz + '旋律冲到 ' + noteName(pk.midi, 1), time(pk.t) + ' ' + hz + '里的最高长音是 ' + noteName(pk.midi, 1) + '，主歌最高只到 ' + noteName(vL.hi, 1), 48, slot);
+    }
+    // 主歌压低、副歌抬高：两类段落的中位音高差 3 个半音以上
+    if (F.bpm && vL && cL && cL.median - vL.median >= 3 && sane) {
+      var up = cL.median - vL.median;
+      add(up >= 11 ? hw + ' melody jumps up an octave' : 'low verses, higher ' + hw + ' melody', up >= 11 ? hz + '旋律整体抬高一个八度' : '主歌压低、' + hz + '旋律抬高',
+        '主歌旋律中位 ' + noteName(vL.median, 1) + '，' + hz + ' ' + noteName(cL.median, 1) + '（高 ' + n0(up) + ' 个半音）', 46, slot);
+    }
+    // 音程：级进为主 / 大跳多
+    if (M.stepwise >= 0.62) add('mostly stepwise melody', '旋律以级进为主', pct(M.stepwise) + ' 的相邻音程在全音以内', 42, 'melody');
+    else if (M.leap >= 0.45 && M.stepwise <= 0.35) add('leaping melody with wide intervals', '大跳多的旋律', pct(M.leap) + ' 的相邻音程在四度以上（常见的最大跳进 ' + M.bigLeap + ' 个半音），级进只占 ' + pct(M.stepwise), 42, 'melody');
+    // 节奏：落在拍外多、还常抢拍是切分；几乎都落在拍上是“踩着拍子唱 / 奏”；随机落点大约 75% 在拍外，所以门槛要高
+    // 拍子是自由的（rubato）或没有拍子：“拍上 / 拍外”无从谈起
+    if (M.offbeat != null && F.bpm && !F.free && !F.changing) {
+      if (M.offbeat >= 0.65 && M.anticip >= 0.15) add('syncopated phrasing', '切分的乐句', pct(M.offbeat) + ' 的音落在反拍或十六分的 e / a 上，' + pct(M.anticip) + ' 提前半拍或一个十六分抢进来', 44, 'melody');
+      else if (M.anticip >= 0.3) add('phrases pushed ahead of the beat', '乐句常抢在拍前', pct(M.anticip) + ' 的音提前半拍或一个十六分抢进来', 40, 'melody');
+      else if (M.offbeat <= 0.35) add('on-the-beat phrasing', '踩在拍上的乐句', '只有 ' + pct(M.offbeat) + ' 的音落在拍外', 30, 'melody');
+    }
+    var phr = '乐句中位 ' + n1(M.phrase) + ' 秒' + (M.phraseBars ? '（约 ' + n1(M.phraseBars) + ' 小节）' : '');
+    if (M.phrase >= 2.5) add('long flowing phrases', '长线条的乐句', phr, 34, 'melody');
+    else if (M.phrase > 0 && M.phrase <= 0.9) add('short, punchy phrases', '短促的乐句', phr, 34, 'melody');
+    if (M.density >= 3) add('busy, rhythmic melody', '音符密集的旋律', '有旋律的时间里每秒 ' + n1(M.density) + ' 个音', 36, 'melody');
+    else if (M.density > 0 && M.density <= 1.4) add('sparse melody with long held notes', '音少、长音多的旋律', '有旋律的时间里每秒只有 ' + n1(M.density) + ' 个音', 36, 'melody');
+    if (M.repeat >= 0.3) add('repeating melodic motif', '反复出现的旋律动机', pct(M.repeat) + ' 的乐句在别处以同样的音程和节奏再出现', 38, 'melody');
+    var sc = M.scale;
+    // 音阶：随便一条调内旋律大约 70% 落在五声上，所以 90% 以上才算五声旋律
+    if (sc && sc.penta >= 0.9 && F.tonal) add('pentatonic melody', '五声音阶旋律', '主旋律 ' + pct(sc.penta) + ' 的时值落在五声音阶上', 50, 'melody');
+    if (sc && sc.blue >= 0.15 && F.tonal && F.mode === 'major') add('blue-note colour in the melody', '旋律里有布鲁斯音', '主旋律 ' + pct(sc.blue) + ' 的时值落在大调的 ♭3、♭5、♭7 上', 36, 'melody');
+    return T;
+  }
+
+  /** 某个乐器家族只在副歌里出现：按段落里的活跃小节占比（section.arr.act）看；整首都在或说不清就不加 */
+  function layerWhere(F, id, primary) {
+    var none = { en: '', zh: '', why: '' };
+    var secs = F.secs.filter(function (s) { return s.arr && s.arr.act && isNum(s.arr.act[id]) && s.role !== 'intro' && s.role !== 'outro'; });
+    if (secs.length < 3) return none;
+    var on = secs.filter(function (s) { return s.arr.act[id] >= 0.5; });
+    var rolesOn = uniq(on.map(function (s) { return s.role; })), rolesOff = uniq(secs.filter(function (s) { return s.arr.act[id] < 0.5; }).map(function (s) { return s.role; }));
+    if (rolesOn.length === 1 && rolesOn[0] === 'chorus' && rolesOff.indexOf('chorus') < 0 && rolesOff.length) {
+      var hw = hookWord(primary), hz = hw === 'drop' ? 'Drop' : '副歌';
+      return { en: ' in the ' + hw + 's', zh: hz + '里的', why: '；只在' + hz + '里活跃（' + on.length + ' 段' + hz + '里一半以上的小节都在），' + rolesOff.map(function (r) { return ROLE_ZH[r] || r; }).join('、') + '里没有' };
+    }
+    return none;
+  }
+
+  /** 配器：timbre 报出来的乐器家族（置信度 ≥ 0.65 直说，0.45–0.65 含糊地说），按置信度排 */
+  function instrumentTags(F, primary) {
+    var T = [];
+    function add(en, zh, why, pri, short) { T.push({ en: en, zh: zh, why: why, group: 'instrument', slot: 'instrument', pri: pri, short: !!short }); }
+    var piano = layer(F, 'piano');
+    if (piano && piano.sure && F.layers.length === 1 && !F.drums && !F.tbass) {
+      // 曲风已经是“钢琴独奏”就不再重复一遍
+      if (primary.id !== 'piano') add('solo piano', '钢琴独奏', '置信度 ' + n2(piano.conf) + '：' + piano.why + '；没有听出别的声部，低音区是钢琴左手', 68, true);
+      return T;
+    }
+    F.layers.forEach(function (x, i) {
+      var where = layerWhere(F, x.id, primary);
+      add(x.en + where.en, where.zh + x.zh, '置信度 ' + n2(x.conf) + (x.sure ? '' : '，不算高，用含糊的说法') + '：' + x.why + where.why, x.sure ? 66 - 2 * i : 48 - i, x.sure && i === 0);
+    });
+    var B = F.tbass;
+    if (B && B.walking >= 0.5) add('walking bass line', '行走低音', pct(B.walking) + ' 的拍子上低音按级进走动', 40);
+    else if (B && B.pedal) add('pedal-point bass', '持续低音', '和弦在换，低音一直按着同一个音', 30);
+    return T;
+  }
+
+  /** 打击乐细节：拍手、滚奏、段落开头的镲、段落之间的加花（timbre 的测量；没有鼓组就一条都没有） */
+  function percTags(F) {
+    var T = [], P = F.tperc;
+    if (!P || !F.drums) return T;
+    function add(en, zh, why, pri) { T.push({ en: en, zh: zh, why: why, group: 'rhythm', slot: 'drums', pri: pri }); }
+    var why = P.why || {}, ps = P.perSection || [];
+    var nCrash = ps.filter(function (s) { return s.crashIn; }).length, nFill = ps.filter(function (s) { return s.fillOut; }).length;
+    // 拍手：检测器要很肯定才说（≥ 0.7），否则仍按“军鼓（或拍手）”说
+    if (P.clap >= 0.7 && F.bb) add('handclaps on the backbeat', '2、4 拍上是拍手', why.clap || '', 46);
+    if (P.rolls) add('rapid hi-hat rolls', '比十六分更密的踩镲滚奏', why.rolls || '', 44);
+    if (P.fills >= 0.5 && nFill >= 2) add('drum fills into new sections', '段落之间有鼓加花', why.fills || '', 32);
+    if (P.crash >= 0.5 && nCrash >= 2) add('crash cymbals mark new sections', '新段落开头一记镲', why.crash || '', 30);
+    return T;
+  }
+
+  /** 空间与效果：混响（space 下了结论才写）、跟速度同步的延迟、lo-fi 截顶、黑胶噼啪、底噪 */
+  var REVERB_WORD = {
+    dry: ['dry, upfront mix', '干声贴耳的混音'], room: ['short room reverb', '短的房间混响'], plate: ['medium-length reverb', '中等长度的混响'],
+    hall: ['long hall reverb', '大厅式的长混响'], huge: ['huge cavernous reverb', '超大空间的混响']
+  };
+  function echoName(beats) {
+    var names = [[0.25, '16th-note delay', '十六分音符的延迟'], [1 / 3, 'triplet delay', '三连音的延迟'], [0.5, '8th-note delay', '八分音符的延迟'], [0.75, 'dotted-8th delay', '附点八分音符的延迟'],
+      [1, 'quarter-note delay', '四分音符的延迟'], [1.5, 'dotted-quarter delay', '附点四分音符的延迟']];
+    for (var i = 0; i < names.length; i++) if (Math.abs(beats - names[i][0]) < 0.04) return names[i];
+    return [beats, 'tempo-synced delay', '跟速度同步的延迟'];
+  }
+  function spaceTags(F) {
+    var T = [], S = F.space;
+    if (!S) return T;
+    function add(en, zh, why, pri) { T.push({ en: en, zh: zh, why: why, group: 'space', slot: 'mix', pri: pri }); }
+    var R = S.reverb;
+    if (R && R.class && REVERB_WORD[R.class]) add(REVERB_WORD[R.class][0], REVERB_WORD[R.class][1], R.why, 45);
+    if (S.echo && S.echo.beats > 0) { var e = echoName(S.echo.beats); add(e[1], e[2], S.echo.why || '回声和原声相隔 ' + n2(S.echo.beats) + ' 拍', 40); }
+    // 声像的分工：和声（持续音为主的瞬间）铺得很开，鼓（打击乐为主的瞬间的高频）收在中间
+    var Wd = S.width;
+    if (Wd && F.drums && isNum(Wd.harm) && isNum(Wd.perc) && Wd.harm >= 0.2 && Wd.perc <= 0.06) {
+      add('wide stereo chords, centred drums', '鼓居中的宽和声', '持续音为主的瞬间侧声道占 ' + pct(Wd.harm) + '，打击乐为主的瞬间 4 kHz 以上侧声道只占 ' + pct(Wd.perc), 36);
+    }
+    var N = S.noise;
+    if (N && !F.noise) {
+      if (N.lofi) add('lo-fi, band-limited top end', '高频被截掉的 lo-fi 质感', N.why, 44);
+      if (N.crackle) add('vinyl crackle', '黑胶噼啪声', N.why, 42);
+      // 安静处 4 kHz 以上的底子不到全曲中位电平以下 48 dB：底噪听得见
+      if (isNum(N.hiss) && N.hiss >= -48) add('audible background hiss', '听得见的底噪', N.why, 30);
+    }
     return T;
   }
 
@@ -757,14 +1132,37 @@
         if (s.role === last.role) last.slopeEnd = s.slope;
         // 鼓型只从同名段落借：并进来的碎段不代表这一段
         if (!last.pattern && s.pattern && last.role === s.role) last.pattern = s.pattern;
+        last.raws.push(s);
         return;
       }
       out.push({ role: s.role, start: s.start, end: s.end, bars: s.bars, loudSum: s.loud * s.bars, drumSum: s.drums * s.bars, loSum: bd.lo * s.bars, hiSum: bd.hi * s.bars,
-        pattern: s.pattern, letter: s.letter, slope: s.slope, slopeEnd: s.slope, src: s });
+        pattern: s.pattern, letter: s.letter, slope: s.slope, slopeEnd: s.slope, src: s, raws: [s] });
     });
-    out.forEach(function (s) { var b = Math.max(1, s.bars); s.loud = s.loudSum / b; s.drums = s.drumSum / b; s.lo = s.loSum / b; s.hi = s.hiSum / b; });
+    out.forEach(function (s) { var b = Math.max(1, s.bars); s.loud = s.loudSum / b; s.drums = s.drumSum / b; s.lo = s.loSum / b; s.hi = s.hiSum / b; s.lead = mergeLead(s.raws); });
     return out;
   }
+
+  /** 几段合成一段时的主旋律：中位按小节数 × 有旋律的比例加权，最高 / 最低取两头；有旋律的比例按小节数平均 */
+  function mergeLead(raws) {
+    var num = 0, den = 0, vs = 0, bars = 0, hi = null, lo = null;
+    raws.forEach(function (s) {
+      var L = s.arr && s.arr.lead, b = Math.max(1, s.bars || 1);
+      bars += b;
+      if (!L) return;
+      vs += (L.voiced || 0) * b;
+      if (!isNum(L.median) || !(L.voiced >= 0.1)) return;
+      num += L.median * b * L.voiced; den += b * L.voiced;
+      if (isNum(L.hi)) hi = hi == null ? L.hi : Math.max(hi, L.hi);
+      if (isNum(L.lo)) lo = lo == null ? L.lo : Math.min(lo, L.lo);
+    });
+    return { voiced: bars ? vs / bars : 0, median: den ? num / den : null, hi: hi, lo: lo };
+  }
+
+  // 歌词框里的乐器短名（确定 / 含糊）
+  var LYRIC_LAYER = {
+    piano: [['piano', '钢琴'], ['struck keys', '击弦键盘']], distorted_guitar: [['distorted guitars', '失真吉他'], ['distorted mids', '失真的中频']],
+    pad: [['pads', 'Pad'], ['sustained chords', '持续和声']], synth_lead: [['synth lead', '合成器主音'], ['steady lead', '稳定的主音']]
+  };
 
   function sectionTag(role, edm) {
     return {
@@ -814,6 +1212,38 @@
       else if (last && s.slopeEnd <= -10) add('fades away', '渐弱消失', 6);
     }
     if (s.role === 'chorus' && s.loud >= 0.5 && !F.quiet) add('full energy', '满能量', 4);
+    // 什么进来、什么撤掉：只说 timbre 报出来（置信度 ≥ 0.45）的家族，按段内活跃小节占比和上一段比
+    if (prev && F.layers.length) {
+      var actOf = function (sk, id) { var a = 0, b = 0; sk.raws.forEach(function (r) { var v = r.arr && r.arr.act && r.arr.act[id]; if (isNum(v)) { a += v * Math.max(1, r.bars || 1); b += Math.max(1, r.bars || 1); } }); return b ? a / b : null; };
+      F.layers.forEach(function (L) {
+        var now = actOf(s, L.id), was = actOf(prev, L.id);
+        if (now == null || was == null) return;
+        var w = LYRIC_LAYER[L.id] ? LYRIC_LAYER[L.id][L.sure ? 0 : 1] : [L.en, L.zh];
+        if (now >= 0.5 && was < 0.2) add(w[0] + ' ' + (/s$/.test(w[0]) ? 'enter' : 'enters'), w[1] + '进来', 7);
+        else if (now < 0.2 && was >= 0.5) add(w[0] + ' ' + (/s$/.test(w[0]) ? 'drop out' : 'drops out'), w[1] + '撤掉', 6);
+      });
+    }
+    // 主旋律的音区和上一段比：中位高 / 低 3 个半音以上才说，说这一段的最高 / 最低音
+    var ld = s.lead, pl = prev && prev.lead;
+    // 整首的音域跨度不合理（混进了别的声部）时，段落里的读数也不可信，不写
+    if (F.mel && F.mel.span <= SPAN_SANE && ld && ld.voiced >= 0.25 && isNum(ld.median)) {
+      if (pl && pl.voiced >= 0.25 && isNum(pl.median)) {
+        // 往上：说这一段的最高音（离中位一个五度以内才算这条旋律自己的）；往下：说中位
+        var top = isNum(ld.hi) && ld.hi - ld.median <= 7 ? ld.hi : ld.median;
+        if (ld.median - pl.median >= 3) add('melody climbs to ' + noteName(top), '旋律升到 ' + noteName(top, 1), 6);
+        else if (pl.median - ld.median >= 3) add('melody drops to ' + noteName(ld.median), '旋律降到 ' + noteName(ld.median, 1), 5);
+      } else if (prev && pl && pl.voiced < 0.1) add('melody enters', '旋律进来', 4);
+    }
+    // 段落开头的镲、段尾的加花 / 上扬音效 / 骤停（接下一段）
+    var lastRaw = s.raws[s.raws.length - 1], A0 = s.raws[0].arr;
+    if (F.drums && A0 && A0.crashIn && prev) add('crash on the downbeat', '开头一记镲', 2);
+    var nx = next ? sectionTag(next.role, edmFamily(F.primary || {})).toLowerCase() : '';
+    var LA = lastRaw.arr;
+    if (next && LA) {
+      if (LA.riserOut) add('riser into the ' + nx, '上扬音效接下一段', 5);
+      else if (LA.gapOut >= 0.3) add('stops dead before the ' + nx, '下一段前突然停住', 5);
+      else if (LA.fillOut && F.drums && s.drums >= 0.35) add('drum fill into the ' + nx, '加花接下一段', 4);
+    }
     // 和弦：调可信、这一段的和弦是站得住的循环才写名字
     if (F.tonal && F.bpm && s.src && steadySec(s.src)) {
       var pr = progression(s.src, s.src.key || F.d.key);
@@ -1041,10 +1471,25 @@
     var T = [];
     function add(en, zh, why, pri, group) { T.push({ en: en, zh: zh, why: why, group: group || 'arrange', slot: 'arrange', pri: pri }); }
     var secs = F.secs, n = secs.length, hw = hookWord(primary), hz = hw === 'drop' ? 'Drop' : '副歌';
+    var S = F.space, E = S && S.ending, I = S && S.intro, first = secs[0], last = secs[n - 1];
+    // 开头和结尾的样子（space 从电平包络量的，不依赖小节网格）：淡入、低通滤过的开头、一上来就是正歌；淡出、余音、硬切
+    var endTag = null;
+    if (E && !F.quiet) {
+      if (E.kind === 'fade') endTag = E.sec >= 8 ? ['long fade-out ending', '长长的淡出收尾'] : ['fade-out ending', '淡出收尾'];
+      else if (E.kind === 'ringout') endTag = ['final notes ring out', '最后一个音让它自然消失'];
+      else if (E.kind === 'cold') endTag = ['abrupt cold ending', '干脆的硬收尾'];
+    }
+    // 收尾那一条排在编曲的最后：每个出口都经过 done()
+    function done() { if (endTag) add(endTag[0], endTag[1], E.why || '', 28); return T; }
+    var opensHook = !struct.loop && !struct.free && first && first.role === 'chorus' && F.lift != null && n >= 2 && F.bpm;
+    if (I && !F.quiet) {
+      if (I.kind === 'fadein') add('fade-in intro', '淡入的开头', I.why || '', 34);
+      else if (I.kind === 'filtered') add('low-pass filtered intro', '被低通滤过的前奏', I.why || '', 36);
+      else if (I.kind === 'cold' && first && first.role !== 'intro' && !opensHook) add('starts straight in, no intro', '没有前奏直接开始', I.why || '', 30);
+    }
     // 只有真的是一个循环才说“单一循环”：短片段里只剩一段，不等于循环
-    if (struct.loop) { add('hypnotic single-loop arrangement', '单一循环的编排', '整首没有换段', 70, 'form'); return T; }
-    if (struct.free || n < 2 || !F.bpm) return T;
-    var first = secs[0];
+    if (struct.loop) { add('hypnotic single-loop arrangement', '单一循环的编排', '整首没有换段', 70, 'form'); return done(); }
+    if (struct.free || n < 2 || !F.bpm) return done();
     if (first.role === 'intro') {
       var noDrums = first.drums < 0.35 && F.drums, noLow = bandsOf(first).lo <= -15 && !F.noise;
       var lowWhy = '35–150 Hz 比全曲中位低 ' + n0(-bandsOf(first).lo) + ' dB';
@@ -1079,12 +1524,27 @@
       var dl = ch[ch.length - 1].loud - ch[0].loud;
       if (dl >= 1.5) add('bigger final ' + hw, '最后一遍' + hz + '更响', '最后一遍' + hz + '（' + time(ch[ch.length - 1].start) + '）比第一遍响 ' + n1(dl) + ' dB', 36);
     }
-    var last = secs[n - 1];
-    if (!F.quiet) {
-      if (last.role !== 'chorus' && last.slope <= -10 && last.bars >= 2) add('ending that fades away', '渐弱收尾', '最后 ' + last.bars + ' 小节的' + ROLE_ZH[last.role] + '段内响度往下掉了 ' + n1(-last.slope) + ' dB', 26);
-      else if (last.role === 'chorus' && F.drums && last.drums >= 0.6 && last.loud >= -1 && last.slope > -3) add('ends on a full ' + hw, '在满编的' + hz + '上结束', '最后一段就是' + hz + '（' + time(last.start) + ' 起 ' + last.bars + ' 小节），没有尾奏', 26);
+    // 推向副歌的上扬音效（space 量到的：段落交界前一到几小节，高频噪声一路往上抬）；进副歌前的骤停
+    var sp = S || {}, intoHook = function (k) { var t = secs[k]; return t && t.role === 'chorus'; };
+    var rs = (sp.risers || []).filter(function (r) { return intoHook(r.section) && r.section > 0; });
+    if (rs.length) {
+      var rWhy = rs.slice(0, 3).map(function (r) { return time(r.t0) + ' 起 ' + r.bars + ' 小节高频一路抬 ' + n0(r.rise) + ' dB，接着进' + hz; }).join('；');
+      // 舞曲里上扬音效比“响度一路抬”更具体，排在它前面；别的曲风两者说的是一回事，留响度那条
+      add(edmFamily(primary) ? 'risers into the drop' : 'rising swells into the ' + hw, edmFamily(primary) ? '进 Drop 前的上扬音效' : '进' + hz + '前的上扬铺垫', rWhy, edmFamily(primary) ? 42 : 38);
     }
-    return T;
+    var gs = (sp.gaps || []).filter(function (g) { return intoHook(g.before) && g.before > 0; });
+    if (gs.length) add('dramatic stop before the ' + hw, '进' + hz + '前突然停一下', gs.slice(0, 2).map(function (g) { return time(g.t) + ' 整体电平骤降 ' + n0(g.depth) + ' dB、停了 ' + n2(g.dur) + ' 秒，接着进' + hz; }).join('；'), 36);
+    if (!F.quiet) {
+      // space 量到了收尾方式就用它的；量不到才看最后一段的段内走势
+      if (!endTag && last.role !== 'chorus' && last.slope <= -10 && last.bars >= 2) add('ending that fades away', '渐弱收尾', '最后 ' + last.bars + ' 小节的' + ROLE_ZH[last.role] + '段内响度往下掉了 ' + n1(-last.slope) + ' dB', 26);
+      else if (!(E && E.kind === 'fade') && last.role === 'chorus' && F.drums && last.drums >= 0.6 && last.loud >= -1 && last.slope > -3) {
+        // 满编副歌上硬切：并成一条，不再单独说“硬收尾”
+        var cold = endTag && E.kind === 'cold';
+        if (cold) endTag = null;
+        add('ends on a full ' + hw, '在满编的' + hz + '上结束', '最后一段就是' + hz + '（' + time(last.start) + ' 起 ' + last.bars + ' 小节），没有尾奏' + (cold ? '；' + E.why : ''), 26);
+      }
+    }
+    return done();
   }
 
   // ---------- 拼 Style：排序、矛盾检查、按优先级控长度 ----------
@@ -1109,7 +1569,9 @@
   }
 
   // 两条放在一起会自相矛盾（或者把同一件事说两遍）的描述词
-  var DRUM_WORDS = /\b(drums?|kicks?|snares?|hi-hats?|backbeat|four-on-the-floor|dembow|half-time|sidechain|swung|syncopated)\b|beatless intro|stripped-back/i;
+  var DRUM_WORDS = /\b(drums?|kicks?|snares?|hi-hats?|backbeat|four-on-the-floor|dembow|half-time|sidechain|swung|syncopated kicks?|cymbals?|handclaps?)\b|beatless intro|stripped-back/i;
+  // 声部名 + 音域（选了人声才有）
+  var VOICE_RANGE = /^(alto|mezzo|soprano|bass|baritone|tenor|high tenor) range\b/;
   var CONFLICT_RULES = [
     [/^beatless$/, DRUM_WORDS, '整首没有鼓，却又写了鼓'],
     [/\bdry\b/i, /\b(reverb|hall|plate|cavernous)\b/i, '干声和大混响'],
@@ -1118,12 +1580,24 @@
     [/rolled-off highs|muffled/, /bright, airy|brighter/, '高频又暗又亮'],
     [/quantized/, /swung|shuffle|\bswing\b|human tempo drift|^rubato|free tempo|no fixed pulse|tempo shift/, '量化的网格和自由 / 摇摆 / 人手浮动'],
     [/lush sustained textures/, /punchy percussive mix/, '铺底为主和打击为主'],
-    [/sustained sub bass/, /tight mid-bass|short, punchy low-end/, '长音超低频和短促的低频'],
-    [/sub bass|bass-heavy/, /light low end/, '低频很重又很轻'],
+    [/sustained (sub|synth) bass/, /tight|short, punchy low-end|plucky/, '长音超低频和短促的低频'],
+    [/sub bass|bass-heavy|^deep .*bass/, /light low end/, '低频很重又很轻'],
     [/^rubato|free tempo|no fixed pulse/, /human tempo drift|3\/4 time/, '自由速度和固定拍子'],
-    [/single-loop/, /chorus lift|drop lift|stripped-back|key change|drums enter|rising build|bigger final|opens on|explosive|final (chorus|drop)/, '单一循环却又写了段落变化'],
+    [/single-loop/, /chorus lift|drop lift|stripped-back|key change|drums enter|rising build|bigger final|opens on|explosive|final (chorus|drop)|risers? into|rising swells|dramatic stop|in the (chorus|drop)s\b|soars to|jumps up an octave|low verses|new sections/, '单一循环却又写了段落变化'],
     [/mono low end/, /stereo-wide low end/, '低频又收在中间又铺得很开'],
-    [/fades away|fade-out/, /ends on a full/, '渐弱收尾和满编收尾'],
+    [/fades away|fade-out/, /ends on a full|ring out|cold ending/, '收尾只能是一种：渐弱、余音、硬切三选一'],
+    [/ring out/, /cold ending/, '收尾只能是一种：渐弱、余音、硬切三选一'],
+    [/starts straight in/, /intro\b|opens on/, '没有前奏又写了前奏'],
+    [/rising build into/, /rising swells into|risers into/, '同一件事说两遍'],
+    [/wide stereo chords/, /narrow, mono-focused/, '宽声场和窄声场'],
+    [/lo-fi, band-limited/, /bright, airy|brighter/, '截掉高频的 lo-fi 和明亮通透'],
+    [/mostly stepwise/, /leaping melody|wide intervals/, '级进为主和大跳多'],
+    [/syncopated phrasing|pushed ahead of the beat/, /on-the-beat phrasing/, '切分和踩在拍上'],
+    [/long flowing phrases/, /short, punchy phrases/, '长乐句和短乐句'],
+    [/busy, rhythmic melody/, /sparse melody/, '旋律又密又疏'],
+    [/vibrato/, /straight-toned/, '颤音和直声'],
+    [VOICE_RANGE, VOICE_RANGE, '两个声部名'],
+    [/^solo piano$/, /\b(drums?|kicks?|snares?|hi-hats?|backbeat|four-on-the-floor|synth|pads?|guitars?|bass)\b|chordal bed/, '钢琴独奏又写了别的声部'],
     [/big chorus lift/, /explosive (chorus|drop) lift/, '同一件事说两遍'],
     [/static one-chord harmony/, /progression|chord every bar|chords per bar|every bar or two/, '和声不动又在走'],
     [/narrow, mono-focused/, /mono low end/, '同一件事说两遍'],
@@ -1159,10 +1633,25 @@
         }
         if (/^(beatless intro|intro without drums)/.test(ph) && !(secs[0] && secs[0].role === 'intro' && secs[0].drums < 0.35)) out.push({ a: ph, b: null, why: '前奏其实有鼓' });
         if (/^drums enter/.test(ph) && !secs.some(function (s) { return s.drums >= 0.35; })) out.push({ a: ph, b: null, why: '没有哪一段有鼓' });
+        // 乐器：只能写 timbre 报出来（置信度 ≥ 0.45）的家族；贝斯类型要 ≥ 0.65
+        if (Array.isArray(ctx.layers)) {
+          LAYER_WORDS.forEach(function (lw) { if (lw[1].test(ph) && ctx.layers.indexOf(lw[0]) < 0) out.push({ a: ph, b: null, why: '没有听出' + lw[2] }); });
+          var bk = ctx.bass && ctx.bass.conf >= LAYER_SURE ? ctx.bass.kind : null;
+          if (/plucky/.test(ph) && bk !== 'plucked') out.push({ a: ph, b: null, why: '贝斯没有读成拨弦式' });
+          if (/synth bass/.test(ph) && bk !== 'synth') out.push({ a: ph, b: null, why: '贝斯没有读成合成器' });
+        }
+        // 音域、声部、旋律走向：得量到了主旋律
+        if (ctx.melody === false && (VOICE_RANGE.test(ph) || /melody|phrasing|phrases|vibrato|slides|straight-toned|delivery|motif/.test(ph))) out.push({ a: ph, b: null, why: '没有量到主旋律' });
       });
     }
     return out;
   }
+
+  // 乐器家族的说法（确定的和含糊的都算）→ timbre 的家族 id
+  var LAYER_WORDS = [
+    ['piano', /\bpiano\b|struck keys/, '钢琴'], ['distorted_guitar', /distorted|saturated/, '失真吉他'],
+    ['pad', /\bpads?\b|chordal bed/, 'Pad'], ['synth_lead', /synth lead|steady-pitched lead/, '合成器主音']
+  ];
 
   /** 去掉矛盾：每一对里留优先级高的那条（和测量对不上的直接拿掉） */
   function resolve(items, ctx) {
@@ -1199,12 +1688,25 @@
     if (F.plr < 7 && fam !== 'edm' && fam !== 'hiphop') add('more dynamic, breathing mix', '更有呼吸感的动态', '原曲峰值只比响度高 ' + plrStr(F.plr) + ' dB，压得很满，这里留出动态', 'mix');
     // 流行和舞曲的声场几乎是单声道：打开
     if (F.width != null && F.width < 0.05 && (F.wHi == null || F.wHi < 0.1) && (fam === 'pop' || fam === 'edm')) add('wider stereo image', '更宽的立体声场', '原曲侧声道只占 ' + (F.width < 0.005 ? '不到 1%' : pct(F.width)) + '，这里把声场打开', 'mix');
+    // 旋律：音域窄（不到 9 个半音）就放宽；副歌旋律没比主歌高就抬上去（主歌、副歌都有旋律时）
+    var M = F.mel;
+    if (M && form && M.span < 9) add('wider melodic range in the ' + hw, hz + '旋律音域更宽', '原曲主旋律只跨 ' + M.span + ' 个半音（' + noteName(M.lo, 1) + '–' + noteName(M.hi, 1) + '），这里让' + hz + '的旋律放开', 'melody');
+    var vL = form && M ? roleLead(F, 'verse') : null, cL = form && M ? roleLead(F, 'chorus') : null;
+    var cm = cL && Math.round(cL.median), vm = vL && Math.round(vL.median);
+    if (vL && cL && cm <= vm && M.span <= SPAN_SANE && (popish || fam === 'edm')) add(hw + ' melody lifted above the verse', hz + '旋律比主歌更高', '原曲' + hz + '旋律中位 ' + noteName(cm, 1) + '，' + (cm < vm ? '反而比主歌的 ' + noteName(vm, 1) + ' 低' : '和主歌一样高') + '，这里把' + hz + '的旋律抬上去', 'melody');
+    // 抒情、民谣、配乐几乎是干声：给一点空间
+    if (revClass(F) === 'dry' && (primary.id === 'ballad' || primary.id === 'folk' || fam === 'score')) add('more spacious reverb', '更有空间感的混响', '原曲声音停下后的衰减只有约 ' + n2(F.space.reverb.rt) + ' 秒，几乎是干声，这里加一点空间', 'mix');
     return C.slice(0, 4);
+  }
+
+  /** 矛盾检查要对照的事实：有没有鼓、每一段的鼓、报出来的乐器家族、贝斯类型、有没有主旋律 */
+  function factCtx(F) {
+    return { drums: F.drums, sections: F.secs, layers: F.layers.map(function (L) { return L.id; }), bass: F.tbass ? { kind: F.tbass.kind, conf: F.tbass.conf } : null, melody: !!F.mel };
   }
 
   function buildPrompts(F, G, items, struct, opts) {
     var primary = G[0];
-    var ctx = { drums: F.drums, sections: F.secs };
+    var ctx = factCtx(F);
     var vocal = opts.vocal && VOCALS[opts.vocal] ? VOCALS[opts.vocal] : null;
     var style = fit(resolve(orderItems(items), ctx), 1000);
     var short = fit(style.filter(function (x) { return x.short; }), 200);
@@ -1224,9 +1726,11 @@
     var by = function (slot) { return style.filter(function (x) { return x.slot === slot; }); };
     var moods = by('mood'), m1 = moods[0] || null;
     // Musicful：[曲风 / 情绪] + [速度] + [配器：低频、鼓] + [人声] + [时长]
-    var inst = by('instrument').slice(0, 2).concat(style.filter(function (x) { return x.slot === 'drums' && x.short; }).slice(0, 2), by('mix').slice(0, 2));
-    var mf = [cap((m1 ? m1.en + ' ' : '') + primary.en)].concat(tTag ? [tTag.en] : [], inst.map(en), vocal ? [vocal.en] : [], [dur]);
-    var mfZh = [(m1 ? m1.zh : '') + primary.zh.replace(/（.*$/, '')].concat(tTag ? [tTag.zh] : [], inst.map(zhOf), vocal ? [vocal.zh] : [], ['时长 ' + dur]);
+    // 配器：乐器家族和贝斯（最多 3 条）、鼓型（2 条）、制作（2 条）；人声后面跟量到的声部音域
+    var inst = by('instrument').slice(0, 3).concat(style.filter(function (x) { return x.slot === 'drums' && x.short; }).slice(0, 2), by('mix').slice(0, 2));
+    var vr = vocal && opts.vocal !== 'instrumental' ? by('vocal').filter(function (x) { return !x.user && x.short; })[0] : null;
+    var mf = [cap((m1 ? m1.en + ' ' : '') + primary.en)].concat(tTag ? [tTag.en] : [], inst.map(en), vocal ? [vocal.en] : [], vr ? [vr.en] : [], [dur]);
+    var mfZh = [(m1 ? m1.zh : '') + primary.zh.replace(/（.*$/, '')].concat(tTag ? [tTag.zh] : [], inst.map(zhOf), vocal ? [vocal.zh] : [], vr ? [vr.zh] : [], ['时长 ' + dur]);
 
     return {
       suno: { full: style.map(en).join(', '), short: short.map(en).join(', '), zh: style.map(zhOf).join('，'), shortZh: short.map(zhOf).join('，'), exclude: opts.vocal === 'instrumental' ? 'vocals, singing, rap' : '' },
@@ -1239,8 +1743,21 @@
     };
   }
 
-  /** Udio / 通用的自然语言描述：开头一句定调，然后律动、和声、配器、结构、制作，每一句都只复述 Style 里量到的词 */
+  /** 超过 1100 字符就按优先级从 Style 的副本里拿掉一整条再写（曲风、速度、调、人声这几条不动） */
   function udioText(F, G, struct, style, vocal, opts) {
+    var keep = style.slice(), out = udioWrite(F, G, struct, keep, vocal, opts);
+    for (var guard = 0; out.en.length > 1100 && guard < 60; guard++) {
+      var worst = -1;
+      keep.forEach(function (x, i) { if (x.slot === 'genre' || x.isTempo || x.isKey || x.user) return; if (worst < 0 || (x.pri || 0) <= (keep[worst].pri || 0)) worst = i; });
+      if (worst < 0) break;
+      keep.splice(worst, 1);
+      out = udioWrite(F, G, struct, keep, vocal, opts);
+    }
+    return out;
+  }
+
+  /** Udio / 通用的自然语言描述：开头一句定调，然后律动、和声、人声与旋律、配器、结构、编曲、制作，每一句都只复述 Style 里量到的词 */
+  function udioWrite(F, G, struct, style, vocal, opts) {
     var primary = G[0];
     var by = function (slot) { return style.filter(function (x) { return x.slot === slot; }); };
     var tTag = style.filter(function (x) { return x.isTempo; })[0], kTag = style.filter(function (x) { return x.isKey; })[0];
@@ -1261,13 +1778,19 @@
     var said = /^(dembow rhythm|four-on-the-floor kick|trap drums|backbeat on 2 and 4|half-time groove|offbeat open hi-hats|16th-note hi-hats|8th-note hi-hats|sidechain pumping|swung |dense, pounding drums|beatless|rubato, free tempo|no fixed pulse|3\/4 time)/;
     list(by('tempo').concat(by('drums')).filter(function (x) { return !x.isTempo && !said.test(x.en); }), 'Rhythm details: ', '律动细节：');
     list(by('harmony').filter(function (x) { return !x.isKey; }), 'Harmony: ', '和声：');
-    list(by('melody').concat(by('instrument')), 'Sound sources: ', '声部：');
+    // 人声：用户选的那一个，后面跟量到的音域和唱法（Style 里人声那一格的其余几条）
+    var sung = by('vocal').filter(function (x) { return !x.user; });
+    if (vocal) {
+      if (opts.vocal === 'instrumental') { en.push('No vocals.'); zh.push('不要人声。'); }
+      else { en.push(cap(vocal.en) + (sung.length ? ', ' + sung.map(function (x) { return x.en; }).join(', ') : '') + '.'); zh.push(vocal.zh + (sung.length ? '，' + sung.map(function (x) { return x.zh; }).join('，') : '') + '。'); }
+    }
+    list(by('melody'), 'Melody: ', '旋律：');
+    list(by('instrument'), 'Instruments: ', '配器：');
     var form = formSentence(F, struct);
     if (form) { en.push(form.en); zh.push(form.zh); }
     if (!struct.loop) list(by('arrange'), 'Arrangement: ', '编曲：');
     // 制作那一句用顿号串：音色词自己不带顿号
     list(by('mix'), 'Production: ', '制作上：', '、');
-    if (vocal) { en.push(opts.vocal === 'instrumental' ? 'No vocals.' : cap(vocal.en) + '.'); zh.push(opts.vocal === 'instrumental' ? '不要人声。' : vocal.zh + '。'); }
     var dur = time(F.f.duration);
     en.push('About ' + dur + ' long.'); zh.push('时长约 ' + dur + '。');
     return { en: en.join(' '), zh: zh.join('') };
@@ -1428,25 +1951,118 @@
     return { en: en.join(' '), zh: zh.join('') };
   }
 
-  function briefMelody(F, vocal, opts) {
+  /**
+   * 旋律与人声：人声只写你选的那一个；量到的主旋律写音域、音区、音程、节奏、乐句、唱法 / 奏法、音阶、各类段落的音区。
+   * 选了人声并且这条旋律能当成人声（melodyTags 同一个规则）才把音域说成人声的
+   */
+  function briefMelody(F, vocal, opts, primary) {
     var en = [], zh = [];
+    var M = F.mel, chosen = opts.vocal === 'female' || opts.vocal === 'male' || opts.vocal === 'duet';
     if (vocal) {
       if (opts.vocal === 'instrumental') { en.push('Instrumental, no vocals (your choice).'); zh.push('纯音乐，不要人声（你选的）。'); }
-      else { en.push(cap(vocal.en) + ' (your choice; the voice itself is not measured).'); zh.push(vocal.zh + '（你选的，人声本身不在测量范围里）。'); }
+      else { en.push(cap(vocal.en) + ' (your choice; who sings is not measured).'); zh.push(vocal.zh + '（你选的，谁在唱不在测量范围里）。'); }
     }
-    if (F.penta >= 0.58 && !F.atonal) { en.push(pct(F.penta) + ' of the pitch energy sits on a pentatonic scale.'); zh.push(pct(F.penta) + ' 的音高能量落在五声音阶上。'); }
-    return en.length ? { en: en.join(' '), zh: zh.join('') } : null;
+    if (!M) {
+      if (F.penta >= 0.58 && !F.atonal) { en.push(pct(F.penta) + ' of the pitch energy sits on a pentatonic scale.'); zh.push(pct(F.penta) + ' 的音高能量落在五声音阶上。'); }
+      if (F.d.melody && !F.atonal) { en.push('No steady lead line was found (it sounds in under a fifth of the track or keeps jumping between parts), so range and phrasing are not reported.'); zh.push('没有找到一条稳定的主旋律（有旋律的时间不到五分之一，或者一直在几个声部之间跳），音域和乐句都不报。'); }
+      return en.length ? { en: en.join(' '), zh: zh.join('') } : null;
+    }
+    var sane = M.span <= SPAN_SANE, reg = register(M.median), vl = M.vocalLike || 0;
+    var vt = chosen ? voiceType(opts.vocal, M.median) : null;
+    var asVoice = chosen && vl >= VOCAL_LIKE_MIN && (vt || opts.vocal === 'duet');
+    var who = asVoice ? 'The sung line' : 'The lead melody', whoZh = asVoice ? '人声这条线' : '主旋律';
+    en.push(who + ' spans ' + noteName(M.lo) + '–' + noteName(M.hi) + ' (5th–95th percentile by duration, ' + M.span + ' semitones), centred on ' + noteName(M.median) + ': the ' + reg.en + ' register' +
+      (sane ? '' : '; a span over two octaves means other parts leak into the reading, so only the centre is reliable') + '.');
+    zh.push(whoZh + '的稳健音域 ' + noteName(M.lo, 1) + '–' + noteName(M.hi, 1) + '（按时值取 5% 和 95% 分位，跨 ' + M.span + ' 个半音），中位 ' + noteName(M.median, 1) + '，在' + reg.zh +
+      (sane ? '' : '；跨度超过两个八度，读数里混进了别的声部，只有中位可信') + '。');
+    if (asVoice && vt) { en.push('For the ' + vocal.en.replace(/ vocals$/, ' voice') + ' you chose, that centre reads as ' + article(vt.en) + ' ' + vt.en + ' range (register only).'); zh.push('按你选的' + vocal.zh + '，这个中位读成' + vt.zh + '的音区（只读音区）。'); }
+    else if (chosen) {
+      var whyNot = vl < VOCAL_LIKE_MIN ? 'it behaves like an instrument (voice-likeness ' + n2(vl) + ')' : 'its centre (' + noteName(M.median) + ') does not fit a ' + vocal.en.replace(/ vocals$/, '') + ' voice';
+      var whyNotZh = vl < VOCAL_LIKE_MIN ? '它更像乐器（像人声程度 ' + n2(vl) + '）' : '它的中位 ' + noteName(M.median, 1) + ' 和' + vocal.zh + '对不上';
+      en.push('It is not treated as your singer: ' + whyNot + '.'); zh.push('这条旋律没有当成你选的人声：' + whyNotZh + '。');
+    }
+    var hw = hookWord(primary), hz = hw === 'drop' ? 'Drop' : '副歌';
+    var roles = [['verse', 'verse', '主歌'], ['pre', edmFamily(primary) ? 'build' : 'pre-chorus', edmFamily(primary) ? 'Build' : '导歌'], ['chorus', hw, hz], ['bridge', 'bridge', '桥段']];
+    var rl = roles.map(function (r) { return { r: r, L: F.bpm ? roleLead(F, r[0]) : null }; }).filter(function (x) { return x.L; });
+    if (rl.length >= 2 && sane) {
+      en.push('By section: ' + rl.map(function (x) { return x.r[1] + ' centred on ' + noteName(x.L.median) + (x.L.hi != null ? ' (upper edge ' + noteName(x.L.hi) + ')' : ''); }).join(', ') + '.');
+      zh.push('分段看：' + rl.map(function (x) { return x.r[2] + '中位 ' + noteName(x.L.median, 1) + (x.L.hi != null ? '，上沿 ' + noteName(x.L.hi, 1) : ''); }).join('；') + '。');
+    }
+    if (M.peak && isNum(M.peak.midi) && sane && M.peak.midi <= M.hi + 3) {
+      var ps = F.secs[M.peak.section];
+      en.push('Highest held note: ' + noteName(M.peak.midi) + ' at ' + time(M.peak.t) + (ps ? ' (' + (ps.role === 'chorus' ? hw : ps.role) + ')' : '') + '.');
+      zh.push('最高的长音是 ' + time(M.peak.t) + (ps ? (ROLE_ZH[ps.role] ? ' ' + (ps.role === 'chorus' ? hz : ROLE_ZH[ps.role]) + '里' : '') : '') + '的 ' + noteName(M.peak.midi, 1) + '。');
+    }
+    en.push('Intervals: ' + pct(M.stepwise) + ' stepwise (a whole step or less), ' + pct(M.leap) + ' leaps of a fourth or more' + (M.bigLeap ? ' (typical big leap ' + M.bigLeap + ' semitones)' : '') + '.');
+    zh.push('音程：' + pct(M.stepwise) + ' 是全音以内的级进，' + pct(M.leap) + ' 是四度以上的跳进' + (M.bigLeap ? '（常见的大跳 ' + M.bigLeap + ' 个半音）' : '') + '。');
+    if (M.offbeat != null && F.bpm && !F.free && !F.changing) {
+      en.push('Rhythm: ' + pct(M.offbeat) + ' of notes start off the beat, ' + pct(M.anticip || 0) + ' anticipate it by an 8th or 16th; ' + n1(M.density) + ' notes per second while it sounds; median phrase ' + n1(M.phrase) + ' s' + (M.phraseBars ? ' (about ' + n1(M.phraseBars) + ' bars)' : '') + '.');
+      zh.push('节奏：' + pct(M.offbeat) + ' 的音不在拍头上起，' + pct(M.anticip || 0) + ' 提前半拍或一个十六分抢进来；有旋律时每秒 ' + n1(M.density) + ' 个音；乐句中位 ' + n1(M.phrase) + ' 秒' + (M.phraseBars ? '（约 ' + n1(M.phraseBars) + ' 小节）' : '') + '。');
+    } else {
+      en.push(n1(M.density) + ' notes per second while it sounds; median phrase ' + n1(M.phrase) + ' s.'); zh.push('有旋律时每秒 ' + n1(M.density) + ' 个音，乐句中位 ' + n1(M.phrase) + ' 秒。');
+    }
+    var v = M.vibrato || {};
+    en.push((asVoice ? 'Delivery' : 'Playing') + ': vibrato on ' + pct(v.share || 0) + ' of held notes' + (v.rate ? ' (' + n1(v.rate) + ' Hz, ±' + n0(v.extent || 0) + ' cents)' : '') + ', ' + pct(M.glide) + ' of note changes glide, ' + pct(M.steady) + ' of held notes stay within 8 cents.');
+    zh.push((asVoice ? '唱法' : '奏法') + '：' + pct(v.share || 0) + ' 的长音带颤音' + (v.rate ? '（' + n1(v.rate) + ' Hz，上下 ' + n0(v.extent || 0) + ' 音分）' : '') + '，' + pct(M.glide) + ' 的换音是滑过去的，' + pct(M.steady) + ' 的长音音高抖动不到 8 音分。');
+    var sc = M.scale;
+    if (sc && F.tonal) {
+      en.push('Scale: ' + pct(sc.inKey) + ' of the melody sits in ' + F.d.key.en + ', ' + pct(sc.penta) + ' on its pentatonic notes' + (sc.blue >= 0.05 && F.mode === 'major' ? ', ' + pct(sc.blue) + ' on blue notes (♭3, ♭5, ♭7)' : '') + '.');
+      zh.push('音阶：' + pct(sc.inKey) + ' 的时值在 ' + F.d.key.name + ' 里，' + pct(sc.penta) + ' 落在五声音阶上' + (sc.blue >= 0.05 && F.mode === 'major' ? '，' + pct(sc.blue) + ' 落在 ♭3、♭5、♭7 这几个布鲁斯音上' : '') + '。');
+    }
+    if (M.repeat >= 0.15) { en.push(pct(M.repeat) + ' of phrases come back elsewhere with the same intervals and rhythm.'); zh.push(pct(M.repeat) + ' 的乐句在别处以同样的音程和节奏再出现。'); }
+    if (asVoice) { en.push('Voice-likeness of the line: ' + n2(vl) + ' (vibrato, slides, phrase length and register).'); zh.push('这条线像人声的程度：' + n2(vl) + '（看颤音、滑音、乐句长度和音区）。'); }
+    return { en: en.join(' '), zh: zh.join('') };
   }
+
+  /** 乐器家族的英文依据（timbre 的 evidence 里的数；中文依据直接用 why） */
+  function layerEvidenceEn(L) {
+    var e = L.evidence || {};
+    if (L.id === 'piano' && e.notes) return pct(e.stretched || 0) + ' of ' + e.notes + ' struck notes show stretched, string-like partials (median B ' + n2(e.medianB || 0) + '×10⁻⁴)';
+    if (L.id === 'distorted_guitar' && e.share != null) return pct(e.share) + ' of bars have a noise-filled 400 Hz–3 kHz band (flatness ' + n2(e.flatness || 0) + ') and a speaker-like drop above 8 kHz (' + n0(e.cliffDb || 0) + ' dB)';
+    if (L.id === 'pad' && e.share != null) return pct(e.share) + ' of bars hold three or more pitch classes from start to end without decaying';
+    if (L.id === 'synth_lead' && e.steady != null) return pct(e.steady) + ' of held lead notes stay within 8 cents, vibrato on ' + pct(e.vibrato || 0) + ', ' + pct(e.sustained || 0) + ' of long notes barely decay';
+    return 'confidence ' + n2(L.conf);
+  }
+  var BASS_KIND_EN = { sub: 'a near-sine sub bass', synth: 'a harmonically rich, sustained synth bass', plucked: 'a plucked bass whose notes decay quickly' };
+  var BASS_KIND_ZH = { sub: '接近正弦波的超低频贝斯', synth: '泛音丰富、音头之后撑得住的合成器贝斯', plucked: '起音后很快衰减的拨弦式贝斯' };
 
   function briefInstruments(F) {
     if (F.noise) return null;
     var en = [], zh = [];
+    if (F.layers.length) {
+      en.push('Instrument families heard (inferred from acoustic evidence; can be wrong): ' + F.layers.map(function (L) { return L.en + ' (confidence ' + n2(L.conf) + ': ' + layerEvidenceEn(L) + ')'; }).join('; ') + '.');
+      zh.push('听出的乐器家族（从声学特征推断，可能不对）：' + F.layers.map(function (L) { return L.zh + '（置信度 ' + n2(L.conf) + '：' + L.why.replace(/[（）]/g, function (c) { return c === '（' ? '，' : ''; }) + '）'; }).join('；') + '。');
+    } else if (F.measured.instruments) {
+      en.push('No instrument family was identified with enough confidence (piano, distorted guitar, pads and synth lead are checked; acoustic guitar, strings, brass and the like are not), so none is named.');
+      zh.push('没有哪个乐器家族的把握够高（只检查钢琴、失真吉他、Pad、合成器主音；原声吉他、弦乐、铜管这些不在检查范围里），所以一个都不写。');
+    }
     var bassEn = F.atonal ? 'low end' : F.drums ? 'bass' : 'low register', bassZh = F.atonal ? '低频' : F.drums ? '贝斯' : '低音';
     en.push('Low end: sub below 60 Hz is ' + pct(F.sub) + ' of the 20–250 Hz band' + (F.sub >= 0.1 ? ', sustain ' + pct(F.sustain) : '') + ' — ' +
       (F.sub >= 0.5 ? (F.sustain >= 0.6 ? 'a deep, long-held sub' : F.sustain <= 0.35 ? 'deep but short, punchy sub hits' : 'a deep sub') : F.sub >= 0.25 ? 'sub and pitched ' + bassEn + ' share the low end' : 'the ' + bassEn + ' lives in the pitched 60–250 Hz range') + '.');
     zh.push('低频：60 Hz 以下占 20–250 Hz 的 ' + pct(F.sub) + (F.sub >= 0.1 ? '，持续度 ' + pct(F.sustain) : '') + '——' +
       (F.sub >= 0.5 ? (F.sustain >= 0.6 ? '深而长的超低频' : F.sustain <= 0.35 ? '深、但一下一下的短促超低频' : '深沉的超低频') : F.sub >= 0.25 ? '超低频和' + bassZh + '各占一块' : bassZh + '在 60–250 Hz 能听出音高的那一段') + '。');
+    var B = F.tbass;
+    if (B && isNum(B.lo) && isNum(B.hi)) {
+      var e = B.evidence || {}, kindOk = B.conf >= LAYER_SURE && !(B.kind === 'plucked' && !F.drums);
+      en.push('Bass line: notes ' + noteName(B.lo) + '–' + noteName(B.hi) + (isNum(e.hr) ? ', harmonics 2–6 ' + (e.hr >= 0 ? n1(e.hr) + ' dB above' : n1(-e.hr) + ' dB below') + ' the fundamental' : '') + (isNum(e.decay) ? ', held notes fall ' + n1(Math.abs(e.decay)) + ' dB per second' : '') +
+        (kindOk && BASS_KIND_EN[B.kind] ? ': ' + BASS_KIND_EN[B.kind] + ' (confidence ' + n2(B.conf) + ')' : ' (type not certain enough to name)') +
+        (B.roots != null ? '; it sits on the chord root ' + pct(B.roots) + ' of the time' : '') + (B.glide >= 0.3 ? '; ' + pct(B.glide) + ' of wide moves glide' : '') + '.');
+      zh.push('低音线：' + noteName(B.lo, 1) + '–' + noteName(B.hi, 1) + (isNum(e.hr) ? '，2–6 次谐波比基频' + (e.hr >= 0 ? '高 ' + n1(e.hr) : '低 ' + n1(-e.hr)) + ' dB' : '') + (isNum(e.decay) ? '，长音每秒掉 ' + n1(Math.abs(e.decay)) + ' dB' : '') +
+        (kindOk && BASS_KIND_ZH[B.kind] ? '：' + BASS_KIND_ZH[B.kind] + '（置信度 ' + n2(B.conf) + '）' : '（类型把握不够，不下结论）') +
+        (B.roots != null ? '；' + pct(B.roots) + ' 的时间落在和弦根音上' : '') + (B.glide >= 0.3 ? '；' + pct(B.glide) + ' 的大跨度换音是滑过去的' : '') + '。');
+    }
     if (F.lowShare != null) { en.push('Everything below 150 Hz is ' + pct(F.lowShare) + ' of the full-band energy.'); zh.push('150 Hz 以下占全频能量的 ' + pct(F.lowShare) + '。'); }
+    var P = F.tperc;
+    if (P) {
+      var pe = [], pz = [], ps = P.perSection || [];
+      if (P.clap >= 0.7 && F.bb) { pe.push('handclaps on the backbeat (handclap score ' + n2(P.clap) + ')'); pz.push('2、4 拍上是拍手（拍手得分 ' + n2(P.clap) + '）'); }
+      else if (F.bb && P.clap != null) { pe.push('the 2-and-4 hit is a single attack, more like a snare than handclaps (handclap score ' + n2(P.clap) + ')'); pz.push('2、4 拍那一下是单次起音，更像军鼓（拍手得分 ' + n2(P.clap) + '）'); }
+      if (P.rolls) { pe.push('hi-hat rolls faster than 16ths'); pz.push('比十六分更密的踩镲滚奏'); }
+      var nc = ps.filter(function (x) { return x.crashIn; }).length, nf = ps.filter(function (x) { return x.fillOut; }).length;
+      if (nc) { pe.push('a crash at the start of ' + nc + ' of ' + ps.length + ' sections'); pz.push(ps.length + ' 段里有 ' + nc + ' 段开头一记镲'); }
+      if (nf) { pe.push('drum fills leading out of ' + nf + ' section' + (nf > 1 ? 's' : '')); pz.push(nf + ' 段结尾有鼓加花'); }
+      if (pe.length) { en.push('Percussion details: ' + pe.join('; ') + '.'); zh.push('打击乐细节：' + pz.join('；') + '。'); }
+    }
     en.push('Texture: ' + pct(F.perc) + ' of the energy is percussive, the rest sustained tones' + (F.flat >= 0.09 ? '; noticeable noise or distortion (flatness ' + n2(F.flat) + ')' : '') + '.');
     zh.push('质感：打击乐成分占能量的 ' + pct(F.perc) + '，其余是持续音' + (F.flat >= 0.09 ? '；噪声、失真成分不少（平坦度 ' + n2(F.flat) + '）' : '') + '。');
     return { en: en.join(' '), zh: zh.join('') };
@@ -1468,7 +2084,52 @@
     if (F.lift != null) { en.push('The ' + hw + ' is ' + n1(Math.abs(F.lift)) + ' dB ' + (F.lift >= 0 ? 'louder' : 'quieter') + ' than the verse on average.'); zh.push(hz + '平均比主歌' + (F.lift >= 0 ? '响 ' : '轻 ') + n1(Math.abs(F.lift)) + ' dB。'); }
     var ch = F.secs.filter(function (s) { return s.role === 'chorus'; });
     if (ch.length >= 2 && !F.quiet) { var dl = ch[ch.length - 1].loud - ch[0].loud; if (Math.abs(dl) >= 1) { en.push('The last ' + hw + ' is ' + n1(Math.abs(dl)) + ' dB ' + (dl > 0 ? 'louder' : 'quieter') + ' than the first.'); zh.push('最后一遍' + hz + '比第一遍' + (dl > 0 ? '响 ' : '轻 ') + n1(Math.abs(dl)) + ' dB。'); } }
+    var lm = layerMap(F, hw);
+    if (lm) { en.push(lm.en); zh.push(lm.zh); }
+    var se = spaceEdges(F, hw);
+    if (se) { en.push(se.en); zh.push(se.zh); }
     return { en: en.join(' '), zh: zh.join('') };
+  }
+
+  /** 每个乐器家族在哪些段落里（按 section.arr.act ≥ 0.5）：整首都在就说整首，否则点出缺席的段落 */
+  function layerMap(F, hw) {
+    var secs = F.secs.filter(function (s) { return s.arr && s.arr.act; });
+    if (!F.layers.length || secs.length < 2) return null;
+    var en = [], zh = [];
+    F.layers.forEach(function (L) {
+      var on = secs.filter(function (s) { return isNum(s.arr.act[L.id]) && s.arr.act[L.id] >= 0.5; });
+      var off = secs.filter(function (s) { return on.indexOf(s) < 0; });
+      var nm = function (s) { return time(s.start) + ' ' + (s.role === 'chorus' ? hw : s.role); }, nz = function (s) { return time(s.start) + ' 的' + (ROLE_ZH[s.role] || '段落'); };
+      if (!on.length) return;
+      if (!off.length) { en.push(L.en + ' in every section'); zh.push(L.zh + '每一段都在'); }
+      else if (off.length <= 3) { en.push(L.en + ' in ' + on.length + ' of ' + secs.length + ' sections, absent at ' + off.map(nm).join(', ')); zh.push(L.zh + '在 ' + secs.length + ' 段里占 ' + on.length + ' 段，' + off.map(nz).join('、') + '没有'); }
+      else { en.push(L.en + ' only at ' + on.slice(0, 4).map(nm).join(', ') + (on.length > 4 ? ' and more' : '')); zh.push(L.zh + '只在 ' + on.slice(0, 4).map(nz).join('、') + (on.length > 4 ? '等段落' : '') + '出现'); }
+    });
+    return en.length ? { en: 'Layers: ' + en.join('; ') + '.', zh: '各声部在哪里：' + zh.join('；') + '。' } : null;
+  }
+
+  /** 开头、结尾和段落交界的处理（space 量到的：淡入淡出、余音、上扬音效、骤停），带时间点 */
+  function spaceEdges(F, hw) {
+    var S = F.space;
+    if (!S || F.quiet) return null;
+    var en = [], zh = [], I = S.intro, E = S.ending, secs = F.secs;
+    var IN = { cold: ['starts at full level right away', '一上来就是正常电平，没有铺垫'], fadein: ['fades in', '是淡入的'], filtered: ['opens low-pass filtered, with the top end held back', '被低通滤过，高频压着'],
+      sparse: ['opens with a thinner arrangement than the rest', '的编配比后面空'], full: ['opens with the full arrangement', '就是满编'] };
+    if (I && IN[I.kind]) { en.push('the track ' + IN[I.kind][0]); zh.push('开头' + IN[I.kind][1]); }
+    var rs = (S.risers || []).filter(function (r) { return secs[r.section]; });
+    if (rs.length) {
+      en.push('rising noise swells at ' + rs.slice(0, 4).map(function (r) { return time(r.t0) + ' (' + r.bars + ' bars, +' + n0(r.rise) + ' dB into the ' + (secs[r.section].role === 'chorus' ? hw : secs[r.section].role) + ')'; }).join(', '));
+      zh.push('上扬音效：' + rs.slice(0, 4).map(function (r) { return time(r.t0) + ' 起 ' + r.bars + ' 小节抬 ' + n0(r.rise) + ' dB，接' + (secs[r.section].role === 'chorus' ? (hw === 'drop' ? 'Drop' : '副歌') : ROLE_ZH[secs[r.section].role] || '下一段'); }).join('、'));
+    }
+    var gs = S.gaps || [];
+    if (gs.length) {
+      en.push('sudden stops at ' + gs.slice(0, 4).map(function (g) { return time(g.t) + ' (' + n2(g.dur) + ' s, −' + n0(g.depth) + ' dB)'; }).join(', '));
+      zh.push('骤停：' + gs.slice(0, 4).map(function (g) { return time(g.t) + ' 停 ' + n2(g.dur) + ' 秒、电平掉 ' + n0(g.depth) + ' dB'; }).join('、'));
+    }
+    var EN = { fade: ['fades out over the last ' + (E && E.sec != null ? n1(E.sec) : '?') + ' s', '最后 ' + (E && E.sec != null ? n1(E.sec) : '?') + ' 秒淡出'], ringout: ['ends on a last hit left to ring for ' + (E && E.sec != null ? n1(E.sec) : '?') + ' s', '最后一下之后让余音响了 ' + (E && E.sec != null ? n1(E.sec) : '?') + ' 秒'],
+      cold: ['stops dead at the end', '最后干脆地停住'], loop: ['ends mid-loop, as if it would keep going', '结尾停在循环中间，像还会继续'] };
+    if (E && EN[E.kind]) { en.push('it ' + EN[E.kind][0]); zh.push('结尾' + EN[E.kind][1]); }
+    return en.length ? { en: cap(en.join('; ')) + '.', zh: zh.join('；') + '。' } : null;
   }
 
   function briefMix(F, res) {
@@ -1493,6 +2154,33 @@
       zh.push('声场：侧声道占 ' + pct(F.width) + bandsZh + '。');
     }
     if (F.pump >= 1.5 && F.pump < 2.5) { en.push('A light ' + n1(F.pump) + ' dB mid-range dip after the kick: a touch of sidechain, not a signature pump.'); zh.push('底鼓之后中频有 ' + n1(F.pump) + ' dB 的轻微下沉：有一点侧链，但不是标志性的泵感。'); }
+    var S = F.space;
+    if (S) {
+      var R = S.reverb, W = S.width, N = S.noise;
+      var RCLS = { dry: ['almost dry', '几乎是干声'], room: ['a short room', '短的房间混响'], plate: ['a plate-length reverb', '板式长度的混响'], hall: ['a long hall', '大厅式的长混响'], huge: ['a huge, cavernous space', '超大空间'] };
+      if (R && isNum(R.rt)) {
+        if (R.class && RCLS[R.class]) {
+          en.push('Space: free decays after notes stop fall 60 dB in about ' + n2(R.rt) + ' s — ' + RCLS[R.class][0] + (isNum(R.tailDb) ? '; the tail sits about ' + n0(-R.tailDb) + ' dB under the dry sound' : '') + (R.lowerBound ? ' (only partly visible before the next note, so the true reverb may be longer)' : '') + '.');
+          zh.push('空间：声音停下后的自由衰减掉 60 dB 约 ' + n2(R.rt) + ' 秒——' + RCLS[R.class][1] + (isNum(R.tailDb) ? '；尾巴比原声低约 ' + n0(-R.tailDb) + ' dB' : '') + (R.lowerBound ? '（尾巴只露出一部分就被下一个音盖住，真实混响可能更长）' : '') + '。');
+        } else {
+          en.push('Space: free decays read about ' + n2(R.rt) + ' s to fall 60 dB, but not consistently enough (confidence ' + n2(R.conf || 0) + ') to name a reverb type.');
+          zh.push('空间：自由衰减掉 60 dB 读到约 ' + n2(R.rt) + ' 秒，但读数不够一致（把握 ' + n2(R.conf || 0) + '），不下混响类型的结论。');
+        }
+      }
+      if (S.echo && S.echo.beats > 0) { var ec = echoName(S.echo.beats); en.push('A tempo-synced echo repeats ' + n2(S.echo.beats) + ' beats later (' + ec[1] + ').'); zh.push('有跟速度同步的回声，隔 ' + n2(S.echo.beats) + ' 拍再出现一次（' + ec[2] + '）。'); }
+      if (W && (isNum(W.harm) || isNum(W.perc))) {
+        var we = [], wz = [];
+        if (isNum(W.harm)) { we.push('sustained parts ' + pct(W.harm) + ' side'); wz.push('持续音为主的瞬间侧声道占 ' + pct(W.harm)); }
+        if (isNum(W.perc)) { we.push('drum highs ' + pct(W.perc) + ' side'); wz.push('打击乐为主的瞬间 4 kHz 以上侧声道占 ' + pct(W.perc)); }
+        en.push('Width by part: ' + we.join(', ') + '.'); zh.push('分声部的声场：' + wz.join('，') + '。');
+      }
+      if (N) {
+        if (N.lofi) { en.push('Lo-fi top end: the spectrum is cut off around ' + (N.cutoffHz ? n1(N.cutoffHz / 1000) + ' kHz' : 'the top') + '.'); zh.push('lo-fi 的顶端：频谱在 ' + (N.cutoffHz ? n1(N.cutoffHz / 1000) + ' kHz' : '高处') + ' 一带被截掉。'); }
+        else if (N.cutoffHz) { en.push('The top end rolls off steeply above about ' + n1(N.cutoffHz / 1000) + ' kHz (' + n0(N.topDrop || 0) + ' dB over the next octave).'); zh.push('顶端在约 ' + n1(N.cutoffHz / 1000) + ' kHz 以上陡降（再高一个八度掉 ' + n0(N.topDrop || 0) + ' dB）。'); }
+        if (N.crackle) { en.push('Vinyl-style crackle is audible.'); zh.push('听得见黑胶式的噼啪声。'); }
+        if (isNum(N.hiss)) { en.push('In the quiet passages a steady hiss above 4 kHz sits ' + n0(-N.hiss) + ' dB below the song’s median level' + (N.hiss >= -48 ? ' (audible)' : ' (very low)') + '.'); zh.push('安静处 4 kHz 以上有一层稳定的底噪，比全曲中位电平低 ' + n0(-N.hiss) + ' dB' + (N.hiss >= -48 ? '，听得见' : '，很低') + '。'); }
+      }
+    }
     return { en: en.join(' '), zh: zh.join('') };
   }
 
@@ -1505,7 +2193,7 @@
     push('overview', briefOverview(F, G, struct, style));
     push('groove', briefGroove(F, res, primary));
     push('harmony', briefHarmony(F, res, primary));
-    push('melody', briefMelody(F, vocal, opts));
+    push('melody', briefMelody(F, vocal, opts, primary));
     push('instruments', briefInstruments(F));
     push('arrangement', briefArrangement(F, struct, primary));
     push('mix', briefMix(F, res));
@@ -1516,8 +2204,10 @@
   function vocalHint(F) {
     var m = F.d.melody;
     if (!m || !m.present || m.lo == null || m.hi == null) return null;
-    var bits = ['主旋律 ' + noteName(m.lo, 1) + '–' + noteName(m.hi, 1)];
-    if (m.median != null) bits.push('中位 ' + noteName(m.median, 1));
+    // 跨度超过两个八度：音域读数混进了别的声部，只给中位
+    var wide = m.span > SPAN_SANE && m.median != null;
+    var bits = wide ? ['主旋律中位 ' + noteName(m.median, 1) + '（音域读数混进了别的声部）'] : ['主旋律 ' + noteName(m.lo, 1) + '–' + noteName(m.hi, 1)];
+    if (m.median != null && !wide) bits.push('中位 ' + noteName(m.median, 1));
     var v = m.vibrato || {}, deliv = [];
     if (v.share >= 0.25 && v.rate) deliv.push('带 ' + n1(v.rate) + ' Hz 颤音');
     if (m.glide >= 0.3) deliv.push('滑音多');
@@ -1786,6 +2476,17 @@
       });
     }
     if (secs.some(function (s) { return s.perc != null; })) grid.rows.push({ id: 'perc', zh: '打击乐占比', unit: '%', raw: secs.map(function (s) { return r2(s.perc || 0); }), cells: secs.map(function (s) { return r2(clamp(s.perc || 0, 0, 1)); }) });
+    // 乐器家族（报出来的才画）：这一段里它活跃的小节占比；主旋律：这一段里有旋律的时间占比
+    if (secs.some(function (s) { return s.arr && s.arr.act; })) {
+      F.layers.forEach(function (L) {
+        var v = secs.map(function (s) { var a = s.arr && s.arr.act && s.arr.act[L.id]; return isNum(a) ? r2(clamp(a, 0, 1)) : 0; });
+        grid.rows.push({ id: L.id, zh: LYRIC_LAYER[L.id] ? LYRIC_LAYER[L.id][L.sure ? 0 : 1][1] : L.zh, unit: '%', raw: v, cells: v });
+      });
+    }
+    if (F.mel && secs.some(function (s) { return s.arr && s.arr.lead; })) {
+      var mv = secs.map(function (s) { var L = s.arr && s.arr.lead; return L && isNum(L.voiced) ? r2(clamp(L.voiced, 0, 1)) : 0; });
+      grid.rows.push({ id: 'melody', zh: '主旋律', unit: '%', raw: mv, cells: mv });
+    }
 
     var bars = F.bpm && !struct.free;
     var chordsOk = F.bpm && !F.atonal;
@@ -1960,6 +2661,148 @@
     return { id: 'sound', title: '音色与混音', lead: lead, body: body, stats: stats, octave: oct ? { db: oct, hz: hz } : null };
   }
 
+  /** 旋律与人声：主旋律的音域、音区、各段落的音区、音程、节奏、颤音滑音、音阶；人声只说你选的，量到的只读音区 */
+  function melodyBlock(F, res, struct, opts) {
+    var m = res.d.melody;
+    if (m === undefined || m === null) return null;
+    var title = '旋律与人声', M = F.mel, body = [], stats = [];
+    if (!M) {
+      var why = F.atonal ? '几乎听不出音高（' + (F.noise ? '整段是宽频噪声' : '打击乐占能量的 ' + pct(F.perc)) + '）' : '有旋律的时间只占 ' + pct(m.voiced || 0) + '，或者一直在几个声部之间跳';
+      body.push('没有找到一条稳定的主旋律：' + why + '。音域、音区、乐句都不报，描述词里也不写旋律。' + (opts.vocal && opts.vocal !== 'instrumental' ? '人声标签用的是你选的' + VOCALS[opts.vocal].zh + '。' : ''));
+      return { id: 'melody', title: title, lead: '没有稳定的主旋律', body: body, stats: [['有旋律的时间', pct(m.voiced || 0)]], range: null };
+    }
+    var sane = M.span <= SPAN_SANE, reg = register(M.median), vl = M.vocalLike || 0, W = melWhy(M);
+    var chosen = opts.vocal === 'female' || opts.vocal === 'male' || opts.vocal === 'duet';
+    var vt = chosen ? voiceType(opts.vocal, M.median) : null, asVoice = chosen && vl >= VOCAL_LIKE_MIN && (vt || opts.vocal === 'duet');
+    var lead = sane ? '主旋律 ' + noteName(M.lo, 1) + '–' + noteName(M.hi, 1) + '，中位 ' + noteName(M.median, 1) + '（' + reg.zh + '）' : '主旋律围绕 ' + noteName(M.median, 1) + '（' + reg.zh + '）';
+    body.push('按时值取 5% 和 95% 分位，主旋律从 ' + noteName(M.lo, 1) + ' 到 ' + noteName(M.hi, 1) + '，跨 ' + M.span + ' 个半音，中位 ' + noteName(M.median, 1) + '，落在' + reg.zh +
+      '（音区只按中位音高分：低于 G3 是低音区，G3–C♯4 中低音区，D4–G♯4 中音区，A4–D♯5 中高音区，E5 起高音区，不分男女）。' +
+      (sane ? '' : '跨度超过两个八度，一个人唱不了、一件乐器也很少这样走，多半混进了别的声部或八度读错：只有中位可信，音域不写进描述词。'));
+    if (chosen && asVoice && vt) body.push('你选了' + VOCALS[opts.vocal].zh + '：按中位读成' + vt.zh + '的音区（女声中位 E4 及以下算女低音、F4–A4 女中音、B♭4 起女高音；男声 G3 及以下男低音、A♭3–C4 男中音、C♯4–F♯4 男高音、G4 起高位男高音）。这只是音区，不是音色。');
+    else if (chosen && asVoice) body.push('你选了男女对唱：两个声部混在一条线里，只报整体音域，不分声部。');
+    else if (chosen) body.push('你选了' + VOCALS[opts.vocal].zh + '，但这条旋律' + (vl < VOCAL_LIKE_MIN ? '不像人声（像人声程度 ' + n2(vl) + '，音高太稳、几乎没有颤音和滑音）' : '的中位 ' + noteName(M.median, 1) + ' 和' + VOCALS[opts.vocal].zh + '的音区对不上') + '，所以描述词里只把它当主旋律写，不算到人声头上。');
+    else {
+      var verdict = vl >= 0.6 ? '像人声' : vl >= 0.4 ? '可能是人声，也可能是乐器' : '更像乐器';
+      body.push('像人声的程度 ' + n2(vl) + '（看颤音、滑音、乐句长度和音区）：' + verdict + '。男声还是女声听不出，人声请在上面自己选；没选之前描述词只说“主旋律”。');
+    }
+    var hw = hookWord(F.primary), hz = hw === 'drop' ? 'Drop' : '副歌';
+    var vL = F.bpm ? roleLead(F, 'verse') : null, cL = F.bpm ? roleLead(F, 'chorus') : null;
+    if (vL && cL && sane) {
+      var up = cL.median - vL.median;
+      body.push('主歌旋律中位 ' + noteName(vL.median, 1) + (vL.hi != null ? '、上沿 ' + noteName(vL.hi, 1) : '') + '；' + hz + '中位 ' + noteName(cL.median, 1) + (cL.hi != null ? '、上沿 ' + noteName(cL.hi, 1) : '') + '。' +
+        (up >= 11 ? hz + '整体抬高了一个八度左右。' : up >= 3 ? hz + '比主歌高 ' + n0(up) + ' 个半音，是“主歌压低、副歌抬高”的写法。' : up <= -3 ? hz + '反而比主歌低 ' + n0(-up) + ' 个半音。' : '两段在同一个音区，副歌的推进不靠音高。'));
+    }
+    if (M.peak && isNum(M.peak.midi) && sane && M.peak.midi <= M.hi + 3) {
+      var ps = F.secs[M.peak.section];
+      body.push('最高的长音是 ' + time(M.peak.t) + (ps ? ' ' + (ps.role === 'chorus' ? hz : ROLE_ZH[ps.role] || '') + '里' : '') + '的 ' + noteName(M.peak.midi, 1) + '。');
+    }
+    body.push('音程：' + pct(M.stepwise) + ' 是全音以内的级进，' + pct(M.leap) + ' 是四度以上的跳进' + (M.bigLeap ? '（常见的大跳 ' + M.bigLeap + ' 个半音）' : '') + '——' +
+      (M.stepwise >= 0.62 ? '以级进为主，好唱、顺。' : M.leap >= 0.45 && M.stepwise <= 0.35 ? '大跳多，旋律线起伏大。' : '级进和跳进都有。'));
+    if (M.offbeat != null && F.bpm && !F.free && !F.changing) {
+      body.push('节奏：' + pct(M.offbeat) + ' 的音不在拍头上起，' + pct(M.anticip || 0) + ' 提前半拍或一个十六分抢进来' +
+        (M.offbeat >= 0.65 && M.anticip >= 0.15 ? '——切分很多。' : M.anticip >= 0.3 ? '——常常抢拍。' : M.offbeat <= 0.35 ? '——基本踩在拍上。' : '。') +
+        '有旋律时每秒 ' + n1(M.density) + ' 个音，乐句中位 ' + n1(M.phrase) + ' 秒' + (M.phraseBars ? '（约 ' + n1(M.phraseBars) + ' 小节）' : '') + '。');
+    } else body.push('有旋律时每秒 ' + n1(M.density) + ' 个音，乐句中位 ' + n1(M.phrase) + ' 秒。拍子' + (F.bpm ? '是自由的' : '跟不住') + '，音落在拍上还是拍外不报。');
+    var CZ = { arch: '先升后降（拱形）', valley: '先降后升', rising: '往上走', falling: '往下走' };
+    if (CZ[M.contour]) body.push('把所有乐句叠起来看，平均走向是' + CZ[M.contour] + '：这只是平均，单个乐句可能不一样。');
+    body.push((asVoice ? '唱法' : '奏法') + '：' + W.vib + '；' + W.glide + '；' + W.steady + '。');
+    var sc = M.scale;
+    if (sc && F.tonal) body.push('音阶：' + pct(sc.inKey) + ' 的时值在 ' + F.d.key.name + ' 里，' + pct(sc.penta) + ' 落在五声音阶上（随便一条调内旋律大约七成落在五声上，九成以上才算五声旋律）' + (sc.blue >= 0.05 && F.mode === 'major' ? '，' + pct(sc.blue) + ' 落在 ♭3、♭5、♭7 上' : '') + '。');
+    if (M.repeat >= 0.15) body.push(pct(M.repeat) + ' 的乐句在别处以同样的音程和节奏再出现：有一个反复出现的旋律动机。');
+    stats.push(['音域', sane ? noteName(M.lo, 1) + '–' + noteName(M.hi, 1) : '读数混了别的声部']);
+    stats.push(['中位', noteName(M.median, 1)]);
+    stats.push(['音区', reg.zh]);
+    stats.push(['级进', pct(M.stepwise)]);
+    stats.push(['颤音', pct((M.vibrato || {}).share || 0)]);
+    stats.push(['像人声', n2(vl)]);
+    var labels = gridLabels(F, struct);
+    var range = sane ? {
+      lo: M.lo, hi: M.hi,
+      sections: F.secs.map(function (s, i) {
+        var L = s.arr && s.arr.lead, ok = L && L.voiced >= 0.1 && isNum(L.lo) && isNum(L.hi);
+        return { label: labels[i], lo: ok ? L.lo : null, hi: ok ? L.hi : null, median: ok && isNum(L.median) ? L.median : null };
+      })
+    } : null;
+    return { id: 'melody', title: title, lead: lead, body: body, stats: stats, range: range };
+  }
+
+  /** 配器：timbre 报出来的乐器家族（带置信度和依据）、贝斯类型、打击乐细节，再说清楚哪些没检查 */
+  function instrumentsBlock(F, res) {
+    var I = res.d.instruments;
+    if (!I) return null;
+    var body = [], stats = [];
+    var weak = (I.layers || []).filter(function (L) { return L && L.conf > 0.2 && L.conf < LAYER_SOFT; });
+    if (F.noise) {
+      return { id: 'instruments', title: '配器', lead: '整段是噪声，认不出乐器', body: ['整段接近宽频噪声，乐器家族、贝斯类型都无从谈起，描述词里一个乐器都不写。'], stats: [] };
+    }
+    F.layers.forEach(function (L) {
+      body.push(L.zh + '（置信度 ' + n2(L.conf) + (L.sure ? '' : '，不算高，描述词里用含糊的说法') + '）：' + L.why + '。');
+    });
+    if (weak.length) body.push('还有' + weak.map(function (L) { return (L.zh || L.id) + '（' + n2(L.conf) + '）'; }).join('、') + '的迹象，但置信度不到 0.45，不写进描述词。');
+    var B = I.bass, kindOk = B && B.kind !== 'none' && B.conf >= LAYER_SURE && !(B.kind === 'plucked' && !F.drums);
+    if (B && B.kind && B.kind !== 'none') {
+      body.push('低音线：' + B.why + '（置信度 ' + n2(B.conf) + '）。' +
+        (kindOk ? '' : B.kind === 'plucked' && !F.drums && B.conf >= LAYER_SURE ? '没有鼓组时低音区常是键盘、手风琴或大提琴的左手，衰减的包络分不开，“拨弦感”不写进描述词。' : '置信度不到 0.65，贝斯类型不写进描述词。') +
+        (B.roots != null ? pct(B.roots) + ' 的时间落在和弦根音上' + (B.walking >= 0.5 ? '，' + pct(B.walking) + ' 的拍子上按级进走动，是行走低音' : B.pedal ? '，和弦在换、低音一直按着同一个音' : '') + '。' : ''));
+    } else if (B && B.why) body.push('低音线：' + B.why + '。');
+    var P = I.perc;
+    if (P && F.drums) {
+      var w = P.why || {}, ps = P.perSection || [];
+      // 拍手那一条决定了描述词说“拍手”还是“军鼓（或拍手）”，总是交代；滚奏、镲、加花只在量到时说
+      if (w.clap) body.push((P.clap >= 0.7 ? '拍手：' : '2、4 拍那一下是拍手还是军鼓：') + w.clap + '。');
+      if (P.rolls && w.rolls) body.push('踩镲滚奏：' + w.rolls + '。');
+      if (ps.some(function (x) { return x.crashIn; }) && w.crash) body.push('段落开头的镲：' + w.crash + '。');
+      if (ps.some(function (x) { return x.fillOut; }) && w.fills) body.push('段落之间的加花：' + w.fills + '。');
+    }
+    body.push('只检查钢琴、失真吉他、Pad、合成器主音这四类，再加贝斯类型和几种打击乐细节；原声吉他、电钢、弦乐、铜管、木管、萨克斯这些家族认不出，就不写。乐器是从起音、衰减、泛音推断的，可能认错。');
+    var lead = F.layers.length || kindOk ? F.layers.map(function (L) { return L.zh; }).concat(kindOk ? [B.zh] : []).join('、') : '没有认出有把握的乐器家族';
+    stats.push(['乐器家族', F.layers.length + ' 类']);
+    if (B && B.kind && B.kind !== 'none') stats.push(['贝斯', kindOk ? B.zh : '类型不确定']);
+    if (P && F.drums && P.clap != null) stats.push(['拍手得分', n2(P.clap)]);
+    return { id: 'instruments', title: '配器', lead: lead, body: body, stats: stats };
+  }
+
+  /** 空间与效果：混响、回声、分声部的声场、底噪和 lo-fi、开头和结尾、上扬音效和骤停 */
+  function spaceBlockOf(F, res) {
+    var S = res.d.space;
+    if (!S) return null;
+    var body = [], stats = [], leadBits = [];
+    var RZ = { dry: '几乎是干声', room: '短的房间混响', plate: '板式长度的混响', hall: '大厅式的长混响', huge: '超大空间的混响' };
+    var R = S.reverb;
+    if (R) {
+      if (R.why) body.push('混响：' + R.why + '。');
+      if (R.class && RZ[R.class]) leadBits.push(RZ[R.class]);
+      else leadBits.push('混响类型不下结论');
+      if (isNum(R.rt)) stats.push(['混响衰减', n2(R.rt) + ' 秒']);
+      stats.push(['混响类型', R.class && RZ[R.class] ? RZ[R.class] : '不下结论']);
+    }
+    if (S.echo && S.echo.beats > 0) { var ec = echoName(S.echo.beats); body.push('回声：' + (S.echo.why || '隔 ' + n2(S.echo.beats) + ' 拍再出现一次') + '——' + ec[2] + '。'); leadBits.push(ec[2]); }
+    var W = S.width;
+    if (W && (isNum(W.harm) || isNum(W.perc))) {
+      body.push('分声部的声场：' + [isNum(W.harm) ? '持续音为主的瞬间侧声道占 ' + pct(W.harm) : '', isNum(W.perc) ? '打击乐为主的瞬间 4 kHz 以上侧声道占 ' + pct(W.perc) : ''].filter(Boolean).join('，') +
+        (isNum(W.harm) && isNum(W.perc) && W.harm >= 0.2 && W.perc <= 0.06 ? '：和声铺开、鼓收在中间。' : '。'));
+    }
+    var N = S.noise;
+    if (N && !F.noise) {
+      if (N.why) body.push('底噪和顶端：' + N.why + '。');
+      if (N.lofi) leadBits.push('lo-fi 截顶');
+      if (isNum(N.hiss)) stats.push(['底噪', '中位电平下 ' + n0(-N.hiss) + ' dB']);
+    }
+    var I = S.intro, E = S.ending;
+    if (I && I.why) body.push('开头：' + I.why + '。');
+    if (E && E.why) body.push('结尾：' + E.why + '。');
+    var EZ = { fade: '淡出收尾', ringout: '让余音收尾', cold: '硬收尾', loop: '停在循环中间' };
+    if (E && EZ[E.kind]) { leadBits.push(EZ[E.kind]); stats.push(['结尾', EZ[E.kind] + (E.kind === 'fade' || E.kind === 'ringout' ? ' ' + n1(E.sec) + ' 秒' : '')]); }
+    var secs = F.secs, rs = S.risers || [], gs = S.gaps || [];
+    var secName = function (k) { var x = secs[k]; return x ? (x.role === 'chorus' ? (hookWord(F.primary) === 'drop' ? 'Drop' : '副歌') : ROLE_ZH[x.role] || '下一段') : '下一段'; };
+    if (rs.length) body.push('上扬音效：' + rs.map(function (r) { return time(r.t0) + ' 起 ' + r.bars + ' 小节，高频一路抬 ' + n0(r.rise) + ' dB，接' + secName(r.section); }).join('；') + '。');
+    if (gs.length) body.push('骤停：' + gs.map(function (g) { return time(g.t) + ' 整体电平骤降 ' + n0(g.depth) + ' dB、停 ' + n2(g.dur) + ' 秒，接' + secName(g.before); }).join('；') + '。');
+    if (rs.length) stats.push(['上扬音效', rs.length + ' 处']);
+    if (gs.length) stats.push(['骤停', gs.length + ' 处']);
+    if (!rs.length && !gs.length && !F.quiet) body.push('段落交界没有量到上扬音效或骤停。');
+    return { id: 'space', title: '空间与效果', lead: leadBits.length ? leadBits.join('，') : '没有量到明显的空间处理', body: body, stats: stats };
+  }
+
   function genreBlock(F, G) {
     var p = G[0], body = [];
     body.push('我把它归到' + p.zh + '。依据：' + (p.why.length ? p.why.join('；') : '没有强烈指向任何一种曲风，这是最接近的') + '。');
@@ -1975,7 +2818,13 @@
 
   function limitsBlock(F, res, opts) {
     var body = [];
-    body.push('听不出的：有没有人声、男声还是女声、唱的什么词；具体是什么乐器（钢琴还是电钢、吉他还是合成器）；混响和效果器的具体型号。这些不写进描述词' + (opts.vocal ? '，人声标签用的是你自己选的。' : '——人声请在上面自己选，再复制提示词。'));
+    var m = res.d;
+    var measured = ['速度、拍号、鼓型', '调与和弦', '段落和能量'];
+    if (m.melody) measured.push('主旋律（音域、音区、音程、节奏、颤音和滑音）');
+    if (m.instruments) measured.push('几类乐器家族、贝斯类型和几种打击乐细节（从声学特征推断，可能认错）');
+    if (m.space) measured.push('混响长短、底噪、开头结尾的处理、上扬音效和骤停');
+    body.push('量得到的：' + measured.join('；') + '。');
+    body.push('听不出的：唱的什么词、什么语言；谁在唱、男声还是女声（人声提示只读音区）；乐器的具体型号、品牌、采样，以及原声吉他、弦乐、铜管这些没检查的家族；用了哪些插件和效果器。这些不写进描述词' + (opts.vocal ? '，人声标签用的是你自己选的。' : '——人声请在上面自己选，再复制提示词。'));
     var hedges = [];
     if (F.changing) hedges.push('速度（中途从 ' + n0(F.changing[0]) + ' 变到 ' + n0(F.changing[1]) + ' BPM）');
     else if (!res.d.tempo.reliable) hedges.push('速度（律动稳定度 ' + n2(res.f.pulse) + '）');
@@ -1983,9 +2832,13 @@
     else if (res.d.key.clarity < 0.6) hedges.push('调（清晰度 ' + n2(res.d.key.clarity) + '）');
     var steady = F.secs.some(function (s) { return (s.chordRepeats || 0) >= 2 && (s.chordCover || 0) >= 0.5; });
     if (!F.atonal && !steady) hedges.push('和弦走向（' + (F.bpm ? '没有找到稳定循环的和弦' : '没有拍子网格可数') + '）');
+    if (F.mel && F.mel.span > SPAN_SANE) hedges.push('主旋律的音域（跨 ' + F.mel.span + ' 个半音，混进了别的声部）');
+    var soft = F.layers.filter(function (L) { return !L.sure; });
+    if (soft.length) hedges.push('乐器家族（' + soft.map(function (L) { return L.zh; }).join('、') + '的置信度不到 0.65）');
+    if (m.space && m.space.reverb && !m.space.reverb.class) hedges.push('混响类型（衰减读数不够一致）');
     if (hedges.length) body.push('这首歌里把握不大的：' + hedges.join('、') + '。');
-    body.push('速度、调、和弦、段落都是从音频里估出来的，生成工具也只把 BPM 和调当作大致方向。音频只在你的浏览器里分析，没有上传到任何地方。');
-    return { id: 'limits', title: '听不出的', lead: '人声、乐器、歌词不在测量范围里', body: body, stats: [] };
+    body.push('这些都是从音频里估出来的，生成工具也只把 BPM、调和这些描述当作大致方向。音频只在你的浏览器里分析，没有上传到任何地方。');
+    return { id: 'limits', title: '听不出的', lead: '歌词、谁在唱、乐器型号不在测量范围里', body: body, stats: [] };
   }
 
   function quickTake(F, G, res, struct) {
@@ -2057,7 +2910,9 @@
     if (kTag) items.push({ en: kTag.en, zh: kTag.zh, why: kTag.why, group: 'key', slot: 'harmony', pri: 90, short: true, isKey: true });
     items = items.concat(harmonyTags(F, struct, primary), mood.tags);
     if (vocal) items.push({ en: vocal.en, zh: vocal.zh, why: '你选的（人声不在测量范围里）', group: 'vocal', slot: 'vocal', pri: 92, short: true, user: true });
-    items = items.concat(soundTags(F, primary), rhythm.filter(function (x) { return x.slot !== 'tempo'; }), arrangeTags(F, struct, primary));
+    // 同一个位置里的先后：旋律 → 乐器家族 → 低频 → 鼓型 → 打击乐细节 → 编曲 → 母带 / 音色 / 声场 → 空间与效果
+    items = items.concat(melodyTags(F, opts, primary), instrumentTags(F, primary), soundTags(F, primary), rhythm.filter(function (x) { return x.slot !== 'tempo'; }), percTags(F),
+      arrangeTags(F, struct, primary), spaceTags(F));
 
     var prompts = buildPrompts(F, G, items, struct, opts);
     var style = prompts._style;
@@ -2072,8 +2927,8 @@
     }
     var blocks = [
       tempoBlock(F, res), drumsBlock(F, res), formBlock(F, res, struct), arrangementBlock(F, res, struct), lowBlock(F, res),
-      harmonyBlock(F, res), soundBlock(F, res), genreBlock(F, G), limitsBlock(F, res, opts)
-    ];
+      harmonyBlock(F, res), melodyBlock(F, res, struct, opts), instrumentsBlock(F, res), soundBlock(F, res), spaceBlockOf(F, res), genreBlock(F, G), limitsBlock(F, res, opts)
+    ].filter(Boolean);
     tags.forEach(function (t) { t.zh = zhSpace(t.zh); t.why = zhSpace(t.why); });
     ['zh', 'shortZh'].forEach(function (k) { prompts.suno[k] = zhSpace(prompts.suno[k]); });
     prompts.udio.zh = zhSpace(prompts.udio.zh); prompts.musicful.zh = zhSpace(prompts.musicful.zh);

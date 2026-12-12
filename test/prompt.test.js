@@ -130,10 +130,11 @@ test('歌词框的段落标签跟着听到的结构走，以 [End] 收尾', asyn
   assert.equal(a, '[Intro]\n[Verse]\n[Drop]\n[Verse]\n[Drop]\n[Bridge]\n[Drop]\n[End]');
 });
 
-test('解读按固定顺序分块（原来的八块不变，加上编曲块），每块有标题和正文；和声只报稳定的循环', async () => {
+test('解读按固定顺序分块（原来的八块不变，加上编曲、旋律与人声、配器、空间与效果），每块有标题和正文；和声只报稳定的循环', async () => {
   await eachOutput((w, name) => {
-    // 原来的八块都在、意思不变；编曲块插在段落和低频之间
-    assert.deepEqual(w.blocks.map(b => b.id), ['tempo', 'drums', 'form', 'arrangement', 'low', 'harmony', 'sound', 'genre', 'limits'], name);
+    // 原来的八块都在、意思不变；编曲块插在段落和低频之间，旋律、配器在和声之后，空间在音色之后
+    assert.deepEqual(w.blocks.map(b => b.id), ['tempo', 'drums', 'form', 'arrangement', 'low', 'harmony', 'melody', 'instruments', 'sound', 'space', 'genre', 'limits'], name);
+    assert.deepEqual(['melody', 'instruments', 'space'].map(id => w.blocks.find(b => b.id === id).title), ['旋律与人声', '配器', '空间与效果'], name);
     for (const b of w.blocks) {
       assert.ok(b.title && b.lead && b.body.length, `${name}: ${b.id}`);
       b.body.forEach(t => assert.ok(typeof t === 'string' && t.length > 4, `${name}: ${b.id}`));
@@ -551,7 +552,12 @@ test('编曲块：每段一列、每层一行，格子是 0–1 的活跃度；�
     assert.ok(b.lead && b.body.length && b.stats.length, name);
     assert.equal(b.grid.sections.length, res.d.sections.length, name);
     b.grid.sections.forEach((s, j) => { assert.ok(s.label, name); assert.ok(Math.abs(s.start - res.d.sections[j].start) < 0.01 && Math.abs(s.end - res.d.sections[j].end) < 0.01, name); });
-    assert.deepEqual(b.grid.rows.map(r => r.id), ['loud', 'drums', 'low', 'mid', 'high', 'perc'], name);
+    // 能量层之后是报出来的乐器家族（三首示例都听出了 Pad），最后一行是主旋律
+    const ids = b.grid.rows.map(r => r.id);
+    assert.deepEqual(ids.slice(0, 6), ['loud', 'drums', 'low', 'mid', 'high', 'perc'], name);
+    assert.ok(ids.includes('pad') && ids[ids.length - 1] === 'melody', `${name}: ${ids.join(' ')}`);
+    const layerIds = w.tags.filter(t => t.group === 'instrument').length ? (res.d.instruments.layers || []).filter(L => L.conf >= 0.45).map(L => L.id) : [];
+    assert.deepEqual(ids.slice(6, -1).sort(), layerIds.sort(), name);
     b.grid.rows.forEach(r => { assert.ok(r.zh, name); assert.equal(r.cells.length, b.grid.sections.length); r.cells.forEach(c => assert.ok(c === null || (c >= 0 && c <= 1), `${name}: ${r.id} ${c}`)); });
     const d = block(w, 'drums');
     assert.ok(d.summary && d.body.some(t => t.includes(d.summary)), `${name}: ${d.summary}`);
@@ -614,4 +620,211 @@ test('审查修正：桥段比较、打击乐为主、长音不说压过、留�
   const neg = prompt.write(variant(a, r => { Object.assign(r.d.sections[3], { role: 'pre', slope: -3 }); }));
   assert.match(form(neg), /段内响度反而往下走了 3\.0 dB/);
   assert.ok(!/基本持平|一路抬/.test(form(neg)), form(neg));
+});
+
+// ---------- 主旋律、配器、空间：新的测量怎么写进提示词 ----------
+
+/** 把示例的主旋律换成一条量好的“人声样”的旋律（中位 med，音域 med−8 到 med+12） */
+function withMelody(res, med, over) {
+  return variant(res, r => {
+    r.d.melody = Object.assign({}, r.d.melody, {
+      present: true, voiced: 0.7, lo: med - 8, hi: med + 12, median: med, span: 20, min: med - 10, max: med + 13,
+      stepwise: 0.66, leap: 0.2, bigLeap: 7, density: 2.4, offbeat: 0.5, anticip: 0.1, phrase: 1.8, phraseBars: 0.9,
+      vibrato: { share: 0.3, rate: 5.5, extent: 30 }, glide: 0.4, steady: 0.3, scale: { inKey: 0.95, penta: 0.75, blue: 0.02 },
+      contour: 'arch', repeat: 0.2, vocalLike: 0.85, peak: null, confidence: 1
+    }, over || {});
+  });
+}
+/** 把某个乐器家族的置信度改成 conf（没有这个家族就加上） */
+function withLayer(res, id, conf) {
+  return variant(res, r => {
+    const I = r.d.instruments;
+    const L = I.layers.find(x => x.id === id);
+    if (L) L.conf = conf;
+    else I.layers.push({ id, en: id === 'piano' ? 'piano' : 'distorted electric guitars', zh: id === 'piano' ? '钢琴' : '失真电吉他', enSoft: id === 'piano' ? 'struck keys' : 'saturated, distorted midrange', zhSoft: id === 'piano' ? '击弦键盘音色' : '失真饱和的中频音色', role: 'chords', conf, share: 0.8, why: '测试用的依据 0.8', evidence: {} });
+  });
+}
+const VOICE_WORDS = /\b(vocals?|singer|singing|soprano|mezzo|alto|tenor|baritone)\b|bass range/i;
+
+test('新字段：旋律与人声、配器、空间与效果三块都在，旋律块带音域图数据，完整描述的旋律和配器两段有量到的数', async () => {
+  for (let i = 0; i < demo.DEMOS.length; i++) {
+    const res = await heard(i), w = prompt.write(res), name = demo.DEMOS[i].name;
+    const mel = block(w, 'melody'), ins = block(w, 'instruments'), sp = block(w, 'space');
+    assert.equal(mel.title, '旋律与人声'); assert.equal(ins.title, '配器'); assert.equal(sp.title, '空间与效果');
+    assert.ok(mel.range && Number.isFinite(mel.range.lo) && Number.isFinite(mel.range.hi), name);
+    assert.equal(mel.range.sections.length, res.d.sections.length, name);
+    mel.range.sections.forEach(s => { assert.ok(s.label, name); if (s.lo != null) assert.ok(s.lo <= s.median && s.median <= s.hi, `${name}: ${JSON.stringify(s)}`); });
+    // 旋律块的音域和人声提示、描述词里的音域是同一对数
+    const n = x => prompt._internals.noteName(x);
+    assert.ok(w.tags.some(t => t.en.includes(n(res.d.melody.lo) + '–' + n(res.d.melody.hi))), name);
+    const parts = Object.fromEntries(w.prompts.brief.parts.map(p => [p.id, p]));
+    assert.match(parts.melody.en, /spans [A-G]#?\d–[A-G]#?\d \(5th–95th percentile/, name);
+    assert.match(parts.instruments.en, /sustained pads \(confidence 0\.\d\d: /, name);
+    assert.match(parts.mix.en, /Space: /, name);
+    // 编曲块多了乐器家族和主旋律两类行，值都在 0–1
+    const g = block(w, 'arrangement').grid;
+    ['pad', 'melody'].forEach(id => assert.ok(g.rows.some(r => r.id === id), `${name}: 编曲图缺 ${id}`));
+    // 听不出的：照实说现在量了什么、还量不了什么，隐私那句还在
+    const lim = blockText(w, 'limits');
+    assert.match(lim, /主旋律/); assert.match(lim, /乐器家族/); assert.match(lim, /混响/);
+    assert.match(lim, /谁在唱、男声还是女声/); assert.match(lim, /音频只在你的浏览器里分析，没有上传到任何地方/);
+  }
+  // 老结果（没有主旋律、配器、空间的测量）：三块不出，其余照旧
+  const old = prompt.write(variant(await heard(0), r => { delete r.d.melody; delete r.d.instruments; delete r.d.space; r.d.sections.forEach(s => { delete s.arr; }); }));
+  assert.deepEqual(old.blocks.map(b => b.id), ['tempo', 'drums', 'form', 'arrangement', 'low', 'harmony', 'sound', 'genre', 'limits']);
+  assert.ok(old.prompts.suno.full.length > 100);
+});
+
+test('落地：升华版自己加的每个词都在依据表里、依据里有数；新分组的词依据都有数', async () => {
+  const outs = [];
+  await eachOutput((w, name) => outs.push([w, name]));
+  const a = await heard(0);
+  // 主旋律只跨 6 个半音、副歌比主歌还低：升华版要放宽音域、把副歌抬上去
+  const narrow = prompt.write(variant(withMelody(a, 67, { lo: 64, hi: 70, span: 6 }), r => r.d.sections.forEach(s => {
+    if (s.arr && s.arr.lead) Object.assign(s.arr.lead, s.role === 'chorus' ? { median: 64, lo: 62, hi: 67, voiced: 0.8 } : { median: 67, lo: 64, hi: 70, voiced: 0.8 });
+  })));
+  outs.push([narrow, 'narrow']);
+  const ch = narrow.prompts.elevate.changes.map(c => c.en);
+  assert.ok(ch.includes('wider melodic range in the drop'), ch.join(' | '));
+  assert.ok(ch.includes('drop melody lifted above the verse'), ch.join(' | '));
+  for (const [w, name] of outs) {
+    if (w.prompts.elevate) assert.equal(leftover(w.prompts.elevate.en, w.tags.map(t => t.en)), '', `${name}: 升华版里有表外的词`);
+    for (const t of w.tags) {
+      if (['melody', 'instrument', 'space', 'elevate'].includes(t.group) || (t.group === 'vocal' && !t.user)) assert.ok(/[0-9]/.test(t.why), `${name}: ${t.en} 的依据没有数：${t.why}`);
+    }
+    if (w.prompts.elevate) w.prompts.elevate.changes.forEach(c => assert.ok(/[0-9]/.test(c.why), `${name}: ${c.en}`));
+  }
+});
+
+test('乐器：置信度 ≥ 0.65 直说，0.45–0.65 用含糊的说法，低于 0.45 一个字都不写', async () => {
+  const a = await heard(0);
+  const all = w => texts(w).filter(t => !CJK.test(t)).join('\n') + '\n' + w.prompts.brief.en;
+  const sure = prompt.write(withLayer(a, 'pad', 0.8)), soft = prompt.write(withLayer(a, 'pad', 0.55)), gone = prompt.write(withLayer(a, 'pad', 0.3));
+  assert.ok(sure.prompts.suno.full.includes('sustained pads'), sure.prompts.suno.full);
+  assert.ok(!soft.prompts.suno.full.includes('sustained pads') && soft.prompts.suno.full.includes('sustained chordal bed'), soft.prompts.suno.full);
+  assert.ok(!/sustained pads|chordal bed|\bpads?\b/.test(all(gone)), all(gone).match(/.{0,40}(pads?|chordal bed).{0,40}/));
+  assert.ok(!block(gone, 'arrangement').grid.rows.some(r => r.id === 'pad'));
+  // 钢琴：0.5 的钢琴只能说“击弦键盘”；0.3 的不出现在任何英文输出里
+  const p5 = prompt.write(withLayer(a, 'piano', 0.5)), p3 = prompt.write(withLayer(a, 'piano', 0.3));
+  assert.ok(p5.prompts.suno.full.includes('struck keys') && !/\bpiano\b/.test(p5.prompts.suno.full), p5.prompts.suno.full);
+  assert.ok(!/\bpiano\b|struck keys/.test(all(p3)), 'piano 0.3');
+  // 贝斯类型也一样：0.5 的合成器贝斯不写“synth bass”
+  const b5 = prompt.write(variant(a, r => { r.d.instruments.bass.conf = 0.5; }));
+  assert.ok(!/synth bass/.test(b5.prompts.suno.full), b5.prompts.suno.full);
+  // 矛盾检查也对照这些事实：没报出来的家族写进去就算错
+  const ctx = { layers: ['pad'], bass: { kind: 'synth', conf: 0.5 }, melody: true };
+  assert.deepEqual(prompt.conflicts(['piano', 'distorted electric guitars', 'sustained pads', 'synth bass'], ctx).map(c => c.a), ['piano', 'distorted electric guitars', 'synth bass']);
+});
+
+test('人声：只在选了人声、并且量到了像人声的主旋律时，才按数字规则写声部和音域；没选就只说“主旋律”', async () => {
+  const a = await heard(1);
+  const styleOf = (r, vocal) => prompt.write(r, { vocal }).prompts.suno.full;
+  // 女声：中位 64 → alto，67 → mezzo，72 → soprano；男声：55 → bass，58 → baritone，63 → tenor，68 → high tenor
+  const cases = [['female', 64, 'alto'], ['female', 67, 'mezzo'], ['female', 72, 'soprano'], ['male', 55, 'bass'], ['male', 58, 'baritone'], ['male', 63, 'tenor'], ['male', 68, 'high tenor']];
+  const n = x => prompt._internals.noteName(x);
+  for (const [vocal, med, word] of cases) {
+    const full = styleOf(withMelody(a, med), vocal);
+    assert.ok(full.includes(`${vocal} vocals, ${word} range ${n(med - 8)}–${n(med + 12)}`), `${vocal} ${med}: ${full}`);
+    assert.ok(/expressive vibrato/.test(full) && /smooth slides between notes/.test(full), full);
+  }
+  // 和选择对不上（女声中位 A3、男声中位 C5）：不写声部，旋律只当主旋律
+  for (const [vocal, med] of [['female', 57], ['male', 72]]) {
+    const full = styleOf(withMelody(a, med), vocal);
+    assert.ok(!/(alto|mezzo|soprano|bass|baritone|tenor) range/.test(full), full);
+    assert.match(full, /lead melody in the/);
+  }
+  // 不像人声（0.2）：选了女声也不把音域算到人声上
+  assert.ok(!/(mezzo|alto|soprano) range/.test(styleOf(withMelody(a, 67, { vocalLike: 0.2 }), 'female')));
+  // 跨度超过两个八度：声部照写，音域不写
+  const wide = styleOf(withMelody(a, 67, { lo: 50, hi: 85, span: 35 }), 'female');
+  assert.ok(/mezzo range(,|$)/.test(wide) && !/mezzo range [A-G]/.test(wide), wide);
+  // 没选人声、选了纯音乐：只说主旋律在哪个音区，不提人声；音区按中位：54 低、55 中低、62 中、69 中高、76 高
+  for (const [med, reg] of [[54, 'low'], [55, 'low-mid'], [62, 'mid'], [69, 'upper-mid'], [76, 'high']]) {
+    for (const vocal of [undefined, 'instrumental']) {
+      const w = prompt.write(withMelody(a, med), { vocal });
+      assert.ok(w.prompts.suno.full.includes(`lead melody in the ${reg} register (${n(med - 8)}–${n(med + 12)})`), `${med} ${vocal}: ${w.prompts.suno.full}`);
+      for (const t of [w.prompts.suno.full, w.prompts.suno.short, w.prompts.udio.en, w.prompts.musicful.en, w.prompts.brief.en]) assert.ok(!VOICE_WORDS.test(t.replace(/No vocals|no vocals|Melody & vocal:/g, '')), `${med} ${vocal}: ${t.match(/.{0,30}(vocals?|singer|soprano|mezzo|alto|tenor|baritone|bass range).{0,30}/i)}`);
+    }
+  }
+  // 没有主旋律：选了人声也不写声部、音域、唱法
+  for (const vocal of VOCALS) {
+    const w = prompt.write(variant(a, r => { r.d.melody = Object.assign({}, r.d.melody, { present: false }); }), { vocal });
+    assert.ok(!/(alto|mezzo|soprano|baritone|tenor) range|melody range|lead melody|vibrato|slides/.test(w.prompts.suno.full), `${vocal}: ${w.prompts.suno.full}`);
+    assert.equal(block(w, 'melody').range, null);
+  }
+});
+
+test('长度：Udio ≤ 1100、Musicful ≤ 350、升华版 ≤ 1000；三首示例的 Style 差别很大', async () => {
+  await eachOutput((w, name) => {
+    assert.ok(w.prompts.udio.en.length <= 1100, `${name}: udio ${w.prompts.udio.en.length}`);
+    assert.ok(w.prompts.musicful.en.length <= 350, `${name}: musicful ${w.prompts.musicful.en.length}`);
+    if (w.prompts.elevate) assert.ok(w.prompts.elevate.en.length <= 1000, name);
+    w.structure.list.forEach(s => assert.ok(s.desc.length <= 90, `${name}: ${s.desc}`));
+  });
+  const sets = [];
+  for (let i = 0; i < demo.DEMOS.length; i++) sets.push(new Set(prompt.write(await heard(i)).tags.map(t => t.en)));
+  for (let i = 0; i < sets.length; i++) for (let j = i + 1; j < sets.length; j++) {
+    const inter = [...sets[i]].filter(x => sets[j].has(x)).length, union = new Set([...sets[i], ...sets[j]]).size;
+    assert.ok(inter / union < 0.5, `示例 ${i} 和 ${j} 的描述词重合了 ${Math.round(100 * inter / union)}%`);
+  }
+});
+
+test('歌词框：写出乐器家族的进出和主旋律的音区变化，不提没听出的乐器', async () => {
+  const a = await heard(0), w = prompt.write(a);
+  const L = w.structure.list;
+  // 示例 A：主歌 1 合成器主音进来，Drop 旋律升上去，桥段降下来
+  assert.match(L[1].desc, /synth lead enters/);
+  assert.match(L[2].desc, /melody climbs to [A-G]#?\d/);
+  assert.match(L[5].desc, /melody drops to [A-G]#?\d/);
+  // 钢琴没报出来：歌词框里没有钢琴
+  assert.ok(!/piano|guitar/.test(w.prompts.lyrics.rich), w.prompts.lyrics.rich);
+  // 合成器主音降到 0.3：歌词框里也没有它
+  const off = prompt.write(withLayer(a, 'synth_lead', 0.3));
+  assert.ok(!/synth lead|steady lead/.test(off.prompts.lyrics.rich), off.prompts.lyrics.rich);
+});
+
+test('矛盾检查：新的描述词互相打架也找得出来', () => {
+  const { conflicts } = prompt;
+  const pairs = [
+    ['long fade-out ending', 'abrupt cold ending'], ['final notes ring out', 'abrupt cold ending'], ['fade-out ending', 'ends on a full chorus'],
+    ['mostly stepwise melody', 'leaping melody with wide intervals'], ['syncopated phrasing', 'on-the-beat phrasing'],
+    ['expressive vibrato', 'straight-toned delivery'], ['mezzo range G3–D5', 'alto range G3–D5'], ['solo piano', 'four-on-the-floor kick'],
+    ['solo piano', 'sustained pads'], ['hypnotic single-loop arrangement', 'risers into the drop'], ['hypnotic single-loop arrangement', 'chorus melody soars to D5'],
+    ['lo-fi, band-limited top end', 'bright, airy top end'], ['starts straight in, no intro', 'beatless intro'], ['dry, upfront mix', 'long hall reverb'],
+    ['rising build into the chorus', 'rising swells into the chorus'], ['long flowing phrases', 'short, punchy phrases']
+  ];
+  for (const [a, b] of pairs) {
+    const c = conflicts(['pop', a, '100 BPM', b]);
+    assert.equal(c.length, 1, `${a} / ${b}`);
+    assert.ok(c[0].why, `${a} / ${b}`);
+  }
+  // 不打架的：满编副歌上结束 + 余音；拱形旋律 + 级进
+  assert.deepEqual(conflicts(['ends on a full chorus', 'final notes ring out', 'mostly stepwise melody', 'syncopated phrasing']), []);
+  // 和测量对不上：没有主旋律却写了旋律和声部；没有鼓却写了拍手和镲
+  assert.equal(conflicts(['mezzo range G3–D5', 'mostly stepwise melody'], { melody: false }).length, 2);
+  assert.equal(conflicts(['handclaps on the backbeat', 'crash cymbals mark new sections'], { drums: false, sections: [] }).length, 2);
+});
+
+test('新曲风有证据门槛：失真吉他 + 鼓才是金属，钢琴独奏要听出钢琴、没有鼓', async () => {
+  const outs = [];
+  await eachOutput((w, name, res) => outs.push([w, name, res]));
+  const a = await heard(0), b = await heard(1);
+  for (const r of [drumless(a), drumless(b), withLayer(drumless(a), 'piano', 0.5), withLayer(a, 'piano', 0.9)]) outs.push([prompt.write(r), 'variant', r]);
+  for (const [w, name, res] of outs) {
+    const ids = (res.d.instruments.layers || []).filter(L => L.conf >= 0.65).map(L => L.id);
+    const g = w.genre.primary.id;
+    if (g === 'metal') assert.ok(ids.includes('distorted_guitar'), name);
+    if (g === 'piano') assert.ok(ids.includes('piano') && !/\b(drums?|kick|snare|hi-hats?)\b/.test(w.prompts.suno.full), name);
+    if (g === 'folk') assert.ok(!ids.includes('pad') && !ids.includes('distorted_guitar'), name);
+  }
+  // 示例 A 去掉鼓、只剩一个很确定的钢琴（独奏钢琴的录音：几乎没有超低频、峰值比响度高 15 dB）：钢琴独奏
+  const solo = prompt.write(variant(drumless(a), r => { r.f.plr = 15; r.d.low.subShare = 0.02; r.d.instruments.layers = [{ id: 'piano', en: 'piano', zh: '钢琴', enSoft: 'struck keys', zhSoft: '击弦键盘音色', role: 'chords', conf: 0.85, share: 0.9, why: '测试 0.85', evidence: {} }]; r.d.instruments.bass = { kind: 'none', conf: 0 }; }));
+  assert.equal(solo.genre.primary.id, 'piano', solo.genre.ranked.slice(0, 3).map(g => g.id + ' ' + g.score.toFixed(2)).join(' | '));
+  // 同样的钢琴加上鼓：不是钢琴独奏
+  const band = prompt.write(variant(a, r => { r.d.instruments.layers = [{ id: 'piano', en: 'piano', zh: '钢琴', enSoft: 'struck keys', zhSoft: '击弦键盘音色', role: 'chords', conf: 0.85, share: 0.9, why: '测试 0.85', evidence: {} }]; }));
+  assert.notEqual(band.genre.primary.id, 'piano');
+  // 失真吉他 0.85 + 鼓：金属在前三；拿掉失真吉他就不会是金属
+  const metal = prompt.write(withLayer(a, 'distorted_guitar', 0.9));
+  assert.ok(metal.genre.ranked.find(g => g.id === 'metal').score > 0, 'metal gate');
+  assert.equal(prompt.write(a).genre.ranked.find(g => g.id === 'metal').score, 0);
 });

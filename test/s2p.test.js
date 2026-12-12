@@ -9,6 +9,20 @@ const s2p = require('../js/s2p.js');
 
 const HZ = [63, 125, 250, 500, 1000, 2000, 4000, 8000];
 
+// 三首示例只听一遍，几个测试共用
+let demoRuns = null;
+function runs() {
+  if (!demoRuns) demoRuns = (async () => {
+    const out = [];
+    for (const spec of demo.DEMOS) {
+      const res = await listen.deepListen(demo.renderSong(spec));
+      out.push({ spec, res, w: prompt.write(res, {}), wf: prompt.write(res, { vocal: 'female' }) });
+    }
+    return out;
+  })();
+  return demoRuns;
+}
+
 test('倍频程图的读屏文字写出每一带的数，和图上写的一致，不出现 −0', () => {
   const oct = { hz: HZ, db: [-23.2, -20, -20.3, -26.6, -28.49, -30.5, -34, -44] };
   const label = s2p.octaveLabel(oct);
@@ -72,13 +86,273 @@ test('段落名：正文用了舞曲叫法才跟着用，没有的角色落到�
 });
 
 test('能量图和和弦条上的段落名，都是解读正文里的叫法', async () => {
-  for (const spec of demo.DEMOS) {
-    const res = await listen.deepListen(demo.renderSong(spec));
-    const w = prompt.write(res, {});
+  for (const { spec, res, w } of await runs()) {
     const name = s2p.sectionNamer(w.blocks, prompt.ROLE_ZH, prompt.ROLE_ZH_EDM);
     const text = id => { const b = w.blocks.find(x => x.id === id); return b ? [b.lead].concat(b.body).join('\n') : ''; };
     for (const sc of res.d.sections) assert.ok(text('form').includes(name(sc.role)), `${spec.name}: 图上的“${name(sc.role)}”不在段落解读里`);
     const harm = w.blocks.find(b => b.id === 'harmony');
     for (const pr of harm.progressions || []) assert.ok(text('harmony').includes(name(pr.role)), `${spec.name}: 和弦条的“${name(pr.role)}”不在和声解读里`);
   }
+});
+
+test('鼓型图的读屏文字用鼓型块的 summary（就是正文那一句），没有 summary 才按格子数', () => {
+  const z = () => new Array(16).fill(0.1);
+  const kick = z(), snare = z(), hat = new Array(16).fill(0.45);
+  [0, 8].forEach(i => { kick[i] = 0.9; });
+  snare[4] = 0.8; snare[12] = 0.8;
+  const grid = { kick, snare, hat };
+  // 正文说踩镲铺满八分（格子只有 0.45，按“过半”的门槛会被说成“没有”）：读屏跟着正文走
+  const summary = '底鼓落在 1、3，军鼓 / 拍手落在 2、4，踩镲铺满八分';
+  assert.equal(s2p.drumLabel(grid, summary), '鼓型图，一小节 16 个十六分：' + summary);
+  assert.equal(s2p.drumLabel(grid, summary + '。'), '鼓型图，一小节 16 个十六分：' + summary, '句号不重复');
+  assert.equal(s2p.drumLabel(grid, ''), s2p.drumSummary(grid));
+  assert.equal(s2p.drumLabel(grid, undefined), s2p.drumSummary(grid));
+  assert.match(s2p.drumSummary(grid), /踩镲 没有/, '旧的门槛确实会和正文打架');
+});
+
+test('音名：C4 是中央 C，升降号和解读正文同一套写法', () => {
+  assert.equal(s2p.noteName(60), 'C4');
+  assert.equal(s2p.noteName(61), 'C♯4');
+  assert.equal(s2p.noteName(63), 'E♭4');
+  assert.equal(s2p.noteName(69), 'A4');
+  assert.equal(s2p.noteName(59), 'B3');
+  assert.equal(s2p.noteName(74.4), 'D5');
+  assert.equal(s2p.noteName(36), 'C2');
+});
+
+const ARR = {
+  sections: [
+    { label: '前奏', start: 0, end: 4.2, role: 'intro' },
+    { label: '主歌 1', start: 4.2, end: 19.5, role: 'verse' },
+    { label: '副歌 1', start: 19.5, end: 35, role: 'chorus' },
+    { label: '桥段', start: 66.4, end: 74, role: 'bridge' }
+  ],
+  rows: [
+    { id: 'loud', zh: '响度', unit: 'dB', raw: [-12.7, -5, 2.04, -0.02], cells: [0.38, 0.63, 0.87, 0.8] },
+    { id: 'drums', zh: '鼓', unit: '', raw: [0, 0.6, 1.2, 0.05], cells: [0, 0.6, 1, 0.05] },
+    { id: 'perc', zh: '打击乐占比', unit: '%', raw: [0.05, 0.2, 0.31, 0.1], cells: [0.05, 0.2, 0.31, 0.1] },
+    { id: 'piano', zh: '钢琴', cells: [1, 0.5, NaN, 0.25] },
+    { id: 'empty', zh: '空的', cells: [] }
+  ]
+};
+
+test('编曲图：每一格的读数，dB 带正负号、占比写百分数、没有原始值的写深浅', () => {
+  const [loud, drums, perc, piano] = ARR.rows;
+  assert.deepEqual([0, 1, 2, 3].map(j => s2p.arrCellText(loud, j)), ['−12.7 dB', '−5.0 dB', '+2.0 dB', '+0.0 dB']);
+  assert.deepEqual([0, 1, 2, 3].map(j => s2p.arrCellText(perc, j)), ['5%', '20%', '31%', '10%']);
+  assert.deepEqual([0, 1, 2, 3].map(j => s2p.arrCellText(drums, j)), ['0%', '60%', '100%', '5%'], '没有单位：按格子的深浅');
+  assert.deepEqual([0, 1, 2, 3].map(j => s2p.arrCellText(piano, j)), ['100%', '50%', '—', '25%']);
+});
+
+test('编曲图：列是段落（名字、起点、副歌标出来），行是声部，格子深浅夹在 0–1，空行不画', () => {
+  const m = s2p.arrangementModel(ARR);
+  assert.deepEqual(m.cols.map(c => c.label), ['前奏', '主歌 1', '副歌 1', '桥段']);
+  assert.deepEqual(m.cols.map(c => c.time), ['0:00', '0:04', '0:20', '1:06']);
+  assert.deepEqual(m.cols.map(c => c.main), [false, false, true, false]);
+  assert.deepEqual(m.rows.map(r => r.label), ['响度', '鼓', '打击乐占比', '钢琴']);
+  assert.deepEqual(m.rows[1].cells.map(c => c.v), [0, 0.6, 1, 0.05]);
+  assert.equal(m.rows[3].cells[2].v, 0, 'NaN 画成空格');
+  assert.equal(m.rows[0].cells[1].title, '响度 · 主歌 1（0:04 起）· −5.0 dB');
+  for (const r of m.rows) for (const c of r.cells) assert.ok(c.v >= 0 && c.v <= 1);
+  assert.equal(s2p.arrangementModel({ sections: [], rows: ARR.rows }), null);
+  assert.equal(s2p.arrangementModel({ sections: ARR.sections, rows: [] }), null);
+  assert.equal(s2p.arrangementModel({ sections: ARR.sections, rows: [{ id: 'x', zh: 'x', cells: [] }] }), null);
+  assert.equal(s2p.arrangementModel(null), null);
+});
+
+test('编曲图的说明只讲图上有的那几种行', () => {
+  const both = s2p.arrangementCaption(ARR);
+  assert.match(both, /dB/);
+  assert.match(both, /比例/);
+  const dbOnly = s2p.arrangementCaption({ rows: [ARR.rows[0]] });
+  assert.match(dbOnly, /dB/);
+  assert.ok(!/比例/.test(dbOnly));
+  const layersOnly = s2p.arrangementCaption({ rows: [ARR.rows[3]] });
+  assert.ok(!/dB/.test(layersOnly));
+  assert.match(layersOnly, /比例/);
+});
+
+const MEL = {
+  lo: 57, hi: 76,
+  sections: [
+    { label: '前奏', lo: null, hi: null, median: null },
+    { label: '主歌 1', lo: 57, hi: 72, median: 64 },
+    { label: '副歌 1', lo: 60, hi: 76, median: 69 },
+    { label: '桥段', lo: 62, hi: 62, median: 62 }
+  ]
+};
+
+test('音域图：纵轴上下各留两个半音、标出每个 C，竖条从最低音画到最高音，最高的那段标出来', () => {
+  const m = s2p.melodyModel(MEL);
+  assert.equal(m.min, 55);
+  assert.equal(m.max, 78);
+  assert.deepEqual(m.ticks.map(t => t.name), ['C4', 'C5']);
+  assert.equal(m.ticks[0].pos, Math.round(1000 * (60 - 55) / 23) / 10);
+  const [intro, verse, chorus, bridge] = m.cols;
+  assert.equal(intro.lo, null);
+  assert.equal(intro.text, '几乎没有主旋律');
+  assert.equal(verse.text, 'A3–C5，中位 E4');
+  assert.equal(chorus.hiName, 'E5');
+  assert.deepEqual(m.cols.map(c => !!c.peak), [false, false, true, false]);
+  // 每个音占一个半音的高度：只有一个音的桥段也有一截
+  assert.ok(bridge.top - bridge.bottom > 3);
+  assert.ok(verse.bottom < chorus.bottom && verse.top < chorus.top);
+  for (const c of m.cols) if (c.lo != null) {
+    assert.ok(c.bottom >= 0 && c.top <= 100 && c.med >= c.bottom && c.med <= c.top, c.label);
+  }
+});
+
+test('音域图：音域很窄也画够 14 个半音；一段旋律都没有就不画', () => {
+  const m = s2p.melodyModel({ lo: 64, hi: 67, sections: [{ label: '循环', lo: 64, hi: 67, median: 65 }] });
+  assert.ok(m.max - m.min >= 14);
+  assert.ok(m.ticks.length >= 1, '任意 12 个连续半音里都有一个 C');
+  assert.equal(s2p.melodyModel({ lo: null, hi: null, sections: [{ label: '前奏', lo: null, hi: null, median: null }] }), null);
+  assert.equal(s2p.melodyModel({ sections: [] }), null);
+  assert.equal(s2p.melodyModel(null), null);
+  assert.equal(s2p.melodyLabel(null), '');
+  // 中位数缺了也照画，只是不画横线
+  const n = s2p.melodyModel({ lo: 60, hi: 72, sections: [{ label: 'A', lo: 60, hi: 72, median: null }] });
+  assert.equal(n.cols[0].med, null);
+  assert.equal(n.cols[0].text, 'C4–C5');
+});
+
+test('音域图：全曲音域用块里的稳健音域（和正文一致），纵轴照样装下各段的极端音', () => {
+  const m = s2p.melodyModel({ lo: 61, hi: 80, sections: [{ label: '主歌', lo: 60, hi: 77, median: 66 }, { label: '副歌', lo: 61, hi: 85, median: 70 }] });
+  assert.equal(m.lo, 61);
+  assert.equal(m.hi, 80);
+  assert.ok(m.max >= 87 && m.min <= 58);
+  assert.ok(m.cols[1].top <= 100);
+  assert.match(s2p.melodyLabel({ lo: 61, hi: 80, sections: [{ label: '副歌', lo: 61, hi: 85, median: 70 }] }), /^主旋律音域图，全曲 C♯4–A♭5。按段落：副歌 C♯4–C♯6，中位 B♭4$/);
+});
+
+test('音域图的读屏文字：全曲音域，再逐段说', () => {
+  assert.equal(s2p.melodyLabel(MEL), '主旋律音域图，全曲 A3–E5。按段落：前奏 几乎没有主旋律；主歌 1 A3–C5，中位 E4；副歌 1 C4–E5，中位 A4；桥段 只有 D4 一个音');
+});
+
+test('升华版：只把整条命中的新词标出来，拼回去就是原文', () => {
+  const text = 'pop, 92 BPM, big chorus lift, explosive chorus lift, mono low end, wider stereo image';
+  const segs = s2p.markPhrases(text, ['explosive chorus lift', 'wider stereo image', 'not there', '']);
+  assert.equal(segs.map(x => x.text).join(''), text);
+  assert.deepEqual(segs.filter(x => x.mark).map(x => x.text), ['explosive chorus lift', 'wider stereo image']);
+  // 'chorus lift' 只是别的词的一部分，不标
+  assert.deepEqual(s2p.markPhrases(text, ['chorus lift']).filter(x => x.mark), []);
+  // 开头那条也认
+  assert.deepEqual(s2p.markPhrases(text, ['pop']).map(x => x.mark), [true, false]);
+  assert.deepEqual(s2p.markPhrases('a, b', []), [{ text: 'a, b', mark: false }]);
+});
+
+test('进度旁边的说明随进度往后走，不回头', () => {
+  const ps = []; for (let p = 0; p <= 1.0001; p += 0.005) ps.push(p);
+  const seq = ps.map(s2p.stageText);
+  const order = [...new Set(seq)];
+  assert.deepEqual(order, ['测响度、速度和调', '细听：鼓、和弦、低频', '跟拍、切段落', '听主旋律', '认乐器', '听混响和空间', '写描述词']);
+  seq.forEach((t, i) => { if (i) assert.ok(order.indexOf(t) >= order.indexOf(seq[i - 1])); });
+});
+
+test('示例：依据表的每个类别都有中文名；“我听这几层”覆盖每个解读块；编曲图的段落名和鼓型图的读屏文字都在正文里', async () => {
+  const names = s2p.LAYERS.map(l => l[0]);
+  for (const { spec, w, wf } of await runs()) {
+    for (const t of w.tags.concat(wf.tags)) assert.ok(s2p.GROUP_ZH[t.group], `${spec.name}: 类别 ${t.group} 没有中文名`);
+    for (const b of w.blocks) {
+      if (b.id === 'genre' || b.id === 'limits') continue;
+      assert.ok(names.includes(b.title), `${spec.name}: 解读块“${b.title}”不在“我听这几层”里`);
+    }
+    const text = id => { const b = w.blocks.find(x => x.id === id); return b ? [b.lead].concat(b.body).join('\n') : ''; };
+    const arr = w.blocks.find(b => b.id === 'arrangement');
+    if (arr && arr.grid) {
+      const m = s2p.arrangementModel(arr.grid);
+      if (m) for (const c of m.cols) assert.ok(text('arrangement').includes(c.label), `${spec.name}: 编曲图的“${c.label}”不在编曲解读里`);
+    }
+    const dr = w.blocks.find(b => b.id === 'drums');
+    if (dr && dr.grid && dr.summary) {
+      assert.ok(text('drums').includes(dr.summary), `${spec.name}: 鼓型图的读屏文字不在正文里`);
+      assert.ok(s2p.drumLabel(dr.grid, dr.summary).includes(dr.summary));
+    }
+    const mel = w.blocks.find(b => b.id === 'melody');
+    if (mel && mel.range && s2p.melodyModel(mel.range)) assert.match(s2p.melodyLabel(mel.range), /^主旋律音域图，全曲 /);
+  }
+});
+
+test('编曲图：能量与频段一组、声部一组，组内顺序不变；只有一组时不分组', () => {
+  const m = s2p.arrangementModel(ARR);
+  assert.deepEqual(m.groups.map(g => [g.id, g.label, g.rows.map(r => r.label)]), [
+    ['energy', '能量与频段', ['响度', '鼓', '打击乐占比']],
+    ['part', '声部', ['钢琴']]
+  ]);
+  assert.deepEqual(m.rows.map(r => r.group), ['energy', 'energy', 'energy', 'part']);
+  // 声部行排在能量行前面也照样分好，画出来和 rows 的顺序一致
+  const mixed = s2p.arrangementModel({ sections: ARR.sections, rows: [ARR.rows[3], { id: 'melody', zh: '主旋律', unit: '%', raw: [0, 0.5, 0.9, 0.2], cells: [0, 0.5, 0.9, 0.2] }, ARR.rows[0]] });
+  assert.deepEqual(mixed.rows.map(r => r.label), ['响度', '钢琴', '主旋律']);
+  assert.deepEqual(mixed.groups.map(g => g.rows.length), [1, 2]);
+  assert.equal(s2p.arrangementModel({ sections: ARR.sections, rows: ARR.rows.slice(0, 3) }).groups, null, '只有能量行');
+  assert.equal(s2p.arrangementModel({ sections: ARR.sections, rows: [ARR.rows[3]] }).groups, null, '只有声部行');
+});
+
+test('音域图：段落多时只给到顶的段落标音名，相邻两段都到顶只标前一段', () => {
+  const sec = (label, lo, hi) => ({ label, lo, hi, median: lo + 2 });
+  const m = s2p.melodyModel({ lo: 60, hi: 76, sections: [sec('A', 60, 76), sec('B', 61, 76), sec('C', 62, 70), sec('D', 60, 76), sec('E', 60, 76), sec('F', 60, 76)] });
+  assert.deepEqual(m.cols.map(c => !!c.peak), [true, true, false, true, true, true]);
+  assert.deepEqual(m.cols.map(c => !!c.key), [true, false, false, true, false, true]);
+  // 不到顶的从不标
+  for (const c of m.cols) if (c.key) assert.ok(c.peak);
+  // 没有主旋律的段落不算“前一段标了”
+  const n = s2p.melodyModel({ lo: 60, hi: 72, sections: [sec('A', 60, 72), { label: 'B', lo: null, hi: null, median: null }, sec('C', 60, 72)] });
+  assert.deepEqual(n.cols.map(c => !!c.key), [true, false, true]);
+});
+
+test('图表排版按段落数：超过 8 段窄屏竖排，超过 16 段宽屏也竖排', () => {
+  assert.equal(s2p.chartDensity(1), '');
+  assert.equal(s2p.chartDensity(8), '');
+  assert.equal(s2p.chartDensity(9), ' is-dense');
+  assert.equal(s2p.chartDensity(16), ' is-dense');
+  assert.equal(s2p.chartDensity(17), ' is-dense is-crowded');
+});
+
+test('提示词卡片的顺序：Suno 完整版 → 精简版（→ Exclude）→ 升华版 → 完整描述 → Udio → Musicful → 歌词框', () => {
+  const P = { suno: { full: 'x', short: 'y' }, brief: { en: 'b' }, elevate: { en: 'e', changes: [{ en: 'c' }] } };
+  assert.deepEqual(s2p.cardPlan(P).map(c => c.id), ['full', 'short', 'elevate', 'brief', 'udio', 'musicful', 'lyricsRich', 'lyricsBare']);
+  // 精简版旁边没有 Exclude 时占满一行；有 Exclude 时两张并排；歌词框两版并排
+  const wide = plan => Object.fromEntries(plan.map(c => [c.id, c.wide]));
+  assert.deepEqual(wide(s2p.cardPlan(P)), { full: true, short: true, elevate: true, brief: true, udio: true, musicful: true, lyricsRich: false, lyricsBare: false });
+  const inst = s2p.cardPlan({ suno: { full: 'x', short: 'y', exclude: 'vocals' }, brief: { en: 'b' }, elevate: null });
+  assert.deepEqual(inst.map(c => c.id), ['full', 'short', 'exclude', 'brief', 'udio', 'musicful', 'lyricsRich', 'lyricsBare']);
+  assert.deepEqual([wide(inst).short, wide(inst).exclude], [false, false]);
+  // 升华版没有改动、完整描述是空的：这两张不出
+  assert.deepEqual(s2p.cardPlan({ suno: { full: 'x', short: 'y' }, brief: { en: '' }, elevate: { en: 'e', changes: [] } }).map(c => c.id), ['full', 'short', 'udio', 'musicful', 'lyricsRich', 'lyricsBare']);
+});
+
+test('示例：三首 × 五种人声选择，卡片顺序都对；半宽的卡片成对出现，不会单独空出半行', async () => {
+  for (const { spec, res } of await runs()) {
+    for (const vocal of [undefined, 'female', 'male', 'duet', 'instrumental']) {
+      const w = prompt.write(res, { vocal });
+      const plan = s2p.cardPlan(w.prompts), ids = plan.map(c => c.id);
+      assert.deepEqual(ids.slice(0, 2), ['full', 'short'], spec.name);
+      const at = id => ids.indexOf(id);
+      if (w.prompts.elevate) assert.ok(at('elevate') > at('short') && at('elevate') < at('brief'), spec.name);
+      assert.ok(at('brief') > 0 && at('brief') < at('udio') && at('udio') < at('musicful') && at('musicful') < at('lyricsRich'), spec.name);
+      assert.equal(ids.includes('exclude'), vocal === 'instrumental', spec.name + ' ' + vocal);
+      // 半宽的卡片在两张宽卡之间总是偶数张
+      let run = 0;
+      for (const c of plan.concat([{ wide: true }])) { if (c.wide) { assert.equal(run % 2, 0, spec.name + ' ' + vocal + ' ' + ids.join(',')); run = 0; } else run++; }
+    }
+  }
+});
+
+test('页面文案只说量得到的：配器只列四类家族，不提没写进描述的滤波扫频，底部仍写着不上传', () => {
+  const fs = require('node:fs'), path = require('node:path');
+  const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
+  const foot = /<p data-for="s2p"[^>]*>([\s\S]*?)<\/p>/.exec(html)[1];
+  const layers = Object.fromEntries(s2p.LAYERS);
+  for (const fam of ['钢琴', '失真吉他', 'Pad', '合成器主音']) {
+    assert.ok(layers['配器'].includes(fam), '我听这几层：配器缺 ' + fam);
+    assert.ok(foot.includes(fam), '页脚缺 ' + fam);
+  }
+  for (const text of [foot, s2p.LAYERS.map(l => l.join('')).join('')]) {
+    assert.ok(!/扫频/.test(text), '滤波扫频没有写进描述，不该在文案里承诺');
+    assert.ok(!/上升音效/.test(text), '和解读正文同一个叫法：上扬音效');
+  }
+  assert.match(foot, /只在你的浏览器里分析，不会上传/);
+  assert.match(foot, /升华版/);
+  const lede = /<main id="view-s2p"[\s\S]*?<p class="lede">([\s\S]*?)<\/p>/.exec(html)[1];
+  assert.match(lede, /浏览器里/);
 });

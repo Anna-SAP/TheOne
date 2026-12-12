@@ -4,11 +4,17 @@
  * listen.js 量节拍、鼓型、和声、段落；melody.js 听主旋律；timbre.js 听是什么乐器。
  * 这里回答“声音被怎么处理、在时间上怎么安排”：
  *   空间       混响有多长（盲估衰减时间）、有多湿；有没有跟速度同步的回声；不同声部的声场宽度
- *   质感       安静处的底噪（嘶声）、不在节拍格子上的细碎爆点（黑胶噼啪）、高频被截掉的 lo-fi 顶端、磁带式的音高晃动
+ *   质感       安静处的底噪（嘶声）、不在节拍格子上的细碎爆点（黑胶噼啪）、高频被截掉的 lo-fi 顶端
+ *              （磁带式的音高晃动 wobble 还没有可靠的测法，固定报 null）
  *   时间       滤波扫频、段落前的上升音效、段落前的断点 / 急停、开头怎么进、结尾怎么收
  *   每段       各频段 / 持续音 / 打击乐的电平、宽度、明暗、起音密度
  *
  * 只认测量：每一项都给出带数字的中文依据；证据不够就报 null / 空，不猜。
+ *
+ * 混响读数的限度（合成验证过）：稀疏的干声 + 指数噪声混响，RT 0.4 / 1.2 / 2.5 秒读成 0.39 / 1.15–1.19 / 2.38–2.46；
+ * 密集编曲里尾巴只露出 8–10 dB 就被下一个音盖住，读到的是前段衰减，会读短（2.5 秒的混响读成 0.7–0.8 秒），
+ * 这时 lowerBound = true。乐器自己的收尾也会读成 0.5 秒左右的“房间”，所以非干声的类型要立体声旁证
+ * （尾巴的侧声道占比比原声高 5 个百分点以上）；单声道只在尾巴露得够长时才下结论。
  * 只做测量，不依赖 DOM，浏览器和 Node 都能跑，不联网。
  */
 (function (root) {
@@ -322,7 +328,9 @@
     var sideShare = sS + sM > 0 ? sS / (sS + sM) : 0, stereoOK = F.stereo && sideShare >= 0.01;
     var dTails = tails.filter(function (s) { return typeof s.decor === 'number'; });
     var decor = stereoOK && dTails.length >= 10 ? median(dTails.map(function (s) { return s.decor; })) : null;
-    var dryOK = !stereoOK || decor === null || decor < REV_DECOR_DRY, wetOK = !stereoOK || (decor !== null && decor >= REV_DECOR_WET);
+    // 没有立体声旁证时（单声道），只在尾巴露得够长（中位 12 dB 以上）时才认有混响：密集编曲里 8 dB 左右的短尾巴可能只是乐器自己的收尾
+    var dryOK = !stereoOK || decor === null || decor < REV_DECOR_DRY;
+    var wetOK = stereoOK ? decor !== null && decor >= REV_DECOR_WET : lateMed >= 12;
     var classOK = reliable && (cls.id === 'dry' ? dryOK : wetOK);
     var out = {
       rt: r2(rt), class: classOK ? cls.id : null,
@@ -344,7 +352,8 @@
     } else if (reliable) {
       out.why = '衰减时间读数稳定（约 ' + rt.toFixed(2) + ' 秒），但' + (cls.id === 'dry'
         ? '尾巴左右明显不一致（侧声道占比高出 ' + Math.round(decor * 100) + ' 个百分点），像是有一层很短的立体声空间，不算干声'
-        : '尾巴左右几乎一致' + (decor !== null ? '（侧声道占比只高 ' + Math.round(decor * 100) + ' 个百分点）' : '') + '，这段衰减更像乐器自己的余音或被下一个音盖住，不下混响类型的结论');
+        : (stereoOK ? '尾巴左右几乎一致' + (decor !== null ? '（侧声道占比只高 ' + Math.round(decor * 100) + ' 个百分点）' : '') + '，这段衰减更像乐器自己的余音或被下一个音盖住'
+          : '单声道没有左右可作旁证，尾巴平均只露出 ' + Math.round(lateMed) + ' dB，分不清是混响还是乐器自己的收尾') + '，不下混响类型的结论');
     } else {
       out.why = '衰减时间读数不稳（众数 ' + rt.toFixed(2) + ' 秒，只有 ' + Math.round(all.share * 100) + '% 落在它附近' + (halfTxt ? '，' + halfTxt : '') + '），不下混响类型的结论';
     }
@@ -738,16 +747,20 @@
    * 一下一下的镲不怎么抬）逐拍稳步抬升 ≥ 6 dB，直线拟合 R² ≥ 0.7，没有哪一拍占掉一半
    */
   var RISER_TILT = 6;   // 高频比 2 kHz 以下多抬 6 dB 以上
-  function risersOf(F, sections, beats, meter, airMed, isLp) {
+  var RISER_FLOOR = 25; // 高频底子低于全曲中位 25 dB 的一律按 −25 dB 算：近乎数字静音的底子随便动一下就是几十 dB，不能当“抬升”
+  var RISER_BODY = 4;   // 2 kHz 以下最多跟着抬 4 dB：上升音效是叠在一层稳定的底子上的效果声，整体一起变响的是渐强 / 推子
+  function risersOf(F, sections, beats, meter, airMed, isLp, fades) {
     var out = [];
     if (!beats || beats.length < 8) return out;
-    var airDb = new Float32Array(F.n);
+    var airDb = new Float32Array(F.n), floorMin = airMed - RISER_FLOOR;
     for (var t = 0; t < F.n; t++) airDb[t] = db(F.air[t]);
     function beatFloor(k) {
       var a = frameAt(F, beats[k]), b = frameAt(F, beats[k + 1]), v = [];
       for (var q = a; q < b; q++) v.push(airDb[q]);
-      return v.length ? percentile(v, 0.2) : NaN;
+      return v.length ? Math.max(floorMin, percentile(v, 0.2)) : NaN;
     }
+    // 窗口和开头淡入、结尾淡出重叠：整首在被推子推着走，高频底子跟着变，不是上升音效
+    function inFade(ta, tb) { return (fades || []).some(function (f) { return Math.min(f[1], tb) - Math.max(f[0], ta) > 0; }); }
     function beatBody(k) { var a = frameAt(F, beats[k]), b = frameAt(F, beats[k + 1]); return b > a ? db(meanOf(F.below, a, b)) : NaN; }
     for (var i = 1; i < sections.length; i++) {
       var st = sections[i].start, kb = -1;
@@ -764,14 +777,20 @@
           for (var q = k0; q < kEnd; q++) { var v = beatFloor(q); if (!(v === v)) return; xs.push(q - k0); ys.push(v); }
           var f = linfit(xs, ys), rise = f.k * (len - 1);
           if (rise < 6 || f.r2 < 0.7) return;
-          var maxStep = 0;
-          for (var j = 1; j < ys.length; j++) maxStep = Math.max(maxStep, ys[j] - ys[j - 1]);
-          if (maxStep > 0.5 * rise || ys[ys.length - 1] < airMed - 10) return;
+          // 一拍一拍地往上走：六成以上的拍比前一拍高 0.5 dB 以上，中途没有比已到过的最高点回落 3 dB 的坑。
+          // Pad 换和弦时高频泛音一小节一跳（台阶），镲片、乐器零星进来忽高忽低，都过不了
+          var maxStep = 0, ups = 0, dip = false, top = -1e9;
+          for (var j = 0; j < ys.length; j++) {
+            if (j) { maxStep = Math.max(maxStep, ys[j] - ys[j - 1]); if (ys[j] - ys[j - 1] >= 0.5) ups++; }
+            if (ys[j] < top - 3) dip = true;
+            top = Math.max(top, ys[j]);
+          }
+          if (maxStep > 0.5 * rise || ys[ys.length - 1] < airMed - 10 || dip || ups < 0.6 * (ys.length - 1)) return;
           // 上升音效是高频单独往上走；整个乐队一起渐强（管弦乐的渐强）2 kHz 以下也跟着抬，不算
           var bx = [], by = [];
           for (var q2 = k0; q2 < kEnd; q2++) { var w = beatBody(q2); if (w === w) { bx.push(q2 - k0); by.push(w); } }
           var bodyRise = bx.length >= 3 ? linfit(bx, by).k * (len - 1) : 0;
-          if (rise - bodyRise < RISER_TILT) return;
+          if (rise - bodyRise < RISER_TILT || bodyRise > RISER_BODY || inFade(beats[k0], beats[kEnd])) return;
           // 拟合最好的那个窗（差不多好时取长的）：前面平着的小节不算进上升音效
           if (!best || f.r2 > best.r2 + 0.05 || (f.r2 > best.r2 - 0.05 && len > best.len)) best = { len: len, t0: beats[k0], t1: beats[kEnd], rise: rise, r2: f.r2, bodyRise: bodyRise };
         });
@@ -858,7 +877,7 @@
       for (var q3 = s; q3 <= e; q3++) if (L1[q3] <= top - LOW_A && L1[q3] >= top - LOW_B) { lowFr++; if (onSet[q3]) lowOn++; }
       var lowRate = lowFr >= F.fps ? lowOn / (lowFr / F.fps) : 0;
       if (res <= 2.5 && steady && active >= 0.5 && lowRate >= 1.5) {
-        return { kind: 'fade', sec: r1(fadeLen), level: null, why: '最后 ' + fadeLen.toFixed(1) + ' 秒电平平滑地一路往下掉了 ' + Math.round(top - Ls[e]) + ' dB（和推子曲线只差 ' + res.toFixed(1) + ' dB），推到比原来低 10–28 dB 时每秒还有 ' + lowRate.toFixed(1) + ' 个新起音：音乐没停，是被推小的淡出' };
+        return { kind: 'fade', sec: r1(fadeLen), level: null, _span: [tS, tE], why: '最后 ' + fadeLen.toFixed(1) + ' 秒电平平滑地一路往下掉了 ' + Math.round(top - Ls[e]) + ' dB（和推子曲线只差 ' + res.toFixed(1) + ' dB），推到比原来低 10–28 dB 时每秒还有 ' + lowRate.toFixed(1) + ' 个新起音：音乐没停，是被推小的淡出' };
       }
     }
     if (lastDb >= -8 && duration - tE < 0.5) {
@@ -873,7 +892,8 @@
     for (var u = lastOn; u < Math.min(n, lastOn + Math.round(0.2 * F.fps)); u++) pk = Math.max(pk, Ls[u]);
     var lvl = r1(pk - body), soft = pk < body - 12 ? '（最后一下本身就轻，比正常低 ' + Math.round(body - pk) + ' dB）' : '';
     if (decay >= 1.5) {
-      return { kind: 'ringout', sec: r1(decay), level: lvl, why: '最后一下在 ' + tL.toFixed(1) + ' 秒' + soft + '，之后不再有新的起音，余音自然衰减了 ' + decay.toFixed(1) + ' 秒' };
+      return { kind: 'ringout', sec: r1(decay), level: lvl, why: '最后一下在 ' + tL.toFixed(1) + ' 秒' + soft + '，之后不再有新的起音，余音衰减了 ' + decay.toFixed(1) + ' 秒'
+        + (decay > 6 ? '（这么长的尾巴可能是延音、长混响，也可能是对最后一个长音做了淡出，分不清）' : '') };
     }
     return { kind: 'cold', sec: r1(decay), level: lvl, why: '最后一下' + soft + '之后 ' + decay.toFixed(1) + ' 秒内就没声了：干脆收住' };
   }
@@ -886,29 +906,37 @@
    *   cold     不是前奏，一开口就是正常电平
    *   full     有前奏，但编配已经是满的
    */
+  var FADE_DEFICIT = 15, FADE_RISE = 12;
   function introOf(F, Ls, body, onsets, sections, per, cuts, bars) {
     var n = F.n;
     var headFloor = percentile(Array.prototype.slice.call(Ls, 0, Math.min(n, Math.round(2 * F.fps))), 0.1);
     var thr = Math.max(body - 45, headFloor + 6), s = 0;
     while (s < n - 1 && Ls[s] < thr) s++;
     var tS = timeAt(F, s);
-    // 淡入
-    var blk = blockLevels(F, 0.5).filter(function (b) { return b.t0 >= tS - 0.25; });
-    var k30 = -1, k4 = -1;
-    for (var k = 0; k < blk.length; k++) {
-      if (k30 < 0 && blk[k].v >= body - 30) k30 = k;
-      if (blk[k].v >= body - 4) { k4 = k; break; }
-    }
-    if (k30 >= 0 && k4 > k30) {
-      var riseSec = blk[k4].t0 - blk[k30].t0, maxStep = 0, dips = 0, mx = -1e9;
-      for (var q = k30 + 1; q <= k4; q++) {
-        maxStep = Math.max(maxStep, blk[q].v - blk[q - 1].v);
+    // 淡入从哪儿量起：开头 2 秒的底子（底噪）比正常低 30 dB 以上时跳过它；底子本身就是淡入的前一截（从 −20 dB 推起）时不跳
+    var sF = 0, thrF = Math.max(body - 45, Math.min(headFloor + 6, body - 30));
+    while (sF < n - 1 && Ls[sF] < thrF) sF++;
+    var tF = timeAt(F, sF);
+    // 淡入：从第一块听得见的电平（比正常低 FADE_DEFICIT dB 以上）一路抬到正常（差 4 dB 以内），
+    // 抬了 FADE_RISE dB 以上、用时 ≥ 2.5 秒；形状要贴得上一条推子曲线（dB 上的直线或振幅上的直线，R² ≥ 0.8），
+    // 没有哪一块独占三成五以上的抬升、没有回落 3 dB 的坑、期间一直有起音。
+    // 先安静地平着走、再一步跳到乐队全进（4 小节 Pad 再全编、原声吉他前奏）贴不上推子曲线，也会有一大步：不算淡入
+    var blk = blockLevels(F, 0.5).filter(function (b) { return b.t0 >= tF - 0.25; });
+    var k4 = -1;
+    for (var k = 0; k < blk.length; k++) if (blk[k].v >= body - 4) { k4 = k; break; }
+    if (k4 >= 3) {
+      var deficit = body - blk[0].v, riseDb = blk[k4].v - blk[0].v, riseSec = blk[k4].t0 - blk[0].t0, maxStep = 0, dips = 0, mx = -1e9;
+      var xs = [], ysDb = [], ysAmp = [];
+      for (var q = 0; q <= k4; q++) {
+        if (q > 0) maxStep = Math.max(maxStep, blk[q].v - blk[q - 1].v);
         if (blk[q].v < mx - 3) dips++;
         mx = Math.max(mx, blk[q].v);
+        xs.push(blk[q].t0); ysDb.push(blk[q].v); ysAmp.push(Math.pow(10, (blk[q].v - body) / 20));
       }
-      var act = countIn(onsets, F, blk[k30].t0, blk[k4].t0) / Math.max(0.5, riseSec);
-      if (riseSec >= 2.5 && maxStep <= 9 && dips === 0 && act >= 0.5) {
-        return { kind: 'fadein', why: '开头 ' + riseSec.toFixed(1) + ' 秒里电平从比正常低 30 dB 一路抬到正常，每 0.5 秒最多抬 ' + maxStep.toFixed(1) + ' dB，期间一直有起音：淡入' };
+      var fitR2 = Math.max(linfit(xs, ysDb).r2, linfit(xs, ysAmp).r2);
+      var act = countIn(onsets, F, blk[0].t0, blk[k4].t0) / Math.max(0.5, riseSec);
+      if (deficit >= FADE_DEFICIT && riseDb >= FADE_RISE && riseSec >= 2.5 && fitR2 >= 0.8 && maxStep <= Math.min(9, 0.35 * riseDb) && dips === 0 && act >= 0.5) {
+        return { kind: 'fadein', _span: [blk[0].t0, blk[k4].t0], why: '开头 ' + riseSec.toFixed(1) + ' 秒里电平从比正常低 ' + Math.round(deficit) + ' dB 一路抬到正常（共抬 ' + Math.round(riseDb) + ' dB，和推子曲线的贴合度 R² ' + fitR2.toFixed(2) + '），每 0.5 秒最多抬 ' + maxStep.toFixed(1) + ' dB，期间一直有起音：淡入' };
       }
     }
     if (!sections.length) return { kind: 'full', why: '' };
@@ -1073,10 +1101,12 @@
       var sw = sweeps.some(function (x) { return x.dir === 'open' && Math.min(x.t1, tb) - Math.max(x.t0, ta) > 0.5 * (tb - ta); });
       return sw || (n0 > 0 && lp >= 0.5 * n0);
     };
-    var risers = bpm ? risersOf(F, sections, ctx.beats, meter, airAll.length ? median(airAll) : -100, isLp) : [];
-    var gaps = gapsOf(F, Ls, sections, bp, barLen);
     var ending = endingOf(F, Lm, body, onsets, duration);
     var intro = introOf(F, Lm, body, onsets, sections, per, cuts, bars);
+    var fades = [ending._span, intro._span].filter(Boolean);
+    delete ending._span; delete intro._span;
+    var risers = bpm ? risersOf(F, sections, ctx.beats, meter, airAll.length ? median(airAll) : -100, isLp, fades) : [];
+    var gaps = gapsOf(F, Ls, sections, bp, barLen);
     var width = widthOf(F, A, Lv, body);
     var echo = echoOf(F, onsets, body, bpm);
 
