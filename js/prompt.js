@@ -319,6 +319,18 @@
   function steadySec(s) { return (s.chordRepeats || 0) >= 2 && (s.chordCover || 0) >= 0.5; }
   /** 这一段有鼓（和 listen 的分段同一个门槛） */
   function drumOn(s) { return s.drums >= 0.35; }
+  /**
+   * 鼓组真正从哪一段进来（和“主歌不带鼓”“鼓从第一段副歌才进来”、歌词框、编曲块同一个 drumOn 门槛）。
+   * 制作人描述只按这个写“鼓几小节后进来”，不再默认“前奏一过鼓就进”：抒情歌常常两段主歌都不带鼓。
+   * 返回 { index, en, zh, bars（之前一共几小节） }；没有鼓组、或者哪一段都没到门槛时是 null
+   */
+  function drumEntry(F) {
+    if (!F.drums) return null;
+    for (var i = 0, bars = 0; i < F.secs.length; bars += F.secs[i].bars || 0, i++) {
+      if (drumOn(F.secs[i])) return { index: i, en: roleEn(F.secs[i].role, F.primary), zh: rz(F, F.secs[i].role), bars: bars };
+    }
+    return null;
+  }
   function bandsOf(s) { return s.bands || { lo: 0, md: 0, hi: 0 }; }
   /** 段落的中文叫法：同一个名字出现不止一次就编号（副歌 2；interlude 和 other 都叫“间奏”，一起编号） */
   function secLabels(secs, primary) {
@@ -901,11 +913,20 @@
   // ---------- 标签 ----------
 
   function moodTags(F, primary) {
-    var energy = (F.drums ? 1 : 0) + ramp(F.lufs, -16, -8) + ramp(F.bpm || 80, 80, 128) + ramp(F.onsetRate, 1.5, 4);
-    var E = energy >= 2.6 ? 'high' : energy >= 1.5 ? 'mid' : 'low';
+    // 能量（唤醒度）的四条线索里，速度和单位时间的音符事件是音乐本身动得快不快，最直接决定听感上的激动程度；
+    // 整首的响度是母带的取向、有没有鼓是编制，它们能把一首在动的歌推高一档。
+    // 但慢歌（≤ 80 BPM，速度这一项本来就是 0）起音又稀（两项加起来不到 0.5，约每秒 2.75 个以下）时，
+    // 光靠母带压到 −8 LUFS、副歌进了鼓，不能把它说成“中等能量”：现代抒情歌的母带一样响，鼓也照样在副歌里进来，
+    // 不加这一条，同一首慢歌换一版更响的母带，情绪就从“温柔”变成“昂扬”
+    var motion = ramp(F.bpm || 80, 80, 128) + ramp(F.onsetRate, 1.5, 4);
+    var energy = (F.drums ? 1 : 0) + ramp(F.lufs, -16, -8) + motion;
+    var slowSparse = F.bpm > 0 && F.bpm <= 80 && motion < 0.5;
+    var E = slowSparse ? 'low' : energy >= 2.6 ? 'high' : energy >= 1.5 ? 'mid' : 'low';
     var minor = F.mode === 'minor';
     var modeWhy = (minor ? '小调' : '大调') + '（' + keyZh(F.d.key) + '）';
-    var eWhy = (F.drums ? '有完整鼓组，' : '没有成型的鼓，') + lufsStr(F.lufs) + ' LUFS、' + (F.bpm ? n0(F.bpm) + ' BPM、' : '') + '每秒 ' + n1(F.onsetRate) + ' 个起音';
+    var eWhy = slowSparse
+      ? n0(F.bpm) + ' BPM 的慢歌，每秒 ' + n1(F.onsetRate) + ' 个起音' + (F.drums ? '；鼓组和 ' + lufsStr(F.lufs) + ' LUFS 的母带让声音更满，不让它更快' : '')
+      : (F.drums ? '有完整鼓组，' : '没有成型的鼓，') + lufsStr(F.lufs) + ' LUFS、' + (F.bpm ? n0(F.bpm) + ' BPM、' : '') + '每秒 ' + n1(F.onsetRate) + ' 个起音';
     var quiet = lufsStr(F.lufs) + ' LUFS、每秒 ' + n1(F.onsetRate) + ' 个起音';
     // “留白多”只给起音真的稀的歌：每秒 2 个起音以上的密集音型谈不上留白
     var sparse = F.onsetRate < 2 ? quiet + '，留白多' : quiet + '，能量收着';
@@ -3515,6 +3536,7 @@
     var prompts = buildPrompts(F, G, items, struct, opts);
     var style = prompts._style;
     delete prompts._style;
+    F.drumEntry = drumEntry(F);
     prompts.producer = producer.describe(F, style, grooveSentence(F, primary));
     prompts.producer.zh = zhSpace(prompts.producer.zh);
     prompts.brief = buildBrief(F, G, struct, style, res, opts, vocal);

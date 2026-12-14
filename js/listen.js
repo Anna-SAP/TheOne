@@ -723,10 +723,16 @@
   }
 
   function drumGrid(bars, beats, meter, A, sw) {
-    var steps = meter * 4, raw = { kick: [], snare: [], hat: [] };
+    var steps = meter * 4, raw = { kick: [], snare: [], hat: [] }, floor = { kick: [], snare: [], hat: [] };
     bars.forEach(function (bar) {
-      var ts = gridTimes(beats, bar.i0, meter, sw);
-      ['kick', 'snare', 'hat'].forEach(function (k) { raw[k].push(ts.map(function (t) { return maxNear(A[k], A, t, 2); })); });
+      var ts = gridTimes(beats, bar.i0, meter, sw), next = beats[bar.i0 + meter];
+      // 两个十六分格正中间（什么都不该打的地方）用同样的读法读一遍：这是这一路在这一小节的底噪。
+      // 真实混音里人声齿音、镲片余响、混响会把起音包络整体垫高，格子上的读数要比它高出来才算真打了
+      var mids = ts.map(function (t, j) { return (t + (j + 1 < ts.length ? ts[j + 1] : next)) / 2; });
+      ['kick', 'snare', 'hat'].forEach(function (k) {
+        raw[k].push(ts.map(function (t) { return maxNear(A[k], A, t, 2); }));
+        floor[k].push(mean(mids.map(function (t) { return maxNear(A[k], A, t, 2); })));
+      });
     });
     // 每一路按它自己的 95 分位归一，让三路可以放在一张图上比
     var scale = {};
@@ -735,11 +741,12 @@
       raw[k].forEach(function (row) { row.forEach(function (v) { all.push(v); }); });
       scale[k] = percentile(all, 0.95) || 1;
       raw[k] = raw[k].map(function (row) { return row.map(function (v) { return Math.min(1.5, v / scale[k]); }); });
+      floor[k] = floor[k].map(function (v) { return Math.min(1.5, v / scale[k]); });
     });
     // 小节的鼓量：三路的平均，再和全曲比
     var act = bars.map(function (_, i) { return (mean(raw.kick[i]) + mean(raw.snare[i]) + mean(raw.hat[i])) / 3; });
     var ref = percentile(act, 0.8) || 1;
-    return { steps: steps, rows: raw, scale: scale, activity: act.map(function (a) { return a / ref; }) };
+    return { steps: steps, rows: raw, floor: floor, scale: scale, activity: act.map(function (a) { return a / ref; }) };
   }
 
   // 密集的反拍贝斯会填满低频起音格，短促的底鼓鼓头也会漏到军鼓格。
@@ -870,6 +877,8 @@
         avg[k].push(barIdx.length ? sum / barIdx.length : 0);
       }
     });
+    // 踩镲那一路在这些小节里的底噪（drumGrid 量的格间读数；手搭的 G 没有就当 0）
+    if (G.floor && G.floor.hat && barIdx.length) avg.hatFloor = mean(barIdx.map(function (i) { return G.floor.hat[i] || 0; }));
     return describePattern(avg, steps);
   }
 
@@ -886,11 +895,20 @@
     var kickQ = mean(kq), kickMinQ = Math.min.apply(null, kq), kickOff = at(k, offs);
     // 拍头的底鼓要匀：和中位数比，不和最响的一拍比（贝斯每小节换音时，第 1 拍的低频起音会叠到底鼓上）
     var fourOnFloor = beatsN === 4 && kickMinQ >= 0.45 && kickMinQ >= 0.55 * percentile(kq, 0.5) && kickQ >= 1.8 * kickOff;
+    // 军鼓频段里有多少是底鼓漏进来的：底鼓的击头、以及和它同时落在强拍上的钢琴和弦、人声字头都会抬高 1–5 kHz 的起音，
+    // 真实混音里第 1 拍的“军鼓”读数常常有 2、4 拍真军鼓的七八成（合成鼓里几乎是 0）。
+    // 漏进来多少，从底鼓自己打着的格子估：这些格子里军鼓频段 / 底鼓频段的最小比值，就是“只有底鼓”时的读数上限（没有底鼓格就不扣）。
+    // snareOnly(i)：扣掉这一份以后剩下的，才是这个位置上军鼓（或拍手）自己的读数
+    var leak = null;
+    for (var kq0 = 0; kq0 < steps; kq0++) if (k[kq0] >= 0.5) leak = Math.min(leak === null ? 1 : leak, s[kq0] / k[kq0]);
+    leak = leak === null ? 0 : leak;
+    var snareOnly = function (i) { return Math.max(0, s[i] - leak * k[i]); };
     var backbeat = false, halfTime = false, sBack = 0, sDown = 0;
     if (beatsN === 4) {
       sBack = at(s, [4, 12]); sDown = at(s, [0, 8]);
       backbeat = sBack >= 0.4 && sBack >= 1.3 * sDown && sBack >= 1.3 * at(s, offs.filter(function (i) { return i !== 4 && i !== 12; }));
-      halfTime = !backbeat && s[8] >= 0.45 && s[8] >= 1.4 * sBack && s[8] >= 1.4 * s[0];
+      // 半速 = 军鼓落在第 3 拍、第 1 拍是底鼓：第 3 拍和第 1 拍比的是扣掉底鼓那一份之后的军鼓
+      halfTime = !backbeat && s[8] >= 0.45 && s[8] >= 1.4 * sBack && snareOnly(8) >= 1.4 * snareOnly(0) && snareOnly(8) >= 0.25;
     }
     // 军鼓的噪声会漏进踩镲的频段：算踩镲的细分时，避开军鼓打着的那几个位置
     var snareAt = {};
@@ -902,7 +920,11 @@
     var h8on = at(h, clean(quarters)), h8off = at(h, clean(eighthsOff)), h8 = (h8on + h8off) / 2;
     var h16 = at(h, quiet16.length >= sixteenths.length / 2 ? quiet16 : clean(sixteenths));
     var hatLevel = Math.max(h8on, h8off, h16);
-    var hatDiv = hatLevel < 0.25 ? 0 : h16 >= 0.6 * h8 ? 16 : h8off >= 0.45 * hatLevel ? 8 : 4;
+    // 细分按“比格间底噪高出多少”来比：底噪（p.hatFloor，drumGrid 在两个十六分格正中间量的）本身不是一下踩镲。
+    // 混了人声、镲片余响和混响的整首歌，没打的十六分格也有踩镲那一路 95 分位的两三成，
+    // 直接拿原始读数比，底噪会被当成“铺满的十六分踩镲”（合成鼓没有底噪，hatFloor 为 0 时和直接比完全一样）
+    var fl = p.hatFloor || 0, up = function (x) { return Math.max(0, x - fl); };
+    var hatDiv = hatLevel < 0.25 || up(hatLevel) < 0.1 ? 0 : up(h16) > 0 && up(h16) >= 0.6 * up(h8) ? 16 : up(h8off) >= 0.45 * up(hatLevel) ? 8 : 4;
     var offbeatHats = hatLevel >= 0.25 && h8off >= 1.5 * h8on && h8off >= 1.3 * h16;
     // dembow（3+3+2）：每拍一个底鼓，军鼓 / 打击乐落在 1 拍的 a、2 拍的 &、3 拍的 a、4 拍的 &。
     // 四踩的底鼓分不出哪一拍是 1，小节线可能整体差一拍，所以错一拍的 {2, 7, 10, 15} 也算
@@ -919,8 +941,11 @@
     // 主要的底鼓位置（给文字描述用）
     var kickHits = [];
     for (var j = 0; j < steps; j++) if (k[j] >= 0.5 && k[j] >= (k[j - 1] || 0) && k[j] >= (k[j + 1] || 0)) kickHits.push(j);
-    var snareHits = [];
-    for (var j2 = 0; j2 < steps; j2++) if (s[j2] >= 0.5 && s[j2] >= (s[j2 - 1] || 0) && s[j2] >= (s[j2 + 1] || 0)) snareHits.push(j2);
+    // 军鼓的位置：读数过半，扣掉底鼓那一份以后还剩一截（和判半速同一个门槛 0.25），并且扣完以后是局部峰：
+    // 底鼓打着的强拍不能顺带记成“军鼓也在这里”；四踩上叠的拍手照样算；
+    // 紧挨在军鼓前一格的底鼓（比如 1 拍的 a 接 2 拍）击头很响时，原始读数会比军鼓自己还高，比局部峰也要比扣完的
+    var snareHits = [], so = function (i) { return i >= 0 && i < steps ? snareOnly(i) : 0; };
+    for (var j2 = 0; j2 < steps; j2++) if (s[j2] >= 0.5 && so(j2) >= 0.25 && so(j2) >= so(j2 - 1) && so(j2) >= so(j2 + 1)) snareHits.push(j2);
     return {
       grid: { kick: k.map(r2), snare: s.map(r2), hat: h.map(r2) },
       fourOnFloor: fourOnFloor, backbeat: backbeat, halfTime: halfTime, dembow: dembow,
@@ -1684,7 +1709,10 @@
       if (beats[0] - 2 * p0 > -0.05) beats.unshift(beats[0] - 2 * p0);
     }
     // 半速律动：军鼓每小节只在第 3 拍打一下、踩镲不比八分音符密，在 115 BPM 以上时，
-    // 按习惯记成一半的速度（lo-fi、R&B、慢歌都这么记：72 BPM 的 2、4 拍军鼓，而不是 144 BPM 的半速）
+    // 按习惯记成一半的速度（lo-fi、R&B、慢歌都这么记：72 BPM 的 2、4 拍军鼓，而不是 144 BPM 的半速）。
+    // 拍子按底鼓和军鼓的一来一回数：军鼓隔一拍一下（2、4 拍）的那一层才是人跟着点头的拍子。
+    // 唯一不改的是网格上真有一串十六分踩镲（trap 的滚镲，每秒九、十下）：那一层快拍子是听得见的，按习惯记快速度、标半速律动。
+    // 没有踩镲、或者踩镲只有四分 / 八分，都不妨碍按军鼓数
     var gridBpm = bpm, halved = false;
     // 换过速度的那一段要赶在判半速之前排除：它套在错的网格上读出来的鼓型（满格的底鼓）不能拿来判半速
     function offGridBar(t0, t1) { return !!change && t0 >= change.t0 && t1 <= change.t1; }
@@ -1698,7 +1726,7 @@
         // 这里不看 hasKit：判半速只要求军鼓位置的规律（第 3 拍一下、踩镲不密），
         // 高频被切掉的鼓过不了 hasKit，却照样该记成半速（lo-fi 低通后 144 → 72）
         var p0 = act0.length >= 8 ? patternOf(G0, act0) : null;
-        if (p0 && p0.halfTime && (p0.hatDiv === 4 || p0.hatDiv === 8) && bpm / 2 >= 55) {
+        if (p0 && p0.halfTime && p0.hatDiv !== 16 && bpm / 2 >= 55) {
           beats = beats.filter(function (_, i) { return mod(i - pre.phase, 2) === 0; });
           bpm = bpm / 2; halved = true;
         }
