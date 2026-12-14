@@ -592,6 +592,61 @@ test('高频被切掉的鼓（4 kHz 四阶低通，踩镲几乎听不见）：2�
   sameSet(h.pattern.kickHits, [0, 3, 5, 8, 11, 13]);
 });
 
+/**
+ * 像真实混音的一首歌：鼓之外还有落在拍上的钢琴和弦（强拍的击头漏进军鼓频段）、军鼓的混响尾巴，
+ * 以及随机时刻的人声齿音（高通噪声）。后两样把踩镲那一路整体垫起一层底噪。合成鼓单独放时这些都没有
+ */
+function realMix(bpm, pat, opt = {}) {
+  const sec = 60, m = mix(sec, 11 + bpm), b = 60 / bpm, P = ['C', 'Am', 'F', 'G'];
+  m.drums(bpm, 0, sec, pat, { click: opt.click });
+  if (opt.tail) for (let bar = 0; bar < sec; bar += 4 * b) for (const s of pat.snare || []) {
+    const i0 = Math.round((bar + s * b / 4) * SR);
+    for (let i = 0, p = 0; i < 1.2 * SR && i0 + i < m.x.length; i++) { const n = 2 * m.r() - 1; m.x[i0 + i] += 0.03 * Math.exp(-i / (0.4 * SR)) * (n - p); p = n; }
+  }
+  for (let t = 0, i = 0; t < sec - 1e-6; t += 4 * b, i++) {
+    const c = TRIADS[P[i % 4]];
+    for (const q of opt.piano || [0, 1, 2, 3]) c.forEach(n => m.note(t + q * b, 1.5 * b, n, 0.05, 'piano'));
+    m.note(t, 4 * b, c[0] - 24, 0.1, 'pad');
+  }
+  for (let t = 0; t < sec; t += 0.2 + 0.6 * m.r()) {
+    const i0 = Math.round(t * SR);
+    for (let i = 0, p = 0; i < 0.08 * SR && i0 + i < m.x.length; i++) { const n = 2 * m.r() - 1; m.x[i0 + i] += 0.06 * Math.min(1, i / (0.01 * SR)) * Math.exp(-i / (0.04 * SR)) * (n - p); p = n; }
+  }
+  return m;
+}
+
+test('真实混音里的慢歌：底鼓击头和强拍和弦漏进军鼓频段、人声齿音垫起踩镲底噪，2、4 拍军鼓的 72 / 68 BPM 仍按慢速数', async () => {
+  // 以前：第 1 拍的“军鼓”读数被底鼓和钢琴击头抬到第 3 拍真军鼓的八成，过不了“第 3 拍比第 1 拍响 1.4 倍”；
+  // 底噪又让没打的十六分格读成“铺满十六分”，把半速一票否决。结果整首按 144 / 136 BPM 数，鼓型成了“第 3 拍的半速军鼓”
+  for (const [bpm, pat, opt] of [
+    [72, { kick: [0, 8, 10], snare: [4, 12], hat: [0, 2, 4, 6, 8, 10, 12, 14] }, { tail: true }],
+    [68, { kick: [0, 3, 10], snare: [4, 12], hat: [...Array(16).keys()] }, { click: 1.2, piano: [0, 2], tail: true }]
+  ]) {
+    const { d } = await listenTo(realMix(bpm, pat, opt));
+    assert.ok(Math.abs(d.tempo.bpm - bpm) < 0.5, `${bpm}: 速度 ${d.tempo.bpm}`);
+    assert.equal(d.tempo.halved, true, `${bpm}: 网格 ${d.tempo.gridBpm} 应当按半速记`);
+    assert.ok(d.pattern && d.pattern.backbeat, `${bpm}: 军鼓在 2、4 拍`);
+    assert.ok(!d.pattern.fourOnFloor, `${bpm}: 不是四踩`);
+    // 底鼓打着的强拍不算军鼓；68 那首的底鼓紧挨在第 2 拍前一格（1 拍的 a），击头又响，也不能把第 2 拍的军鼓挤掉
+    assert.ok(!d.pattern.snareHits.includes(0) && !d.pattern.snareHits.includes(8), `${bpm}: 军鼓 ${d.pattern.snareHits}`);
+    sameSet(d.pattern.snareHits, [4, 12]);
+  }
+});
+
+test('同样的真实混音配器，快歌不会被减半：120 BPM 的 2、4 拍军鼓、128 BPM 的四踩加拍手都按原速数', async () => {
+  for (const [bpm, pat] of [
+    [120, { kick: [0, 8, 10], snare: [4, 12], hat: [0, 2, 4, 6, 8, 10, 12, 14] }],
+    [128, { kick: [0, 4, 8, 12], snare: [4, 12], ohat: [2, 6, 10, 14] }]
+  ]) {
+    const { d } = await listenTo(realMix(bpm, pat, { piano: [0, 2] }));
+    assert.ok(Math.abs(d.tempo.bpm - bpm) < 0.5, `${bpm}: 速度 ${d.tempo.bpm}`);
+    assert.equal(d.tempo.halved, false, String(bpm));
+    assert.ok(d.pattern && d.pattern.backbeat, `${bpm}: 军鼓在 2、4 拍`);
+    assert.equal(d.pattern.fourOnFloor, bpm === 128, String(bpm));
+    sameSet(d.pattern.snareHits, [4, 12]);
+  }
+});
+
 test('高频整个被切掉的鼓（3 kHz 四阶低通，24 dB/倍频程）：踩镲那一路空了也照样读出 2、4 拍军鼓；没有鼓的琶音照样没有鼓型', async () => {
   // 以前“弱证据”要求踩镲那一路还剩一成，这么陡的低通把它压到 0.05–0.07，lo-fi 就成了“无鼓”
   for (const [bpm, pat, kicks] of [[90, { kick: [0, 8], snare: [4, 12], hat: [0, 2, 4, 6, 8, 10, 12, 14] }, [0, 8]], [72, { kick: [0, 7, 10], snare: [4, 12], hat: [0, 2, 4, 6, 8, 10, 12, 14] }, [0, 7, 10]]]) {

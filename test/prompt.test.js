@@ -1594,3 +1594,34 @@ test('稳定脉冲与无鼓分开：最响段未分类时先看全曲，两者�
   assert.doesNotMatch(w.prompts.suno.full, /beatless|four-on-the-floor/);
   assert.doesNotMatch(w.quick, /没有固定的鼓型|推进靠持续的和声/);
 });
+
+test('慢歌的情绪：67 BPM、起音稀的抒情歌，母带压到 −8 LUFS、副歌进了鼓也不说成昂扬或欢腾；真在动的歌照旧按能量走', async () => {
+  const b = await heard(1);
+  const moods = w => w.tags.filter(t => t.group === 'mood');
+  const at = (bpm, on, lufs) => prompt.write(variant(b, r => {
+    Object.assign(r.d.tempo, { bpm, oneBpm: bpm, gridBpm: bpm, range: [bpm - 0.1, bpm + 0.1] });
+    r.f.bpm = bpm; r.f.onsetRate = on; r.f.lufs = lufs;
+  }));
+  const LIFTED = /^(uplifting|hopeful|euphoric|energetic|feel-good|groovy|driving|anthemic)$/, CALM = /^(tender|warm|chill|mellow)$/;
+  const names = w => moods(w).map(t => t.en);
+  const ballad = moods(at(67, 2.1, -8));
+  assert.ok(ballad.length && ballad.every(t => !LIFTED.test(t.en)) && CALM.test(ballad[0].en), ballad.map(t => t.en).join(', '));
+  assert.match(ballad[0].why, /67 BPM 的慢歌，每秒 2\.1 个起音；鼓组和 −8\.0 LUFS 的母带让声音更满，不让它更快/);
+  // 慢，但起音很密（每秒 3.5 个）：不封顶，照常按能量算
+  assert.ok(names(at(67, 3.5, -8)).some(x => LIFTED.test(x)), names(at(67, 3.5, -8)).join(', '));
+  // 同样的母带和起音，速度是 120：中高能量，不说温柔
+  assert.ok(names(at(120, 2.1, -8)).some(x => LIFTED.test(x)), names(at(120, 2.1, -8)).join(', '));
+});
+
+test('制作人描述里鼓什么时候进来，按每段量到的鼓说：主歌没鼓就不说“前奏之后鼓进来”', async () => {
+  const b = await heard(1);
+  const producer = w => w.prompts.producer;
+  // 示例 B：只有前奏没鼓
+  assert.match(producer(prompt.write(b)).en, /The drums enter after an 8-bar intro\./);
+  // 两段主歌和间奏的鼓活跃度都不到 0.35：鼓到副歌才进来，前面 8 + 12 + 4 + 8 小节都没有鼓
+  const w = prompt.write(variant(b, r => r.d.sections.forEach(s => { if (s.role !== 'chorus') s.drums = Math.min(s.drums, 0.2); })));
+  const p = producer(w);
+  assert.ok(!/after an? \d+-bar intro/.test(p.en), p.en);
+  assert.match(p.en, /The drums hold back until the chorus, 32 bars in\./);
+  assert.match(p.zh, /鼓组一直等到副歌才加入（前面 32 小节没有鼓）。/);
+});

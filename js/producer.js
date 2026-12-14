@@ -277,7 +277,11 @@
     var tempo = style.find(function (x) { return x.isTempo; }), key = style.find(function (x) { return x.isKey; });
     var mood = by('mood').slice(0, 2), meter = style.find(function (x) { return x.en === '3/4 time' || x.en === '4/4 time'; });
     var basics = [tempo, meter && { en: meter.en.split(' ')[0], zh: meter.zh }, key].filter(Boolean);
-    var genre = F.primary, first = F.secs[0], drums = F.drums && first && first.role === 'intro' && first.drums < 0.35;
+    // 鼓进来的位置按 prompt.js 量到的那一段（F.drumEntry）：前奏一过鼓就进，才说“前奏后鼓进来”；
+    // 抒情歌常常两段主歌都不带鼓，那时要说鼓等到哪一段才进，不能和“主歌不带鼓”打架
+    var genre = F.primary, first = F.secs[0], entry = F.drumEntry || null;
+    var drums = F.drums && first && first.role === 'intro' && first.drums < 0.35 && !!entry && entry.index === 1;
+    var lateDrums = F.drums && first && first.drums < 0.35 && !!entry && entry.index >= 2;
     var acts = confirmed('delivery'), tone = confirmed('tone'), lang = confirmed('language');
     var rap = acts && (acts.choice === 'melodicRap' || acts.choice === 'rap'), instrumental = voice && !spoken;
     var head = rap ? acts.en + ' meets ' + genre.en : genre.en;
@@ -305,6 +309,10 @@
         (drums ? count + '前奏' : '开头') + '用电吉他闷音短句立住拍子' + (drums ? '，随后鼓组进入' : '') + '。');
     } else if (drums && counted) {
       say('The drums enter after a' + (first.bars === 8 ? 'n ' : ' ') + bars + 'intro.', '前奏过了 ' + count + '，鼓组才加入。');
+    } else if (lateDrums) {
+      var inBars = counted && entry.bars > 0;
+      say('The drums hold back until the ' + entry.en + (inBars ? ', ' + entry.bars + ' bars in' : '') + '.',
+        '鼓组一直等到' + entry.zh + '才加入' + (inBars ? '（前面 ' + entry.bars + ' 小节没有鼓）' : '') + '。');
     }
     var parts = by('instrument').filter(function (x) { return !x.detail || (x.detail === 'riff' && !A.mutedIntro) || (x.detail === 'chip' && !A.dance.opening); }).slice(0, 3);
     if (parts.length) say('The arrangement features ' + list(parts, 'en') + '.', '配器突出' + list(parts, 'zh') + '。');
