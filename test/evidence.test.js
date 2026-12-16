@@ -156,13 +156,19 @@ test('每条结论都带：中英文的结论、时间证据、测量值、置�
 });
 
 test('分轨之后：人声的结论落在这条歌声自己的数上（何时进、唱了多少、音域、副歌比主歌高、颤音），来源是人声轨', async () => {
-  const { map } = await fixture();
+  const { map, duration } = await fixture();
   const w = prompt.write(await stemRes());
   assert.equal(w.evidence.mode, 'stems');
   const p = byId(w, 'vocal.presence'), firstVerse = map.find(s => s.kind === 'verse');
   assert.ok(Math.abs(p.measures.firstSec - (firstVerse.start + 0.1)) < 0.2, `人声进入 ${p.measures.firstSec}`);
   assert.ok(p.claimEn.includes('enters at ' + clock(p.measures.firstSec)));
   assert.match(p.claimEn, /no singing in the bridge/, '桥段没有人声，要写出来');
+  // “唱了 N 秒（占全曲 X%）”：两个数是同一个量，X 就是 N 除以全曲时长；有音高的帧的占比是另一个量，单独列在测量值里
+  const sungPct = Math.round(100 * p.measures.sungSec / duration);
+  assert.ok(Math.abs(100 * p.measures.sungShare - sungPct) <= 1, `唱了 ${p.measures.sungSec} 秒，占比 ${p.measures.sungShare}`);
+  assert.ok(p.claimEn.includes('sings for ' + Math.round(p.measures.sungSec) + ' s (' + Math.round(100 * p.measures.sungShare) + '% of the track)'), p.claimEn);
+  assert.ok(p.measures.voicedShare <= p.measures.sungShare + 0.01, '有音高的时间不会比乐句的总长多');
+  assert.deepEqual(p.measureList.filter(m => /Share$/.test(m.key)).map(m => m.label), ['占全曲', '其中有音高的时间占全曲']);
   assert.equal(p.source, 'vocal-stem');
   assert.equal(p.level, 'high');
   const r = byId(w, 'vocal.range');

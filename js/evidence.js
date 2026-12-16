@@ -381,6 +381,9 @@
   function vocalFindings(ctx, names, list) {
     var S = ctx.S, F = ctx.F, V = S.voice, secs = F.secs, tier = tierOf(S), cav = tierCaveat(S), note = ctx.note, noteZh = ctx.noteZh;
     var sung = V.activity.sung, dur = F.f.duration, some = enough(sung, 30, 0.6);
+    // “唱了多少秒”是各个乐句的总长（句子里不到 0.35 秒的换气和清辅音也算在唱）；占比用同一个数除以全曲时长，两个数才对得上。
+    // V.activity.share 是另一个量（有音高的帧占全曲的比例，比它小），只放在测量值里
+    var sungShare = Math.min(1, sung / Math.max(1, dur));
     var rel = function (k) { return REL[k][tier] * some; };
     var src = 'vocal-stem';
     // 串音把读数往哪边推：伴奏漏进人声轨，只会让“人声”显得更宽、更亮、噪声更多、齿音更多、尾巴更长。
@@ -395,11 +398,11 @@
     list.push(make({
       id: 'vocal.presence', area: 'vocal', topic: '人声出现的位置',
       claim: {
-        en: 'The vocal enters at ' + clock(V.activity.first) + ' and sings for ' + n0(sung) + ' s (' + pct(V.activity.share) + ' of the track)' + (gapEn.length ? '; no singing in ' + andList(gapEn.slice(0, 3)) : '') + '.',
-        zh: '人声在 ' + clock(V.activity.first) + ' 进来，一共唱了 ' + n0(sung) + ' 秒（占全曲 ' + pct(V.activity.share) + '）' + (gapZh.length ? '；' + gapZh.slice(0, 3).join('、') + '没有人声' : '') + '。'
+        en: 'The vocal enters at ' + clock(V.activity.first) + ' and sings for ' + n0(sung) + ' s (' + pct(sungShare) + ' of the track)' + (gapEn.length ? '; no singing in ' + andList(gapEn.slice(0, 3)) : '') + '.',
+        zh: '人声在 ' + clock(V.activity.first) + ' 进来，一共唱了 ' + n0(sung) + ' 秒（占全曲 ' + pct(sungShare) + '）' + (gapZh.length ? '；' + gapZh.slice(0, 3).join('、') + '没有人声' : '') + '。'
       },
       evidence: [ev(V.activity.first, V.activity.first + 8, '第一句'), ev(Math.max(0, V.activity.last - 8), V.activity.last, '最后一句')].concat(quiet.slice(0, 2).map(function (i) { return ev(secs[i].start, secs[i].end, names[i].zh + '：没有人声'); })),
-      measures: { firstSec: V.activity.first, lastSec: V.activity.last, sungSec: sung, share: V.activity.share, phrases: V.activity.phrases.length },
+      measures: { firstSec: V.activity.first, lastSec: V.activity.last, sungSec: sung, sungShare: r2(sungShare), voicedShare: V.activity.share, phrases: V.activity.phrases.length },
       confidence: REL.presence[tier], source: src, caveats: cav, entry: { t: V.activity.first, en: 'vocal', zh: '人声', sec: sectionAt(secs, V.activity.first + 2) }
     }));
 
@@ -1120,7 +1123,7 @@
       list.push(make({
         id: 'vocal.none', area: 'vocal', topic: '人声出现的位置',
         claim: { en: 'No sustained singing found (' + n0(S.vocal.sung) + ' s of voice-like sound in the vocal stem).', zh: '没有找到成段的人声（人声轨里只有 ' + n0(S.vocal.sung) + ' 秒像人声的声音）。' },
-        tag: ctx.opts && ctx.opts.vocal ? null : { en: 'instrumental', zh: '纯音乐' }, evidence: [ev(0, F.f.duration, '全曲')], measures: { sungSec: S.vocal.sung, share: S.vocal.share },
+        tag: ctx.opts && ctx.opts.vocal ? null : { en: 'instrumental', zh: '纯音乐' }, evidence: [ev(0, F.f.duration, '全曲')], measures: { sungSec: S.vocal.sung, sungShare: r2(Math.min(1, S.vocal.sung / Math.max(1, F.f.duration))), voicedShare: S.vocal.share },
         confidence: 0.7, source: 'vocal-stem', slot: 'vocal', group: 'vocal', pri: 92, short: true
       }));
     }
@@ -1269,8 +1272,8 @@
     vIds.forEach(function (id) { var z = byId[id]; if (z && !(id === 'vocal.type' && manual.length)) { ve.push(z.claim.en); vz.push(z.claim.zh); } });
     if (E.mutedVocal) {
       var mv = E.mutedVocal.measures;
-      ve.push('The original does have a vocal (from ' + clock(mv.firstSec) + ', sung for ' + pct(mv.share) + ' of the track); it is left out here because you chose instrumental.');
-      vz.push('原曲其实有人声（' + clock(mv.firstSec) + ' 进来，唱了全曲的 ' + pct(mv.share) + '）；你选了纯音乐，这里不写它。');
+      ve.push('The original does have a vocal (from ' + clock(mv.firstSec) + ', sung for ' + pct(mv.sungShare) + ' of the track); it is left out here because you chose instrumental.');
+      vz.push('原曲其实有人声（' + clock(mv.firstSec) + ' 进来，唱了全曲的 ' + pct(mv.sungShare) + '）；你选了纯音乐，这里不写它。');
     }
     var mel = legacy(function (z) { return (z.group === 'melody' || z.group === 'vocal') && z.source !== 'user'; });
     // 没有任何人声结论（没选人声、也没有分轨）时，整曲上量到的那条旋律线只叫“主旋律”，不挂在“人声”名下
@@ -1351,7 +1354,7 @@
         var vs = all.filter(function (z) { return /^vocal\./.test(z.id); });
         if (vs.length) {
           var r = byId['vocal.range'], p = byId['vocal.presence'], st = [];
-          if (p) { st.push(['人声进入', clock(p.measures.firstSec)]); st.push(['唱的时间', pct(p.measures.share)]); }
+          if (p) { st.push(['人声进入', clock(p.measures.firstSec)]); st.push(['唱的时间', pct(p.measures.sungShare)]); }
           if (r) st.push(['音域', r.tag.zh.replace(/^人声音域 /, '')]);
           if (E.quality && E.quality.sdr != null) st.push(['分离质量', n1(E.quality.sdr) + ' dB']);
           nb = Object.assign({}, b, { lead: byId['vocal.none'] ? '没有找到成段的人声' : r ? r.tag.zh + '（人声轨上量的）' : '人声轨上的测量', body: vs.map(line), stats: st });
@@ -1410,7 +1413,7 @@
    * 写法：db（分贝）、pct（0–1 的比例）、s（秒）、hz、n（个数）、note（MIDI 音高 → 音名）、x（原样）
    */
   var MEASURES = {
-    firstSec: ['第一句', 'clock'], lastSec: ['最后一句', 'clock'], sungSec: ['唱了', 's'], share: ['占比', 'pct'], phrases: ['乐句', 'n'],
+    firstSec: ['第一句', 'clock'], lastSec: ['最后一句', 'clock'], sungSec: ['唱了', 's'], share: ['占比', 'pct'], sungShare: ['占全曲', 'pct'], voicedShare: ['其中有音高的时间占全曲', 'pct'], phrases: ['乐句', 'n'],
     medianNote: ['中位音高', 'x'], femaleProb: ['模型给“女声演唱”的平均概率', 'p'], maleProb: ['模型给“男声演唱”的平均概率', 'p'], byPitch: ['按中位音高看', 'x'], byModel: ['按模型看（两类概率谁高）', 'x'],
     lowMidi: ['最低', 'note'], highMidi: ['最高', 'note'], p5: ['5% 分位', 'note'], median: ['中位', 'note'], p95: ['95% 分位', 'note'], spanSemitones: ['跨度', 'st'], notes: ['音符', 'n'],
     sectionMedian: ['这一段的中心', 'note'], overallMedian: ['全曲中心', 'note'], verseMedian: ['主歌的中心', 'note'], chorusMedian: ['副歌的中心', 'note'],
