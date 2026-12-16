@@ -63,7 +63,7 @@
     <div class="wrap">
       <div class="hero">
         <h1>放一首歌给我听。<br>我把它写成提示词。</h1>
-        <p class="lede">从前奏听到收尾，把曲风、律动、和声、旋律和编曲的变化写成一段中英文制作人描述。你可以补充人声细节，直接复制 Suno、Udio、Musicful 提示词，也可以逐段核对测量依据。音频分析全在你的浏览器里完成。</p>
+        <p class="lede">只要一首原曲。我先在你的浏览器里把人声和伴奏分开，再分轨、分段去听：人声的音域、音色、气声、颤音与混响，伴奏里有哪些乐器、各自从哪里进来。每一句描述都带着时间点和测量值，测不准的标成低置信度。你可以直接复制制作人描述和 Suno、Udio、Musicful 提示词，也可以逐条核对证据。音频分析全在你的浏览器里完成。</p>
       </div>
 
       <div class="desk">
@@ -71,7 +71,7 @@
           <label id="s2p-drop" class="drop" for="s2p-input">
             <input id="s2p-input" type="file" accept="audio/*,.mp3,.wav,.m4a,.aac,.flac,.ogg,.opus,.aif,.aiff">
             <span class="drop-title">把一首歌拖到这里，或点击选择</span>
-            <span class="drop-sub">一次一首，mp3 / wav / m4a / flac / ogg。音频只在你的浏览器里分析，不会上传。</span>
+            <span class="drop-sub">一次一首，mp3 / wav / m4a / flac / ogg。音频只在你的浏览器里分析，不会上传。第一次使用会从本站下载约 17.5 MB 的分离与识别模型，之后走浏览器缓存。</span>
           </label>
 
           <div id="s2p-file" class="s2p-file" hidden></div>
@@ -96,7 +96,7 @@
 <footer class="foot">
   <div class="wrap">
     <p data-for="one"><strong>判断是怎么来的。</strong>每首歌在你的浏览器里解码，然后测量 K 计权响度（近似 ITU-R BS.1770）、节拍、调性和频段分布，并用自相似分析找出全曲反复出现的段落。另外在开头和 hook 段各挑出最好用的 5–10 秒，按短视频切片单独打分。九个维度加权后，总分最高的就是 the one。这是一套基于音频特征的经验模型：它不听歌词，不看歌手是谁，也不能保证市场结果。</p>
-    <p data-for="s2p" hidden><strong>描述词是怎么来的。</strong>音频只在你的浏览器里分析，不会上传。先测响度、速度和调，再跟拍、辨认鼓型，结合和声、低音和音色的变化划分段落。主旋律读数、和弦循环、声场宽度、混响与收尾方式都来自音频估计。配器用起音、衰减和泛音推断，检查钢琴、失真吉他、Pad、合成器主音四类乐器以及贝斯和打击乐细节。混音中各声部可能互相遮盖，结果请结合原曲核对。程序不识别歌词、演唱语言、歌手身份、性别和乐器型号。你手动确认的人声信息会在依据表里标明。「升华版」额外提出编曲和制作建议。</p>
+    <p data-for="s2p" hidden><strong>描述词是怎么来的。</strong>音频只在你的浏览器里分析，不会上传；页面只会从本站下载分离模型、声音类别模型和运行它们的引擎（共约 17.5 MB，下载一次后缓存）。先测响度、速度和调，再跟拍、辨认鼓型、划分段落；同时在后台把人声和伴奏分开。人声的音域、音色、气声与咬字、颤音和滑音、叠唱、混响在人声轨上量；乐器构成和各自进来的时间由声音类别模型在伴奏轨上逐个时间窗判断（能认约 20 类：钢琴、风琴、合成器、吉他、贝斯、鼓和镲、小提琴、大提琴、长笛、单簧管、萨克斯、小号、长号、手风琴、班卓琴、曼陀林、尤克里里、音板类打击乐）；和弦在伴奏轨上再认一遍，和整曲上认的对照。每条结论都带证据的时间、测量值和置信度：分离不可能完全干净，两条轨互相漏了多少会算进置信度；设备跑不动或分离失败时自动改用整曲分析，并标明哪些结论因此变弱：那时人声只有整曲旋律线上的读数，乐器只按声学特征推断钢琴、失真吉他、Pad、合成器主音四类家族。程序不识别歌词、演唱语言、歌手身份和乐器型号，男声 / 女声和乐器是模型判断的，可能认错。你手动确认的人声信息会在表里标明。「升华版」额外提出编曲和制作建议。</p>
   </div>
 </footer>
 
@@ -104,11 +104,18 @@
 <script src="js/judge.js"></script>
 <script src="js/demo.js"></script>
 <script src="js/sniff.js"></script>
+<script src="js/sepcore.js"></script>
+<script src="js/tagcore.js"></script>
+<script src="js/separate.js"></script>
 <script src="js/melody.js"></script>
 <script src="js/timbre.js"></script>
 <script src="js/space.js"></script>
+<script src="js/voice.js"></script>
+<script src="js/tagdata.js"></script>
+<script src="js/stems.js"></script>
 <script src="js/listen.js"></script>
 <script src="js/producer.js"></script>
+<script src="js/evidence.js"></script>
 <script src="js/prompt.js"></script>
 <script src="js/app.js"></script>
 <script src="js/s2p.js"></script>

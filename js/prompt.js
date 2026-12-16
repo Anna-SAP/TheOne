@@ -18,6 +18,7 @@
   'use strict';
 
   var producer = (root.TheOne && root.TheOne.producer) || (typeof require === 'function' && require('./producer.js'));
+  var evidence = (root.TheOne && root.TheOne.evidence) || (typeof require === 'function' && require('./evidence.js'));
 
   // ---------- 小工具 ----------
 
@@ -141,6 +142,10 @@
     return B;
   }
 
+  /** 伴奏轨上没有踩镲这一层时（listen.withStems 给鼓型标了 noHats），整曲高频带上数出来的踩镲细分不算数 */
+  function hatDivOf(p) { return p && !p.noHats ? p.hatDiv : 0; }
+  function offHatsOf(p) { return !!(p && !p.noHats && p.offbeatHats); }
+
   function features(res) {
     var f = res.f, d = res.d;
     var t = d.tempo;
@@ -170,7 +175,7 @@
       changing: t.changing && t.changing.length === 2 ? t.changing : null,
       meter: d.meter,
       fo: !!(on && p.fourOnFloor), bb: !!(on && p.backbeat), ht: !!(on && p.halfTime), dem: !!(on && p.dembow),
-      hats: p ? p.hatDiv : 0, offHats: !!(p && p.offbeatHats), sync: p ? p.syncopation : 0,
+      hats: p ? hatDivOf(p) : 0, offHats: !!(p && offHatsOf(p)), sync: p ? p.syncopation : 0,
       hasPattern: drums && hasPattern, drums: drums,
       pulseOnly: !!(!drums && p && t.reliable && !t.free && !t.changing && f.pulse >= 0.5 && perc >= 0.22),
       swing: d.swing && d.swing.clear && d.swing.pct ? d.swing : null,
@@ -991,6 +996,8 @@
     if (F.seventh >= 0.3 && F.tonal && (primary.family === 'jazz' || primary.id === 'rnb' || F.seventh >= 0.5)) {
       add('jazzy', '爵士味', pct(F.seventh) + ' 的和弦带七音' + (F.seventh >= 0.5 ? '（一半以上）' : '，又是' + primary.zh.replace(/（.*$/, '') + '一路的歌'));
       T[T.length - 1].pri = Math.max(T[T.length - 1].pri, 46);
+      // 它是量出来的和声色彩（带七音的和弦占多少），不是按大小调和能量推出来的情绪：归到和声那一类，位置仍在曲风前后
+      T[T.length - 1].group = 'harmony';
     }
     // 能量低的歌（chill、mellow）不配“大合唱感”：那种抬升多半是前面的段落抽得太空
     if (F.lift != null && F.lift >= 5 && E !== 'low') add('anthemic', '大合唱感', (edmFamily(primary) ? 'Drop' : '副歌') + '比主歌响 ' + n1(F.lift) + ' dB');
@@ -1082,7 +1089,7 @@
     function add(en, zh, why, pri) { T.push({ en: en, zh: zh, why: why, group: 'rhythm', slot: 'drums', pri: pri }); }
     // dembow 每拍也有底鼓：不当成“换成四踩”
     if (cp.fourOnFloor && !vp.fourOnFloor && !cp.dembow && !vp.dembow) add('sparser kick in the verses', '主歌底鼓更稀', '主歌的底鼓' + kickText(vp.kickHits) + '，' + hz + '四拍都打', 40);
-    if (cp.hatDiv > vp.hatDiv && DIV_ZH[vp.hatDiv] && DIV_ZH[cp.hatDiv]) add('hi-hats double up in the ' + hw, hz + '踩镲加密', '踩镲从主歌的' + DIV_ZH[vp.hatDiv] + '加密到' + hz + '的' + DIV_ZH[cp.hatDiv], 38);
+    if (hatDivOf(cp) > hatDivOf(vp) && DIV_ZH[hatDivOf(vp)] && DIV_ZH[hatDivOf(cp)]) add('hi-hats double up in the ' + hw, hz + '踩镲加密', '踩镲从主歌的' + DIV_ZH[hatDivOf(vp)] + '加密到' + hz + '的' + DIV_ZH[hatDivOf(cp)], 38);
     var htTo = !vp.halfTime || vp.backbeat || cp.halfTime ? null : cp.backbeat ? ['a 2-and-4 backbeat', '回到 2、4 拍'] : cp.dembow ? ['dembow', '换成 dembow'] : cp.fourOnFloor ? ['four-on-the-floor', '换成四踩'] : null;
     if (htTo) add('half-time verses', '主歌是半速鼓', '主歌的军鼓最重在第 3 拍，' + hz + htTo[1], 38);
     return T;
@@ -1538,7 +1545,7 @@
         if (prev && prev.drums < 0.35) add('drums enter', '鼓进来', 8);
         var pw = p ? patWord(p) : null;
         if (pw) add(pw[0], pw[1], 7);
-        if (p && prev && prev.pattern && p.hatDiv > prev.pattern.hatDiv && p.hatDiv >= 16) add('16th hi-hats', '踩镲加密到十六分', 5);
+        if (p && prev && prev.pattern && hatDivOf(p) > hatDivOf(prev.pattern) && hatDivOf(p) >= 16) add('16th hi-hats', '踩镲加密到十六分', 5);
       }
     }
     var dance = F.details.dance, ctx = F.details.context;
@@ -2125,6 +2132,15 @@
   function buildPrompts(F, G, items, struct, opts) {
     var primary = G[0];
     var ctx = factCtx(F);
+    // 分轨分析给出的结论也是事实来源：人声轨上量到了人声、声音类别模型在伴奏轨上听出了钢琴 / 铺底 / 失真吉他，
+    // 就不能再按“整曲上没听出”把这些词当成矛盾拿掉
+    items.forEach(function (it) {
+      if (!it.fid) return;
+      if (/^vocal\./.test(it.fid)) ctx.melody = true;
+      if (it.fid === 'inst.piano' && ctx.layers.indexOf('piano') < 0) ctx.layers.push('piano');
+      if (it.fid === 'inst.synthesizer' && /\bpad\b/.test(it.en) && ctx.layers.indexOf('pad') < 0) ctx.layers.push('pad');
+      if (it.fid === 'inst.guitar' && /distorted/.test(it.en) && ctx.layers.indexOf('distorted_guitar') < 0) ctx.layers.push('distorted_guitar');
+    });
     var vocal = opts.vocal && VOCALS[opts.vocal] ? VOCALS[opts.vocal] : null;
     var style = fit(resolve(orderItems(items), ctx), 1000);
     var short = fit(style.filter(function (x) { return x.short; }), 200);
@@ -2149,9 +2165,10 @@
     var ln = F.mel && F.line && F.line.kind === 'inst' ? leadNoun(F) : null;
     var lead = ln && ln.layer && style.some(function (x) { return x.lead; }) ? [{ en: ln.en, zh: ln.zh }] : [];
     var inst = lead.concat(by('instrument').filter(function (x) { return !x.lead; })).slice(0, 3).concat(style.filter(function (x) { return x.slot === 'drums' && x.short; }).slice(0, 2), by('mix').slice(0, 2));
-    var vr = vocal && opts.vocal !== 'instrumental' ? by('vocal').filter(function (x) { return !x.user && x.short; })[0] : null;
-    var mf = [cap((m1 ? m1.en + ' ' : '') + primary.en)].concat(tTag ? [tTag.en] : [], inst.map(en), vocal ? [vocal.en] : [], vr ? [vr.en] : [], [dur]);
-    var mfZh = [(m1 ? m1.zh.replace(/的$/, '') + '的' : '') + primary.zh.replace(/（.*$/, '')].concat(tTag ? [tTag.zh] : [], inst.map(zhOf), vocal ? [vocal.zh] : [], vr ? [vr.zh] : [], ['时长 ' + dur]);
+    // 人声：你选的那一个，后面跟人声轨上量到的头两条（没选人声时只有量到的）
+    var vrs = opts.vocal === 'instrumental' ? [] : by('vocal').filter(function (x) { return !x.user && x.short; }).slice(0, 2);
+    var mf = [cap((m1 ? m1.en + ' ' : '') + primary.en)].concat(tTag ? [tTag.en] : [], inst.map(en), vocal ? [vocal.en] : [], vrs.map(en), [dur]);
+    var mfZh = [(m1 ? m1.zh.replace(/的$/, '') + '的' : '') + primary.zh.replace(/（.*$/, '')].concat(tTag ? [tTag.zh] : [], inst.map(zhOf), vocal ? [vocal.zh] : [], vrs.map(zhOf), ['时长 ' + dur]);
 
     return {
       suno: { full: style.map(en).join(', '), short: short.map(en).join(', '), zh: style.map(zhOf).join('，'), shortZh: short.map(zhOf).join('，'), exclude: opts.vocal === 'instrumental' ? 'vocals, singing, rap' : '' },
@@ -2205,6 +2222,9 @@
     if (vocal) {
       if (opts.vocal === 'instrumental') { en.push('No vocals.'); zh.push('不要人声。'); }
       else { en.push(cap(vocal.en) + (sung.length ? ', ' + sung.map(function (x) { return x.en; }).join(', ') : '') + '.'); zh.push(vocal.zh + (sung.length ? '，' + sung.map(function (x) { return x.zh; }).join('，') : '') + '。'); }
+    } else if (sung.length) {
+      // 没有手动选人声：人声轨上量到的结论照样写
+      en.push('Vocals: ' + sung.map(function (x) { return x.en; }).join(', ') + '.'); zh.push('人声：' + sung.map(function (x) { return x.zh; }).join('，') + '。');
     }
     list(by('melody'), 'Melody: ', '旋律：');
     list(by('instrument').filter(function (x) { return !x.lead; }), 'Instruments: ', '配器：');
@@ -2290,9 +2310,9 @@
     var formZh = struct.loop ? '整首一个循环' + (L[0] && L[0].bars ? '（' + L[0].bars + ' 小节）' : '') : struct.free ? '自由段落，没有小节网格' :
       L.map(function (x) { return x.zh + (x.n ? ' ' + x.n : '') + '（' + x.bars + ' 小节）'; }).join(' → ');
     var en = cap(primary.en) + (second ? ' with ' + second.en + ' traits' : '') + ' at ' + tempoEn + ', ' + kEn + ', about ' + dur + ' long.' +
-      (moods.length ? ' Mood: ' + moods.map(function (x) { return x.en; }).join(', ') + '.' : '') + ' Form: ' + formEn + '.';
+      (moods.length ? ' Colour: ' + moods.map(function (x) { return x.en; }).join(', ') + '.' : '') + ' Form: ' + formEn + '.';
     var zh = primary.zh + (second ? '，也带' + second.zh.replace(/（.*$/, '') + '的特征' : '') + '，' + tempoZh + '，' + kZh + '，时长约 ' + dur + '。' +
-      (moods.length ? '情绪：' + moods.map(function (x) { return x.zh; }).join('、') + '。' : '') + '结构：' + formZh + '。';
+      (moods.length ? '色彩：' + moods.map(function (x) { return x.zh; }).join('、') + '。' : '') + '结构：' + formZh + '。';
     return { en: en, zh: zh };
   }
 
@@ -2337,7 +2357,7 @@
       var htTo = !vp.halfTime || vp.backbeat || cp.halfTime ? null : cp.backbeat ? ['a 2-and-4 backbeat', '回到 2、4 拍'] : cp.dembow ? ['dembow', '换成 dembow'] : cp.fourOnFloor ? ['four-on-the-floor', '换成四踩'] : null;
       if (htTo) { de.push('half-time verses open up to ' + htTo[0] + ' in the ' + hw); dz.push('主歌是半速鼓，' + hz + htTo[1]); }
       else if (cp.dembow && !vp.dembow) { de.push('the ' + hw + ' switches to dembow'); dz.push(hz + '换成 dembow'); }
-      if (cp.hatDiv > vp.hatDiv && DIV_ZH[vp.hatDiv] && DIV_ZH[cp.hatDiv]) { de.push('hi-hats go from ' + vp.hatDiv + 'ths to ' + cp.hatDiv + 'ths'); dz.push('踩镲从' + DIV_ZH[vp.hatDiv] + '加密到' + DIV_ZH[cp.hatDiv]); }
+      if (hatDivOf(cp) > hatDivOf(vp) && DIV_ZH[hatDivOf(vp)] && DIV_ZH[hatDivOf(cp)]) { de.push('hi-hats go from ' + hatDivOf(vp) + 'ths to ' + hatDivOf(cp) + 'ths'); dz.push('踩镲从' + DIV_ZH[hatDivOf(vp)] + '加密到' + DIV_ZH[hatDivOf(cp)]); }
       if (de.length) { en.push('Verse vs ' + hw + ': ' + de.join('; ') + '.'); zh.push('主歌和' + hz + '：' + dz.join('；') + '。'); }
     }
     var out = F.secs.filter(function (s) { return !drumOn(s) && s.bars >= 2; });
@@ -2559,7 +2579,7 @@
     if (F.layers.length) {
       en.push('Instrument families heard (inferred from acoustic evidence; can be wrong): ' + F.layers.map(function (L) { return L.en + ' (confidence ' + n2(L.conf) + ': ' + layerEvidenceEn(L) + ')'; }).join('; ') + '.');
       zh.push('听出的乐器家族（从声学特征推断，可能不对）：' + F.layers.map(function (L) { return L.zh + '（置信度 ' + n2(L.conf) + '：' + L.why.replace(/[（）]/g, function (c) { return c === '（' ? '，' : ''; }) + '）'; }).join('；') + '。');
-    } else if (F.measured.instruments && !chip) {
+    } else if (F.measured.instruments && !chip && !F.stemInstruments) {
       en.push('No instrument family was identified with enough confidence (piano, distorted guitar, pads and synth lead are checked; acoustic guitar, strings, brass and the like are not), so none is named.');
       zh.push('没有哪个乐器家族的把握够高（只检查钢琴、失真吉他、Pad、合成器主音；原声吉他、弦乐、铜管这些不在检查范围里），所以一个都不写。');
     }
@@ -2678,9 +2698,9 @@
     var oct = d.texture.octave, hz = d.texture.octaveHz;
     if (oct && oct.length && hz) {
       var top = hz[oct.indexOf(Math.max.apply(null, oct))], topS = top >= 1000 ? top / 1000 + ' kHz' : top + ' Hz';
-      var tone = F.bright <= -20 ? ['dark and warm', '暗、暖'] : F.bright >= -11 ? ['bright and airy', '亮、通透'] : ['balanced', '不刺也不闷'];
-      en.push('Tone: the spectrum peaks around ' + topS + '; above 2 kHz sits ' + n1(Math.abs(F.bright)) + ' dB ' + (F.bright >= 0 ? 'above' : 'below') + ' the lows and mids (' + tone[0] + ').');
-      zh.push('音色：倍频程能量最大在 ' + topS + ' 一带；' + brightStr(F) + '（' + tone[1] + '）。');
+      // 只写量到的数：“暗、暖 / 亮、通透”这类放在哪首歌上都说得通的词不再跟在后面
+      en.push('Tone: the spectrum peaks around ' + topS + '; above 2 kHz sits ' + n1(Math.abs(F.bright)) + ' dB ' + (F.bright >= 0 ? 'above' : 'below') + ' the lows and mids.');
+      zh.push('音色：倍频程能量最大在 ' + topS + ' 一带；' + brightStr(F) + '。');
     }
     if (F.width != null) {
       var bands = d.width ? ' (below 150 Hz ' + pct(d.width.low) + ', 150 Hz–2.5 kHz ' + pct(d.width.mid) + ', above 2.5 kHz ' + pct(d.width.high) + ')' : '';
@@ -2725,16 +2745,20 @@
     return { en: en.join(' '), zh: zh.join('') };
   }
 
-  function buildBrief(F, G, struct, style, res, opts, vocal) {
+  function buildBrief(F, G, struct, style, res, opts, vocal, E) {
     var primary = G[0], parts = [];
+    // 人声、配器、和声进行跟着证据数据走（和制作人描述、Style 是同一份结论），其余几段是整曲上的测量
+    var EP = E ? evidence.briefParts(E) : {};
+    var plus = function (a, b) { return !b ? a : !a || !a.en ? b : { en: a.en + ' ' + b.en, zh: a.zh + b.zh }; };
+    F.stemInstruments = !!EP.hasInstruments;
     function push(id, x) {
       if (!x || !x.en) return;
       parts.push({ id: id, en: BRIEF_LABELS[id][0] + ' ' + x.en, zh: zhSpace(BRIEF_LABELS[id][1] + x.zh) });
     }
     push('overview', briefOverview(F, G, struct, style));
     push('groove', briefGroove(F, res, primary));
-    push('harmony', briefHarmony(F, res, primary));
-    var m = briefMelody(F, vocal, opts, primary, struct) || { en: '', zh: '' };
+    push('harmony', plus(briefHarmony(F, res, primary), EP.harmony));
+    var m = EP.melody ? { en: '', zh: '' } : briefMelody(F, vocal, opts, primary, struct) || { en: '', zh: '' };
     var custom = style.filter(function (x) { return x.voiceField; });
     var read = style.filter(function (x) { return x.detail && x.group === 'melody'; });
     if (custom.length) {
@@ -2742,10 +2766,11 @@
       m.zh += '听者确认了' + custom.map(function (x) { return x.zh; }).join('、') + '。';
     }
     read.forEach(function (x) { m.en += ' ' + cap(x.en) + '.'; m.zh += x.zh + '。' + x.why + '。'; });
+    if (EP.melody) m = { en: EP.melody.en + m.en, zh: EP.melody.zh + m.zh };
     push('melody', m);
-    push('instruments', briefInstruments(F));
+    push('instruments', plus(EP.instruments, briefInstruments(F)));
     push('arrangement', briefArrangement(F, struct, primary));
-    push('mix', briefMix(F, res));
+    push('mix', plus(briefMix(F, res), EP.space));
     return { en: parts.map(function (x) { return x.en; }).join('\n\n'), zh: parts.map(function (x) { return x.zh; }).join('\n\n'), parts: parts };
   }
 
@@ -2828,14 +2853,14 @@
     var quartersOnKick = [0, 4, 8, 12].every(onKick) && !off.length && !p.backbeat;
     var k = p.kickHits.length ? '底鼓落在 ' + posList(p.kickHits) : '底鼓没有固定落点';
     var snare = (s.length ? '军鼓 / 拍手落在 ' + posList(s) : '军鼓 / 拍手没有固定落点') + (heavy3 ? '（第 3 拍最重）' : '');
-    var hat = p.hatDiv === 16 ? (p.offbeatHats ? '铺满十六分，每拍的 & 最响（反拍开镲）' : '铺满十六分') : p.hatDiv === 8 ? (p.offbeatHats ? '只在反拍（每拍的 &）' : '走八分') :
-      p.hatDiv === 4 ? (quartersOnKick ? '只在四分上，和底鼓重合（可能只是底鼓漏进了踩镲的频段）' : '只打四分') : '几乎没有';
+    var hat = hatDivOf(p) === 16 ? (offHatsOf(p) ? '铺满十六分，每拍的 & 最响（反拍开镲）' : '铺满十六分') : hatDivOf(p) === 8 ? (offHatsOf(p) ? '只在反拍（每拍的 &）' : '走八分') :
+      hatDivOf(p) === 4 ? (quartersOnKick ? '只在四分上，和底鼓重合（可能只是底鼓漏进了踩镲的频段）' : '只打四分') : '几乎没有';
     var names = function (arr) { return andList(arr.map(posName)); };
     var en = {
       kick: p.kickHits.length ? 'kick on ' + names(p.kickHits) : 'no fixed kick positions',
       snare: s.length ? 'snare (or a similar backbeat hit) on ' + names(s) + (heavy3 ? ' (beat 3 heaviest)' : '') : 'no fixed snare positions',
-      hat: p.hatDiv === 16 ? (p.offbeatHats ? 'hi-hats on every 16th, accenting the off-beat &' : 'hi-hats on every 16th') : p.hatDiv === 8 ? (p.offbeatHats ? 'hi-hats only on the off-beat &' : '8th-note hi-hats') :
-        p.hatDiv === 4 ? (quartersOnKick ? 'quarter-note hits that coincide with the kick' : 'quarter-note hi-hats') : 'almost no hi-hats'
+      hat: hatDivOf(p) === 16 ? (offHatsOf(p) ? 'hi-hats on every 16th, accenting the off-beat &' : 'hi-hats on every 16th') : hatDivOf(p) === 8 ? (offHatsOf(p) ? 'hi-hats only on the off-beat &' : '8th-note hi-hats') :
+        hatDivOf(p) === 4 ? (quartersOnKick ? 'quarter-note hits that coincide with the kick' : 'quarter-note hi-hats') : 'almost no hi-hats'
     };
     return { kick: k, snare: snare, hat: hat, en: en };
   }
@@ -2880,7 +2905,7 @@
       };
     }
     var w = drumWords(p);
-    var lead = patternName(p) + (DIV_ZH[p.hatDiv] ? '，踩镲' + (p.offbeatHats ? '在反拍' : DIV_ZH[p.hatDiv]) : '');
+    var lead = patternName(p) + (DIV_ZH[hatDivOf(p)] ? '，踩镲' + (offHatsOf(p) ? '在反拍' : DIV_ZH[hatDivOf(p)]) : '');
     // summary：正文里那句鼓的落点原样给鼓型图当读屏说明
     var summary = w.kick + '，' + w.snare + '，踩镲' + w.hat;
     var hz = hzOf(F);
@@ -2896,7 +2921,7 @@
       // dembow 每拍也有底鼓，不算“改成四踩”
       if (c.pattern.fourOnFloor && !v.pattern.fourOnFloor && !c.pattern.dembow && !v.pattern.dembow) diff.push('主歌的底鼓' + kickText(v.pattern.kickHits) + '，' + hz + '改成四踩');
       if (c.pattern.dembow && !v.pattern.dembow) diff.push(hz + '换成 dembow');
-      if (c.pattern.hatDiv > v.pattern.hatDiv && DIV_ZH[v.pattern.hatDiv] && DIV_ZH[c.pattern.hatDiv]) diff.push('踩镲从' + DIV_ZH[v.pattern.hatDiv] + '加密到' + DIV_ZH[c.pattern.hatDiv]);
+      if (hatDivOf(c.pattern) > hatDivOf(v.pattern) && DIV_ZH[hatDivOf(v.pattern)] && DIV_ZH[hatDivOf(c.pattern)]) diff.push('踩镲从' + DIV_ZH[hatDivOf(v.pattern)] + '加密到' + DIV_ZH[hatDivOf(c.pattern)]);
       if (c.pattern.backbeat && !v.pattern.backbeat) diff.push('军鼓回到 2、4 拍');
       var dd = c.drums - v.drums, dl = c.loud - v.loud;
       // 这两段的响度差和全曲平均的抬升（F.lift，段落与能量里那个数）差了 2 dB 以上：两个数都说，交代差在哪
@@ -2913,7 +2938,7 @@
     else if (F.pump >= 1.5) body.push('中频在拍头之后有 ' + n1(F.pump) + ' dB 的轻微下沉，有一点侧链，但不是标志性的泵感。');
     if (d.tempo.halved) body.push('鼓型图按 ' + n0(d.tempo.bpm) + ' BPM 数拍画：每一格是一个十六分音符。');
     stats.push(['鼓型', patternName(p)]);
-    stats.push(['踩镲', DIV_ZH[p.hatDiv] ? (p.offbeatHats ? '反拍' : DIV_ZH[p.hatDiv]) : '无']);
+    stats.push(['踩镲', DIV_ZH[hatDivOf(p)] ? (offHatsOf(p) ? '反拍' : DIV_ZH[hatDivOf(p)]) : '无']);
     stats.push(['底鼓切分', pct(p.syncopation)]);
     if (F.pump >= 1.5) stats.push(['泵感', n1(F.pump) + ' dB']);
     return { id: 'drums', title: '鼓型', lead: lead, body: body, stats: stats, grid: p.grid, steps: p.grid.kick.length, summary: summary };
@@ -3028,6 +3053,19 @@
     });
   }
 
+  /** 证据数据里的段落名：中文和编曲块的列名同一套，英文按歌词框的标签（续段沿用同一个名字，靠时间区间区分） */
+  function gridNames(F, struct) {
+    var zh = gridLabels(F, struct);
+    var L = struct && !struct.loop && !struct.free && struct.list && struct.list.length ? struct.list : null;
+    if (!L) return null;
+    return F.secs.map(function (s, i) {
+      var k = -1;
+      L.forEach(function (x, j) { if (x.role && s.start >= x.start - 0.05 && s.start < x.end - 0.05) k = j; });
+      var en = k < 0 ? roleEn(s.role, F.primary) : String(L[k].tag).toLowerCase() + (L[k].n ? ' ' + L[k].n : '');
+      return { zh: zh[i], en: en, the: (/\d$/.test(en) ? '' : 'the ') + en };
+    });
+  }
+
   function arrangementBlock(F, res, struct) {
     var secs = F.secs, labels = gridLabels(F, struct), body = [], stats = [];
     // 相对全曲中位数的 dB → 0–1：−24 dB 以下算空，0 dB（中位）是 0.8，+6 dB 以上满格
@@ -3061,7 +3099,7 @@
       if (F.drums) {
         if (!drumOn(s)) parts.push(prev && drumOn(prev) ? '鼓撤掉' : '没有鼓');
         else {
-          var pn = F.hasPattern && s.pattern ? patternName(s.pattern) + (DIV_ZH[s.pattern.hatDiv] ? '，踩镲' + (s.pattern.offbeatHats ? '在反拍' : DIV_ZH[s.pattern.hatDiv]) : '') : '鼓在';
+          var pn = F.hasPattern && s.pattern ? patternName(s.pattern) + (DIV_ZH[hatDivOf(s.pattern)] ? '，踩镲' + (offHatsOf(s.pattern) ? '在反拍' : DIV_ZH[hatDivOf(s.pattern)]) : '') : '鼓在';
           parts.push((prev && !drumOn(prev) ? '鼓进来：' : '') + pn);
         }
       }
@@ -3221,8 +3259,7 @@
     if (oct && oct.length) {
       var mx = Math.max.apply(null, oct), top = hz[oct.indexOf(mx)];
       var hi4 = oct[6], mid1 = oct[4];
-      body.push('倍频程能量最大的是 ' + (top >= 1000 ? top / 1000 + ' kHz' : top + ' Hz') + ' 一带；4 kHz 比 1 kHz ' + (hi4 >= mid1 ? '高 ' : '低 ') + n1(Math.abs(hi4 - mid1)) + ' dB，' + brightStr(F) + '——' +
-        (F.bright <= -20 ? '暗、暖，高频是收着的。' : F.bright >= -11 ? '亮，高频和空气感都在前面。' : '不刺也不闷。'));
+      body.push('倍频程能量最大的是 ' + (top >= 1000 ? top / 1000 + ' kHz' : top + ' Hz') + ' 一带；4 kHz 比 1 kHz ' + (hi4 >= mid1 ? '高 ' : '低 ') + n1(Math.abs(hi4 - mid1)) + ' dB，' + brightStr(F) + (F.bright <= -20 ? '——高频是收着的。' : F.bright >= -11 ? '——高频靠前。' : '。'));
     }
     if (F.width != null) {
       // 宽在哪一段按三个频段的数说：低频是开的就不说“低频收在中间”
@@ -3533,15 +3570,23 @@
     items = items.concat(mel.filter(function (x) { return !x.lead; }), instrumentTags(F, primary), soundTags(F, primary), mel.filter(function (x) { return x.lead; }),
       rhythm.filter(function (x) { return x.slot !== 'tempo'; }), percTags(F), arrangeTags(F, struct, primary), spaceTags(F));
 
-    var prompts = buildPrompts(F, G, items, struct, opts);
+    // 候选描述词先落成结构化的结论（每条带证据的时间、测量值、置信度），提示词只从这份数据生成：
+    // 情绪词和泛化的混音形容词在这一步拿掉，分轨分析的结论在这一步加进来，低置信度的结论不进任何提示词
+    F.drumEntry = drumEntry(F);
+    var E = evidence.build({
+      res: res, F: F, items: items, groove: grooveSentence(F, primary), opts: opts, keyEn: F.d.key ? ascii(keyEn(F.d.key)) : 'the key',
+      note: function (m) { return noteName(m); }, noteZh: function (m) { return noteName(m, 1); },
+      roleEn: function (role) { return roleEn(role, primary); }, roleZh: function (role) { return rz(F, role); },
+      names: gridNames(F, struct), spell: SPELL.slice(), flat: SPELL === FLAT
+    });
+    var prompts = buildPrompts(F, G, evidence.itemsOf(E), struct, opts);
     var style = prompts._style;
     delete prompts._style;
-    F.drumEntry = drumEntry(F);
-    prompts.producer = producer.describe(F, style, grooveSentence(F, primary));
+    prompts.producer = evidence.describe(E, style);
     prompts.producer.zh = zhSpace(prompts.producer.zh);
-    prompts.brief = buildBrief(F, G, struct, style, res, opts, vocal);
+    prompts.brief = buildBrief(F, G, struct, style, res, opts, vocal, E);
     // 依据表就是 Style 本身（按 Style 的顺序），升华版自己加的几条排在最后
-    var clean = function (t) { var o = { en: t.en, zh: t.zh, why: t.why, group: t.group }; if (t.user) o.user = true; if (t.lead) o.lead = true; return o; };
+    var clean = function (t) { var o = { en: t.en, zh: t.zh, why: t.why, group: t.group }; if (t.user) o.user = true; if (t.lead) o.lead = true; if (t.fid) o.fid = t.fid; return o; };
     var tags = style.map(clean);
     if (prompts.elevate) {
       prompts.elevate.items.forEach(function (t) { if (t.group === 'elevate') tags.push(clean(t)); });
@@ -3551,6 +3596,8 @@
       tempoBlock(F, res), drumsBlock(F, res), formBlock(F, res, struct), arrangementBlock(F, res, struct), lowBlock(F, res),
       harmonyBlock(F, res), melodyBlock(F, res, struct, opts), instrumentsBlock(F, res), soundBlock(F, res), spaceBlockOf(F, res), genreBlock(F, G), limitsBlock(F, res, opts)
     ].filter(Boolean);
+    // 人声、配器两块换成证据数据里的结论，最前面加一块说明这次有没有分轨、分得怎么样
+    blocks = evidence.blocks(blocks, E);
     tags.forEach(function (t) { t.zh = zhSpace(t.zh); t.why = zhSpace(t.why); });
     ['zh', 'shortZh'].forEach(function (k) { prompts.suno[k] = zhSpace(prompts.suno[k]); });
     prompts.udio.zh = zhSpace(prompts.udio.zh); prompts.musicful.zh = zhSpace(prompts.musicful.zh);
@@ -3570,13 +3617,16 @@
       structure: struct,
       blocks: blocks,
       quick: zhSpace(quickTake(F, G, res, struct)),
-      vocalHint: vocalHint(F)
+      vocalHint: evidence.vocalHint(E) || vocalHint(F),
+      // 结构化的证据数据：依据表、置信度标注都读它。mode = 'stems'（分轨成功）或 'mix'（整曲，降级）
+      findings: evidence.rows(E).map(function (r) { r.claim = zhSpace(r.claim); r.tagZh = zhSpace(r.tagZh); r.detail = zhSpace(r.detail); r.caveats = r.caveats.map(zhSpace); r.evidence.forEach(function (e) { e.zh = zhSpace(e.zh); }); return r; }),
+      evidence: { mode: E.mode, notes: E.notes.map(zhSpace), notesEn: E.notesEn.slice(), quality: E.quality, inStyle: style.filter(function (t) { return t.fid; }).map(function (t) { return t.fid; }) }
     };
   }
 
   var api = {
     VOICE_DETAILS: producer.VOICE_DETAILS, write: write, conflicts: conflicts, VOCALS: VOCALS, ROLE_ZH: ROLE_ZH, ROLE_ZH_EDM: ROLE_ZH_EDM,
-    _internals: { features: features, scoreGenres: scoreGenres, progression: progression, nameProgression: nameProgression, parseChord: parseChord, degree: degree, roman: roman, posName: posName, conflicts: conflicts, fit: fit, noteName: noteName, vocalHint: vocalHint }
+    _internals: { features: features, scoreGenres: scoreGenres, progression: progression, nameProgression: nameProgression, parseChord: parseChord, degree: degree, roman: roman, posName: posName, conflicts: conflicts, fit: fit, noteName: noteName, vocalHint: vocalHint, moodTags: moodTags }
   };
   root.TheOne = root.TheOne || {};
   root.TheOne.prompt = api;

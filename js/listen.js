@@ -2070,11 +2070,125 @@
     };
   }
 
+  /**
+   * 分轨之后再听一遍：人声轨、伴奏轨、声音类别模型的时间线（stems.js）。结果挂在 res.stems 上。
+   * 人声轨里确实有人唱时，res.d.melody 里的音域、最高音、颤音、各段音区换成人声轨上的读数
+   *（整曲上原来的那份留在 d.melodyMix）：页面上所有提到主旋律音域的地方就是同一组数，不会一处说整曲、一处说人声轨。
+   * 音程、节奏、乐句这些仍是整曲那条旋律线上的。
+   * @param {{f:object,d:object}} res deepListen 的结果
+   * @param {Float32Array[]} mix 22.05 kHz 的原混音（左右声道）
+   * @param {{vocals:Float32Array[], frames:object, tags:object|null}} sep separate.js 的结果
+   */
+  async function withStems(res, mix, sep, onProgress) {
+    var stemsMod = (root.TheOne && root.TheOne.stems) || (typeof require === 'function' ? require('./stems.js') : null);
+    var d = res.d;
+    var S = await stemsMod.analyze({ mix: mix, vocals: sep.vocals, frames: sep.frames, tags: sep.tags || null },
+      { duration: res.f.duration, sections: d.sections || [], bars: d.bars || [], pattern: d.pattern || null, meter: d.meter }, onProgress);
+    res.stems = S;
+    syncRoles(d, S);
+    syncMelody(d, S);
+    syncHats(d, S);
+    // 和弦在伴奏轨上再认一遍（色度里没有人声的旋律音），和整曲上认的逐小节对照：两边一致的比例就是这份和弦进行有多稳
+    try {
+      var n = Math.min(mix[0].length, sep.vocals[0].length), acc = new Float32Array(n), ML = mix[0], MR = mix[1] || ML, VL = sep.vocals[0], VR = sep.vocals[1] || VL;
+      for (var i = 0; i < n; i++) acc[i] = (ML[i] + MR[i] - VL[i] - VR[i]) / 2;
+      S.chords = await chordsOn(acc, d);
+    } catch (e) { S.chords = null; }
+    return res;
+  }
+
+  /** 给一条单声道（伴奏轨），沿用整曲上已经数好的拍和小节，逐拍认和弦，再按小节归并 */
+  async function chordsOn(mono, d) {
+    var beats = d.beats || [], bars = d.bars || [], meter = d.meter || 4;
+    if (beats.length < 8 || !bars.length || !d.chords || !d.chords.perBar) return null;
+    var B = await passChroma(mono), C = await passBass(mono, B.tuning);
+    var nb = beats.length, tc = [], bc = [];
+    for (var i = 0; i < nb; i++) {
+      var tb = i + 1 < nb ? beats[i + 1] : beats[i] + (beats[i] - beats[i - 1]);
+      tc.push(norm12(chromaRange(B.chroma, B, beats[i], tb)));
+      bc.push(norm12(chromaRange(C.chroma, C, beats[i], tb)));
+    }
+    var tonalE = beats.slice(0, -1).map(function (t, j) { return meanRange(B.energy, B, t, beats[j + 1]); });
+    var seq = recognizeChords(beats, tc, bc, tonalE);
+    // 小节 → 这一小节里占多数的和弦（和整曲那边同一个归并办法的简化版：一小节一个）
+    var perBar = bars.map(function (bar) {
+      var cnt = {}, best = -1, bn = 0;
+      for (var j = 0; j < seq.length; j++) {
+        if (beats[j] < bar.t0 - 0.02 || beats[j] >= bar.t1 - 0.02) continue;
+        var c = seq[j]; cnt[c] = (cnt[c] || 0) + 1;
+        if (cnt[c] > bn) { bn = cnt[c]; best = c; }
+      }
+      return chordName(best);
+    });
+    var mixBars = d.chords.perBar, both = 0, same = 0;
+    perBar.forEach(function (c, k) {
+      var m = mixBars[k] && mixBars[k][0];
+      if (!m || m === 'N' || c === 'N') return;
+      both++; if (m === c) same++;
+    });
+    return { perBar: perBar, bars: both, agree: both ? Math.round(same / both * 100) / 100 : null, tuning: Math.round(B.tuning) };
+  }
+
+  /**
+   * 段落叫什么，整曲分析是按和声、响度、鼓来猜的，不知道哪里有人唱。人声轨上量出每一段唱了多少之后，改掉两种明显不对的叫法：
+   *   - 叫“间奏”（interlude / other）的段落里有四成以上的时间在唱：它是唱段。紧接着就是副歌的改叫预副歌，其余改叫主歌
+   *   - 叫“主歌 / 预副歌”的段落里几乎没人唱（不到 5%，且不短于 6 秒）：开头连着前奏的并进前奏，其余改叫间奏；
+   *     开头连着前奏、没人唱的“间奏”也并进前奏
+   * 副歌和桥段不动（舞曲的副歌可以是没有人声的 Drop）。只在这首歌确实有人声（唱了 10 秒以上）时才改；原来的叫法留在 roleMix
+   */
+  function syncRoles(d, S) {
+    var secs = d.sections || [], L = (S && S.levels) || [], V = S && S.vocal;
+    if (!V || !V.present || !(V.sung >= 10) || L.length !== secs.length) return;
+    var lead = true;                                  // 还在开头那几段没人唱的段落里
+    secs.forEach(function (s, i) {
+      var sung = L[i] ? L[i].sung : null, role = s.role, to = null;
+      if (sung == null) { lead = false; return; }
+      if ((role === 'other' || role === 'interlude') && sung >= 0.4) to = secs[i + 1] && secs[i + 1].role === 'chorus' ? 'pre' : 'verse';
+      else if ((role === 'verse' || role === 'pre') && sung < 0.05 && s.end - s.start >= 6) to = lead ? 'intro' : 'interlude';
+      else if ((role === 'other' || role === 'interlude') && sung < 0.05 && lead) to = 'intro';      // 人声进来之前、紧跟着前奏的间奏，还是前奏
+      if (to && to !== role) { s.roleMix = role; s.role = to; }
+      if (s.role !== 'intro') lead = false;
+    });
+  }
+
+  /**
+   * 整曲上的“踩镲”一行其实是高频带的起音：人声的辅音、沙锤、镲都算在里面。
+   * 伴奏轨上 6 kHz 以上几乎没有新能量（比全频低 28 dB 以上）时，那一行就不是踩镲：
+   * 给鼓型标上 noHats（读数本身不动），写字的地方据此不再报踩镲的细分，免得一边写“没有踩镲”一边写“踩镲四分”
+   */
+  function syncHats(d, S) {
+    var D = S && S.drumSound;
+    if (!D || !(D.contrast >= 3) || !(D.hats <= -28)) return;
+    var fix = function (p) { if (p) p.noHats = true; };
+    fix(d.pattern);
+    (d.sections || []).forEach(function (s) { fix(s.pattern); });
+  }
+
+  function syncMelody(d, S) {
+    var V = S && S.voice, m = d.melody;
+    if (!V || !m || !m.present || !V.range) return;
+    var R = V.range, rd = Math.round, by = R.bySection || [], secs = d.sections || [], hiSec = -1;
+    secs.forEach(function (s, i) { if (R.hiAt >= s.start && R.hiAt < s.end) hiSec = i; });
+    d.melodyMix = m;
+    d.melody = Object.assign({}, m, {
+      source: 'vocal-stem',
+      // lo / hi 是按时值的 5% / 95% 分位（和原来的定义一样），min / max 是站得住的最低、最高音
+      lo: rd(R.p5), hi: rd(R.p95), min: rd(R.lo), max: rd(R.hi), median: rd(R.median), span: rd(R.p95) - rd(R.p5),
+      vibrato: { share: V.vibrato.share, rate: V.vibrato.rate, extent: V.vibrato.extent },
+      peak: { midi: rd(R.hi), t: R.hiAt, section: hiSec },
+      sections: secs.map(function (s, i) {
+        var b = by[i], old = (m.sections || [])[i] || {}, L = (S.levels || [])[i];
+        return b ? { voiced: L ? L.sung : old.voiced, lo: rd(b.lo), hi: rd(b.hi), median: rd(b.median), density: old.density }
+          : { voiced: L ? L.sung : 0, lo: null, hi: null, median: null, density: old.density };
+      })
+    });
+  }
+
   var api = {
-    deepListen: deepListen, NOTE: NOTE, CHORDS: CHORDS,
+    deepListen: deepListen, withStems: withStems, NOTE: NOTE, CHORDS: CHORDS,
     // 进度条旁边的说明可以按这几个分界换字：总览 → 三遍细听 → 拍子段落 → 旋律 → 配器 → 空间
     STAGES: { one: P_ONE, passes: P_C, grid: P_GRID, melody: P_MEL, timbre: P_TIM },
-    _internals: { segment: segment, nameSections: nameSections,
+    _internals: { segment: segment, nameSections: nameSections, syncRoles: syncRoles, syncHats: syncHats, syncMelody: syncMelody,
       recoverFloor: recoverFloor, patternOf: patternOf,
       keyContext: keyContext,
       trackBeats: trackBeats, describePattern: describePattern, recognizeChords: recognizeChords, progressionOf: progressionOf, harmonicLoop: harmonicLoop, swingOf: swingOf, estimateTempo: estimateTempo, tempoChange: tempoChange, beatOnset: beatOnset, passTransient: passTransient, hasKit: hasKit, percShareOf: percShareOf }

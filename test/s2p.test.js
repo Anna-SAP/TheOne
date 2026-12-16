@@ -397,7 +397,8 @@ test('示例：依据表的每个类别都有中文名；“我听这几层”�
   for (const { spec, w, wf } of await runs()) {
     for (const t of w.tags.concat(wf.tags)) assert.ok(s2p.GROUP_ZH[t.group], `${spec.name}: 类别 ${t.group} 没有中文名`);
     for (const b of w.blocks) {
-      if (b.id === 'genre' || b.id === 'limits') continue;
+      // 最前面那一块说的是这次有没有分轨、结论有多大把握，不是“听”的某一层
+      if (b.id === 'genre' || b.id === 'limits' || b.id === 'evidence') continue;
       assert.ok(names.includes(b.title), `${spec.name}: 解读块“${b.title}”不在“我听这几层”里`);
     }
     const text = id => { const b = w.blocks.find(x => x.id === id); return b ? [b.lead].concat(b.body).join('\n') : ''; };
@@ -520,15 +521,32 @@ test('示例：三首 × 五种人声选择，卡片顺序都对；半宽的卡�
   }
 });
 
-test('页面文案只说量得到的：配器只列四类家族，不提没写进描述的滤波扫频，底部仍写着不上传', () => {
+test('页面文案只说量得到的：配器分两种情况写（分轨时在伴奏轨上认，整曲分析时只有四类家族），不提没写进描述的滤波扫频，底部仍写着不上传', () => {
   const fs = require('node:fs'), path = require('node:path');
   const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
   const foot = /<p data-for="s2p"[^>]*>([\s\S]*?)<\/p>/.exec(html)[1];
   const layers = Object.fromEntries(s2p.LAYERS);
+  // 整曲分析（没能分轨）时，乐器只按声学特征推断这四类家族：两处文案都要写明是哪四类、在什么情况下
   for (const fam of ['钢琴', '失真吉他', 'Pad', '合成器主音']) {
     assert.ok(layers['配器'].includes(fam), '我听这几层：配器缺 ' + fam);
     assert.ok(foot.includes(fam), '页脚缺 ' + fam);
   }
+  assert.match(layers['配器'], /没能分轨时，只按声学特征推断[^。]*四类家族/);
+  assert.match(foot, /改用整曲分析[^。]*乐器只按声学特征推断[^。]*四类家族/);
+  // 分轨时乐器由声音类别模型在伴奏轨上认：页脚列出的每一类都是模型里真有的类别，不多承诺
+  const INST_ZH = { 钢琴: 'piano', 风琴: 'organ', 合成器: 'synthesizer', 吉他: 'guitar', 贝斯: 'bass', 鼓和镲: 'drums', 小提琴: 'violin', 大提琴: 'cello', 长笛: 'flute', 单簧管: 'clarinet',
+    萨克斯: 'saxophone', 小号: 'trumpet', 长号: 'trombone', 手风琴: 'accordion', 班卓琴: 'banjo', 曼陀林: 'mandolin', 尤克里里: 'ukulele', 音板类打击乐: 'mallet_percussion' };
+  const listed = /能认约 20 类：([^）]+)）/.exec(foot)[1].split('、');
+  const classes = require('../js/tagdata.js').probe.classes;
+  assert.equal(classes.length, 20);
+  for (const zh of listed) assert.ok(INST_ZH[zh] && classes.includes(INST_ZH[zh]), '页脚列了模型里没有的乐器：' + zh);
+  assert.ok(classes.includes('cymbals') && classes.includes('voice'));
+  assert.match(layers['配器'], /在伴奏轨上逐个时间窗听有哪些乐器/);
+  assert.match(layers['旋律与人声'], /先在本机把人声和伴奏分开/);
+  // 分离、置信度和降级都要写明；模型是从本站下载的，体积写出来
+  assert.match(foot, /每条结论都带证据的时间、测量值和置信度/);
+  assert.match(foot, /设备跑不动或分离失败时自动改用整曲分析，并标明哪些结论因此变弱/);
+  assert.match(foot, /只会从本站下载[^。]*约 17\.5 MB/);
   for (const text of [foot, s2p.LAYERS.map(l => l.join('')).join('')]) {
     assert.ok(!/扫频/.test(text), '滤波扫频没有写进描述，不该在文案里承诺');
     assert.ok(!/上升音效/.test(text), '和解读正文同一个叫法：上扬音效');
@@ -540,4 +558,92 @@ test('页面文案只说量得到的：配器只列四类家族，不提没写�
   const lede = /<main id="view-s2p"[\s\S]*?<p class="lede">([\s\S]*?)<\/p>/.exec(html)[1];
   assert.match(lede, /浏览器里/);
   assert.match(lede, /制作人描述/);
+});
+
+// ---- 分离的进度、结果页顶部的说明、逐项结论的表 ----
+
+test('分离那一行的说明：下载写出已下 / 总共多少 MB 并说明只下一次；分离和识别写第几段、还要多久', () => {
+  assert.equal(s2p.sepStageText(null), '准备分离人声和伴奏');
+  assert.equal(s2p.sepStageText({ phase: 'download', loaded: 4e6, total: 17468018 }), '下载分离模型 4.0 / 17.5 MB（只在第一次下载，之后走浏览器缓存）');
+  assert.equal(s2p.sepStageText({ phase: 'download' }), '下载分离模型');
+  assert.equal(s2p.sepStageText({ phase: 'init' }), '启动分离引擎');
+  assert.equal(s2p.sepStageText({ phase: 'separate', done: 3, segments: 24, eta: 12.4 }), '分离人声和伴奏：第 3 / 24 段，大约还要 12 秒');
+  assert.equal(s2p.sepStageText({ phase: 'separate', done: 23, segments: 24, eta: 1.2 }), '分离人声和伴奏：第 23 / 24 段', '只剩一两秒就不写还要多久');
+  assert.equal(s2p.sepStageText({ phase: 'tag', done: 10, segments: 98 }), '识别乐器和声音类别：10 / 98 个时间窗');
+  assert.match(s2p.sepStageText({ phase: 'stems' }), /^分轨分析/);
+  assert.equal(s2p.sepStageText({ phase: 'wait' }), '分好了，等整曲听完');
+  assert.equal(s2p.sepStageText({ phase: 'nope' }), '准备分离人声和伴奏');
+});
+
+test('分离那一行的进度条：下载 → 启动 → 分离 → 识别 → 分轨分析，一路只增不减，最后到 1', () => {
+  const steps = [];
+  for (const phase of ['download', 'init', 'separate', 'tag', 'wait', 'stems']) for (const ratio of [0, 0.5, 1]) steps.push(s2p.sepRatio({ phase, ratio }));
+  for (let i = 1; i < steps.length; i++) assert.ok(steps[i] >= steps[i - 1] - 1e-12, `第 ${i} 步倒退了：${steps[i - 1]} → ${steps[i]}`);
+  assert.equal(steps[0], 0);
+  assert.equal(steps[steps.length - 1], 1);
+  assert.ok(Math.abs(s2p.sepRatio({ phase: 'separate', ratio: 0.5 }) - 0.45) < 1e-9);
+  assert.equal(s2p.sepRatio({ phase: 'separate', ratio: 7 }), 0.7, '比例越界也夹在这一段里');
+  assert.equal(s2p.sepRatio({ phase: 'separate', ratio: NaN }), 0.2);
+  assert.equal(s2p.sepRatio(null), 0);
+  assert.equal(s2p.sepRatio({ phase: 'x', ratio: 1 }), 0);
+});
+
+test('结果页顶部的说明：分轨成功、分得不干净、没有分轨（自动降级）各说各的；能重试的原因才给重试', () => {
+  const notes = ['第一句', '第二句'];
+  const ok = s2p.separationNotice({ mode: 'stems', notes, quality: { tier: 'good', sdr: 8.2 } }, { ok: true });
+  assert.deepEqual([ok.kind, ok.retry], ['ok', false]);
+  assert.match(ok.title, /^已自动分离出人声和伴奏/);
+  assert.deepEqual(ok.lines, notes);
+  assert.equal(s2p.separationNotice({ mode: 'stems', notes, quality: { tier: 'fair' } }).kind, 'ok');
+  const weak = s2p.separationNotice({ mode: 'stems', notes, quality: { tier: 'poor', sdr: 4.1 } }, { ok: true });
+  assert.equal(weak.kind, 'weak');
+  assert.match(weak.title, /分得不干净/);
+  assert.match(weak.title, /低置信度/);
+  // 没有分轨：标题写明已经自动改用整曲分析、哪一类结论变弱；不是只抛一个错
+  for (const reason of ['download', 'corrupt', 'init', 'crash', 'slow', 'skipped', 'analysis']) {
+    const n = s2p.separationNotice({ mode: 'mix', notes }, { ok: false, reason });
+    assert.deepEqual([n.kind, n.retry], ['degraded', true], reason);
+    assert.match(n.title, /已自动改用整曲分析/);
+    assert.match(n.title, /人声和配器的结论变弱/);
+    assert.deepEqual(n.lines, notes);
+  }
+  // 重试也没用的原因（浏览器不支持、内存不够、太长、本地文件、你自己取消）：不给重试
+  for (const reason of ['unsupported', 'memory', 'long', 'local', 'cancelled']) assert.equal(s2p.separationNotice({ mode: 'mix', notes }, { ok: false, reason }).retry, false, reason);
+  const demoN = s2p.separationNotice({ mode: 'mix', notes }, { ok: false, reason: 'demo' });
+  assert.deepEqual([demoN.kind, demoN.retry], ['info', false]);
+  assert.match(demoN.title, /示例曲目没有做分离/);
+  // 旧结果没有这份数据：不抛错
+  const none = s2p.separationNotice(undefined, undefined);
+  assert.deepEqual([none.kind, none.lines.length], ['degraded', 0]);
+});
+
+test('逐项结论按分区分组，每组数出高 / 中 / 低各几条；证据的时间写成 0:18–0:27，整曲范围写“全曲”', () => {
+  const rows = [
+    { id: 'a', area: 'vocal', areaZh: '人声', level: 'high' }, { id: 'b', area: 'vocal', areaZh: '人声', level: 'low' }, { id: 'c', area: 'vocal', areaZh: '人声', level: 'medium' },
+    { id: 'd', area: 'arrangement', areaZh: '编曲：乐器与进出', level: 'medium' }, { id: 'e', area: 'harmony', areaZh: '和声', level: 'high' }
+  ];
+  const g = s2p.findingGroups(rows);
+  assert.deepEqual(g.map(x => [x.area, x.title, x.rows.length]), [['vocal', '人声', 3], ['arrangement', '编曲：乐器与进出', 1], ['harmony', '和声', 1]]);
+  assert.deepEqual(g[0].counts, { high: 1, medium: 1, low: 1 });
+  assert.deepEqual(s2p.findingGroups(null), []);
+  assert.equal(s2p.evidenceSpan({ t0: 17.5, t1: 26.9 }, 244), '0:18–0:27');
+  assert.equal(s2p.evidenceSpan({ t0: 0, t1: 243.7 }, 244), '全曲');
+  assert.equal(s2p.evidenceSpan({ t0: 0, t1: 12 }, 244), '0:00–0:12', '从头开始但不是整曲');
+  assert.equal(s2p.evidenceSpan({ t0: 92.5, t1: 93.2 }, 244), '1:33', '不到一秒的证据只写一个时间点');
+  assert.equal(s2p.evidenceSpan({ t0: 59.6, t1: 60.4 }, 244), '1:00');
+  assert.equal(s2p.evidenceSpan(null, 244), '');
+  assert.equal(s2p.evidenceSpan({ t0: 3 }, 244), '');
+});
+
+test('试听一条证据：够 3 秒的照原样放；太短的前后放宽到 3 秒，不会放到 0 秒以前', () => {
+  assert.deepEqual(s2p.evidencePlay({ t0: 18, t1: 26 }), { start: 18, len: 8 });
+  assert.deepEqual(s2p.evidencePlay({ t0: 92.5, t1: 93.2 }), { start: 91.4, len: 3 });
+  assert.deepEqual(s2p.evidencePlay({ t0: 0.2, t1: 0.9 }), { start: 0, len: 3 });
+  assert.deepEqual(s2p.evidencePlay({ t0: 10, t1: 10 }), { start: 8.8, len: 3 }, '起止相同也当半秒算');
+});
+
+test('依据表的类别名：分轨之后多出来的类别（和声、编曲、背景音…）也都有中文名', () => {
+  const evidence = require('../js/evidence.js');
+  for (const area of evidence.AREA_ORDER) assert.ok(s2p.GROUP_ZH[area], `分区 ${area} 当类别用时没有中文名`);
+  for (const g of ['genre', 'tempo', 'key', 'rhythm', 'sound', 'form', 'vocal', 'melody', 'instrument', 'space', 'arrange', 'harmony', 'elevate']) assert.ok(s2p.GROUP_ZH[g], g);
 });

@@ -48,7 +48,6 @@
   }
 
   function percent(x) { return Math.round(100 * x) + '%'; }
-  function cap(s) { return s.charAt(0).toUpperCase() + s.slice(1); }
   function ascii(s) { return s.replace(/♭/g, 'b').replace(/♯/g, '#'); }
   function meanOf(sections, read) {
     var total = 0, bars = 0;
@@ -263,136 +262,7 @@
     return out;
   }
 
-  // 从最终入选的描述词写一段可独立复制的双语文字。避免把“加一层”当成“换一个人”。
-  function describe(F, style, groove) {
-    var en = [], zh = [], A = F.details;
-    function say(a, b) { en.push(a); zh.push(b); }
-    function by(slot) { return style.filter(function (x) { return x.slot === slot; }); }
-    function item(id) { return style.find(function (x) { return x.detail === id; }); }
-    function confirmed(id) { return style.find(function (x) { return x.voiceField === id; }); }
-    function list(items, lang) { return items.map(function (t) { return t[lang]; }).join(lang === 'en' ? ', ' : '、'); }
-    var voice = by('vocal').find(function (x) { return x.user && !x.voiceField; });
-    var spoken = voice && voice.en !== 'instrumental';
-    var edm = F.primary.family === 'edm', hook = edm ? 'drop' : 'chorus', hz = edm ? 'Drop' : '副歌';
-    var tempo = style.find(function (x) { return x.isTempo; }), key = style.find(function (x) { return x.isKey; });
-    var mood = by('mood').slice(0, 2), meter = style.find(function (x) { return x.en === '3/4 time' || x.en === '4/4 time'; });
-    var basics = [tempo, meter && { en: meter.en.split(' ')[0], zh: meter.zh }, key].filter(Boolean);
-    // 鼓进来的位置按 prompt.js 量到的那一段（F.drumEntry）：前奏一过鼓就进，才说“前奏后鼓进来”；
-    // 抒情歌常常两段主歌都不带鼓，那时要说鼓等到哪一段才进，不能和“主歌不带鼓”打架
-    var genre = F.primary, first = F.secs[0], entry = F.drumEntry || null;
-    var drums = F.drums && first && first.role === 'intro' && first.drums < 0.35 && !!entry && entry.index === 1;
-    var lateDrums = F.drums && first && first.drums < 0.35 && !!entry && entry.index >= 2;
-    var acts = confirmed('delivery'), tone = confirmed('tone'), lang = confirmed('language');
-    var rap = acts && (acts.choice === 'melodicRap' || acts.choice === 'rap'), instrumental = voice && !spoken;
-    var head = rap ? acts.en + ' meets ' + genre.en : genre.en;
-    var feel = mood.length ? mood.map(function (t) { return t.en; }).join(' and ') : '';
-    say(cap(head) + (basics.length ? ', ' + list(basics, 'en') : '') + (feel ? '. The feel is ' + feel : '') + '.',
-      genre.zh.replace(/（.*$/, '') + (rap ? '融合' + acts.zh : '') + (basics.length ? '，' + list(basics, 'zh') : '') + (mood.length ? '，' + list(mood, 'zh') : '') + '。');
-    if (item('cycle')) {
-      var t = loopText(A.loop);
-      var roots = A.loop.bass && A.loop.bass.every(function (n, i) { return A.loop.chords[i].replace(/m$/, '') === n; });
-      say('The harmony follows a' + (A.loop.bars === 8 ? 'n ' : ' ') + t.en +
-        (item('bassLine') ? (roots && !A.loop.descending ? ', with the bass following the roots' : ', with the bass ' + (A.loop.descending ? 'descending' : 'moving') + ' through ' + ascii(A.loop.bass.join('–'))) : '') + '.',
-        '和声循环为 ' + t.zh + (item('bassLine') ? (roots && !A.loop.descending ? '，低音跟随和弦根音' : '，低音' + (A.loop.descending ? '依次下行至 ' : '依次为 ') + A.loop.bass.join('–')) : '') + '。');
-    } else {
-      var h = by('harmony').filter(function (x) { return !x.isKey; }).slice(0, 2);
-      if (h.length) say(cap(list(h, 'en')) + '.', list(h, 'zh') + '。');
-    }
-    var counted = F.reliable && !F.free && !F.changing && first && first.bars > 0;
-    var bars = counted ? first.bars + '-bar ' : '', count = counted ? first.bars + ' 小节' : '';
-    if (item('chip') && A.dance.opening) {
-      say('A bright, staccato square-wave synth gives the ' + bars + 'intro an 8-bit arcade feel' +
-        (drums ? ' before the kick comes in' : '') + '.',
-        '开场的合成器短句明亮跳跃，带有 8-bit 游戏机般的方波音色' + (drums ? '，' + count + '后底鼓进入' : '') + '。');
-    } else if (item('riff') && A.mutedIntro) {
-      say('A palm-muted electric guitar riff sets the pulse' + (drums ? ' through the ' + bars + 'intro before the drums enter' : ' from the start') + '.',
-        (drums ? count + '前奏' : '开头') + '用电吉他闷音短句立住拍子' + (drums ? '，随后鼓组进入' : '') + '。');
-    } else if (drums && counted) {
-      say('The drums enter after a' + (first.bars === 8 ? 'n ' : ' ') + bars + 'intro.', '前奏过了 ' + count + '，鼓组才加入。');
-    } else if (lateDrums) {
-      var inBars = counted && entry.bars > 0;
-      say('The drums hold back until the ' + entry.en + (inBars ? ', ' + entry.bars + ' bars in' : '') + '.',
-        '鼓组一直等到' + entry.zh + '才加入' + (inBars ? '（前面 ' + entry.bars + ' 小节没有鼓）' : '') + '。');
-    }
-    var parts = by('instrument').filter(function (x) { return !x.detail || (x.detail === 'riff' && !A.mutedIntro) || (x.detail === 'chip' && !A.dance.opening); }).slice(0, 3);
-    if (parts.length) say('The arrangement features ' + list(parts, 'en') + '.', '配器突出' + list(parts, 'zh') + '。');
-    if (F.pulseOnly || (F.drums && F.hasPattern)) say(groove.en, groove.zh.replace(/^律动是底鼓/, '底鼓'));
-    else if (!F.drums && !F.quiet) say('No clear drum pattern stands out.', '听不到明确的鼓型。');
-    var sungLift = spoken && item('lift') && (!F.line || F.line.kind !== 'inst') && !tone && !acts && !confirmed('layers') && !confirmed('adlibs');
-    var fastLine = spoken && item('fast') && !tone && !acts && !confirmed('layers') && !confirmed('adlibs');
-    if (spoken) {
-      var notes = [!rap && acts, confirmed('layers'), confirmed('adlibs')].filter(Boolean);
-      var lead = cap(voice.en) + (lang ? ' in ' + lang.en.replace(/ lyrics$/, '') : '');
-      var sound = voice.zh + (lang ? '用' + lang.zh : '') + (tone ? '，音色' + tone.zh : '');
-      var words = notes.map(function (x) { return x.en; });
-      var extras = words.length < 3 ? words.join(' and ') : words.slice(0, -1).join(', ') + ', and ' + words[words.length - 1];
-      if (fastLine) say(lead + ' shift into a clipped, speech-like cadence.', sound + '有一段音节紧凑、近似说话的节奏处理。');
-      else if (sungLift) say(lead + ' move from tightly spaced verse phrases to a higher hook.', sound + '，主歌短句紧凑，' + hz + '旋律向高音区展开。');
-      else if (acts && acts.choice === 'singAndRap') {
-        var additions = notes.slice(1);
-        say(lead + (tone ? ', with ' + tone.en + ',' : '') + ' alternate between melodic singing and rap verses' +
-          (additions.length ? ', joined by ' + additions.map(function (x) { return x.en; }).join(' and ') : '') + '.',
-          sound + '，' + acts.zh + (additions.length ? '，配有' + list(additions, 'zh') : '') + '。');
-      } else say(lead + (tone ? ' have ' + tone.en : '') + (extras ? (tone ? ', with ' : ' with ') + extras : '') + '.',
-        sound + (notes.length ? '，带有' + list(notes, 'zh') : '') + '。');
-    } else if (voice) say('Instrumental throughout.', '全曲为纯音乐。');
-    var melody = by('melody').concat(by('vocal'), by('lead')).filter(function (x) { return !x.detail && !x.user; }).slice(0, 2);
-    if (melody.length) say(cap(list(melody, 'en')) + '.', list(melody, 'zh') + '。');
-    if (item('fast') && !fastLine) {
-      if (instrumental || rap || (acts && acts.choice === 'singAndRap')) say('Short, repeated notes cluster around a single pitch.', '密集的短音集中在同一音高附近。');
-      else say('One passage packs short, closely pitched notes into a speech-like rhythm.', '其中一段音高集中，短音密集，节奏近似口语。');
-    }
-    if (item('breaks')) say('The kick drops out in the breaks, then returns on every beat.', '间歇段抽掉底鼓，进入' + hz + '时再恢复四踩。');
-    if (item('return')) {
-      var hits = A.dance.returns;
-      var where = hits.length === 2 && hits.every(function (s, i) {
-        return F.secs.filter(function (q) { return q.role === 'chorus'; })[i] === s;
-      });
-      say('The opening synth hook returns in ' + (where ? 'the first two ' : 'the ') + (hits.length > 1 ? pluralHook(hook) : hook) + '.',
-        '前奏里的合成器动机在' + (where ? '前两次' : '') + hz + '重现。');
-    }
-    if (item('chant')) say('A wider' + (instrumental ? ' melodic hook' : ', chant-like refrain') +
-      ' repeats in ' + A.context.singalong.bars + '-bar phrases near the end.',
-      '尾段声场展开，每 ' + A.context.singalong.bars + ' 小节重复一句' + (instrumental ? '' : '齐唱般的') + '旋律。');
-    if (!sungLift && item('lift')) say('Tightly spaced verse phrases give way to a higher hook.', '主歌短句紧凑，' + hz + '的旋律抬向更高的音区。');
-    if (item('tail')) say('Additional layers accent the second half of the bar in the pre-chorus.', '预副歌里，叠层多出现在小节的后半段。');
-    if (item('layers')) {
-      var vocalLine = spoken && (!F.line || F.line.kind !== 'inst');
-      say((vocalLine ? 'The vocal' : 'The lead') + ' stays centred as matching layers spread out to the sides in the ' + hook + '.',
-        (vocalLine ? '主唱' : '主线') + '保持居中，到了' + hz + '，两侧的同音叠层更明显。');
-    }
-    if (item('open')) {
-      say(A.openHook ? 'Overdriven power chords ring out across the ' + hook + (item('wide') ? ', opening up the stereo field' : '') + '.' : 'The muted riff alternates with ringing overdriven chords.',
-        A.openHook ? hz + '的过载电吉他拉长五度和弦' + (item('wide') ? '，声场比主歌更宽' : '') + '。' : '闷音短句与放响的过载和弦交替出现。');
-    } else if (item('wide') && !item('layers')) say('The stereo field widens from verse to ' + hook + '.', '从主歌到' + hz + '，声场向两侧展开。');
-    if (F.loop) say('One repeating section carries the track.', '全曲围绕一个段落循环。');
-    else if (F.lift >= 4) say('The ' + hook + ' hits markedly harder than the verses.', hz + '比主歌有明显的力度跃升。');
-    if (item('kicks')) {
-      var positions = item('kicks').positions;
-      say((item('repeat') ? 'The hook repeats with ' : 'The last ' + hook + ' adds ') +
-        (positions.length === 1 ? 'an extra kick on beat ' : 'extra kicks on beats ') + positions.join(' and ') + '.',
-        (item('repeat') ? '最后两遍' + hz + '连在一起，' : '') + item('kicks').zh + '。');
-    } else if (item('repeat')) say('Two ' + pluralHook(hook) + ' run back to back near the end.', '最后两遍' + hz + '紧接着出现。');
-    var mix = by('mix').slice(0, 3);
-    if (F.wLow != null && F.wLow <= 0.06 && F.wMid >= 0.18 && F.wHi >= 0.2 && !F.noise) {
-      say('The low end stays tight in the centre beneath wide mids and highs.', '低频收在中央，中高频向左右铺开。');
-    } else if (mix.length) say(cap(list(mix, 'en')) + '.', list(mix, 'zh') + '。');
-    var end = F.space && F.space.ending;
-    var briefTail = end && end.kind === 'ringout' && end.shortTail && !F.quiet;
-    if (item('exposed')) say('The backing falls away to expose the final line' + (briefTail ? ', which fades into a short tail' : '') + '.',
-      '伴奏收薄，突出最后一句' + (briefTail ? '，只留下短暂余响' : '') + '。');
-    if (end && !F.quiet) {
-      if (briefTail) {
-        if (!item('exposed')) say('The last note leaves a short tail.', '末音留下短暂的余响。');
-      }
-      else if (end.kind === 'ringout') say(end.fastStop ? 'A sharp stop leaves a short decaying tail.' : 'The final notes ring out.', end.fastStop ? '齐收后只留下短短的余响。' : '最后的音自然延响。');
-      if (end.kind === 'fade') say('The track fades out.', '全曲淡出收尾。');
-      if (end.kind === 'cold') say('The ending cuts off abruptly.', '结尾干脆切断。');
-    }
-    return { en: en.join(' '), zh: zh.join('') };
-  }
-
-  var api = { VOICE_DETAILS: VOICE_DETAILS, inspect: inspect, addedKicks: addedKicks, loopText: loopText, sectionTags: sectionTags, describe: describe };
+  var api = { VOICE_DETAILS: VOICE_DETAILS, inspect: inspect, addedKicks: addedKicks, loopText: loopText, sectionTags: sectionTags };
   root.TheOne = root.TheOne || {};
   root.TheOne.producer = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

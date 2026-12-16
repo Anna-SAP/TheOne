@@ -731,6 +731,7 @@
 
   var api = {
     analyzeTrack: analyzeTrack, SAMPLE_RATE: SR,
+    resample: resample,
     _internals: { detectKey: detectKey, rhythm: rhythm, kWeight: kWeight, toLufs: toLufs, percentile: percentile, KS_MAJOR: KS_MAJOR, KS_MINOR: KS_MINOR, NOTE: NOTE }
   };
   root.TheOne = root.TheOne || {};
