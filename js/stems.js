@@ -223,8 +223,19 @@
     }
     var byId = {};
     list.forEach(function (x) { byId[x.id] = x; });
+    // 几件乐器并成一条时间线（小提琴 + 大提琴 = 弓弦乐）：每个窗取其中最高的一档再连成段，同一个窗、同一段时间不会算两遍
+    function union(ids) {
+      var idx = ids.map(function (id) { return P.classes.indexOf(id); }).filter(function (c) { return c >= 0; });
+      if (idx.length < 2) return null;
+      var lv = rows.map(function (_, k) { var m = 0; idx.forEach(function (c) { if (levels[c][k] > m) m = levels[c][k]; }); return m; });
+      var spans = spansOf(rows, lv, hop, duration), very = 0, strong = 0, clear = 0, weak = 0, covered = 0;
+      lv.forEach(function (v) { if (v >= 4) very++; if (v >= 3) strong++; if (v >= 2) clear++; if (v >= 1) weak++; });
+      spans.forEach(function (sp) { covered += sp.t1 - sp.t0; });
+      return { ids: ids, very: very, strong: strong, clear: clear, weak: weak, windows: rows.length, spans: spans, coverage: r2(covered / Math.max(1, duration)),
+        auc: Math.max.apply(null, idx.map(function (c) { return P.auc[c]; })) };
+    }
     return {
-      window: win, hop: hop, windows: rows.length, quietWindows: quiet, list: list, byId: byId,
+      window: win, hop: hop, windows: rows.length, quietWindows: quiet, list: list, byId: byId, groups: { strings: union(['cello', 'violin']) },
       qualifiers: {
         piano: rawOver('piano', ['Piano', 'Electric piano', 'Keyboard (musical)']),
         guitar: rawOver('guitar', ['Guitar', 'Acoustic guitar', 'Electric guitar', 'Steel guitar, slide guitar', 'Bass guitar']),

@@ -238,7 +238,7 @@ test('Style 里的每个词都对应一条中高置信度的结论；同一件�
     assert.ok(w.prompts.producer.en.includes(bpm + ' BPM'));
     assert.ok(w.prompts.suno.full.includes('A minor') && w.prompts.producer.en.includes('A minor'));
     assert.ok(w.prompts.suno.full.includes('vocal range A4-A5') && w.prompts.producer.en.includes('The voice spans A4–A5'));
-    assert.ok(w.prompts.suno.full.includes('electric guitar') && /Electric guitar at 0:1\d/.test(w.prompts.producer.en), w.prompts.producer.en);
+    assert.ok(w.prompts.suno.full.includes('electric guitar') && /Electric guitar heard clearly at 0:1\d/.test(w.prompts.producer.en), w.prompts.producer.en);
   }
 });
 
@@ -383,7 +383,7 @@ test('乐器的结论：时间线、叫法、打折的原因都写在数据里�
   assert.deepEqual([g.measures.windowsVery, g.measures.windowsStrong, g.measures.windowsClear], [4, 6, 8]);
   assert.equal(g.source, 'model');
   assert.ok(g.evidence.length >= 1 && g.evidence[0].t0 >= 10 && g.evidence[0].t1 <= 62, JSON.stringify(g.evidence));
-  assert.match(g.claimEn, /^Electric guitar at 0:1\d–\d:\d\d \(first in /);
+  assert.match(g.claimEn, /^Electric guitar heard clearly at 0:1\d–\d:\d\d \(first in /);
   assert.ok(Math.abs(g.measures.headProb - 0.3) < 0.01);
   // 钢琴和电钢琴的概率接近：只说“键盘”，并写明为什么
   const k = byId(w, 'inst.piano');
@@ -397,6 +397,10 @@ test('乐器的结论：时间线、叫法、打折的原因都写在数据里�
   assert.equal(s.level, 'medium');
   assert.ok(!byId(w, 'inst.cello') && !byId(w, 'inst.violin'));
   assert.deepEqual([s.measures.celloWindows, s.measures.violinWindows], [3, 2]);
+  // 两件乐器有两个窗是重叠的：并起来是 3 个窗、一段时间，不把同一段时间算两遍
+  assert.equal(s.measures.windowsClear, 3);
+  assert.equal(s.evidence.length, 1);
+  assert.match(s.claim, /里 3 个听出/);
   // 进来的先后按时间排：键盘（开头）→ 人声 → 吉他 → … → 弓弦
   const order = /Order of entry: ([^\n]*?)\. /.exec(w.prompts.producer.en)[1].split(' → ').map(x => x.replace(/ \d+:\d\d.*$/, ''));
   assert.deepEqual(order.filter(x => ['keys', 'vocal', 'electric guitar', 'bowed strings'].includes(x)), ['keys', 'vocal', 'electric guitar', 'bowed strings']);
@@ -551,6 +555,31 @@ test('测量值都有中文名：源码里写进结论的每一个测量键，�
   // 写法
   const list = evidence.measureList({ measures: { firstSec: 17.5, share: 0.58, sideVsMidDb: -11.2, lowMidi: 53, rateHz: 6.1, extentCents: 27, femaleProb: 0.314, byModel: 'female', sibilants: 12, hummingPeak: null } }, m => 'N' + m);
   assert.deepEqual(list.map(x => x.text), ['0:18', '58%', '−11.2 dB', 'N53', '6.1 Hz', '±27 音分', '0.31', '女声', '12 个']);
+});
+
+test('单声道文件和清唱：不报伴奏的声像宽度；最低也到不了 E3 的“低音线”不当成贝斯', async () => {
+  const base = prompt.write(await stemRes(), { vocal: 'female' });
+  assert.ok(byId(base, 'space.width'), '立体声、有伴奏：有这一条');
+  assert.notEqual(byId(base, 'bass.line').level, 'low');
+
+  // 单声道（左右完全一样）：没有声像可言
+  const mono = prompt.write(await stemRes((S, res) => { res.f.width = 0; }), { vocal: 'female' });
+  assert.ok(!byId(mono, 'space.width'));
+  assert.ok(!byId(mono, 'vocal.layers'));
+  assert.doesNotMatch(allPrompts(mono), /Stereo spread of the accompaniment|side \d+(\.\d)? dB below the centre/);
+
+  // 清唱：伴奏轨几乎是空的，量到的宽度只是分离的残留；32–260 Hz 里跟到的“低音线”是人声的低音区
+  const acap = prompt.write(await stemRes(S => { S.quality.vocShare = 0.97; }), { vocal: 'female' });
+  assert.ok(!byId(acap, 'space.width'));
+  const b = byId(acap, 'bass.line');
+  assert.equal(b.level, 'low');
+  assert.ok(b.caveats.some(c => /不是贝斯/.test(c)), b.caveats.join(' / '));
+  assert.doesNotMatch(acap.prompts.producer.en, /Bass between|low end steps up/);
+
+  // 有伴奏，但这条线最低也在 E3 以上：同样不当贝斯
+  const high = prompt.write(await stemRes((S, res) => { const B = res.d.instruments.bass; B.lo = 54; B.hi = 60; }), { vocal: 'female' });
+  assert.equal(byId(high, 'bass.line').level, 'low');
+  assert.doesNotMatch(high.prompts.producer.en, /Bass between/);
 });
 
 test('小工具：全曲的什么位置、和弦名、调内调外、音名的升降号', () => {

@@ -713,8 +713,9 @@
       var c = instrumentConfidence(x, bleed, id), all = x.coverage >= 0.8;
       var sp = x.spans.slice(0, 4), more = x.spans.length - sp.length, first = sp[0], si = sectionAt(secs, first.t0 + 0.5);
       var times = sp.map(function (z) { return span(z.t0, z.t1); });
-      var whereEn = all ? 'throughout' : 'at ' + times.join(', ') + (more > 0 ? ' and ' + more + ' more' : '');
-      var whereZh = all ? '全曲都在' : '出现在 ' + times.join('、') + (more > 0 ? ' 等 ' + x.spans.length + ' 处' : '');
+      // 时间段是“模型听得清的位置”，不是“只在这些位置演奏”：被别的声部盖住时模型常常听不出，所以措辞不说“出现在”
+      var whereEn = all ? 'throughout' : 'heard clearly at ' + times.join(', ') + (more > 0 ? ' and ' + more + ' more' : '');
+      var whereZh = all ? '全曲都在' : '在 ' + times.join('、') + (more > 0 ? ' 等 ' + x.spans.length + ' 处' : '') + ' 听得清';
       var only = !all && x.spans.length === 1 && si >= 0 && first.t1 <= secs[si].end + 3;
       var roleTag = only && secs[si].role === 'intro' ? [' intro', '前奏的'] : only && secs[si].role === 'outro' ? [' outro', '尾奏的'] : ['', ''];
       // 现有分析已经有同一类乐器的词：保留它的（带奏法），这里不重复出词
@@ -734,7 +735,8 @@
           .concat(c < 0.5 ? ['只在零星的时间窗里过线，可能是碰巧（每个窗有 2%–5% 的误报）'] : [])
           .concat(headFaint(x) ? ['模型自带的同类概率偏低（这些窗平均 ' + n2(x.head.mean) + '；真有这件乐器的样本 95% 在 ' + n2(x.head.p05) + ' 以上）：可能混得很靠后，也可能是音色相近的别的乐器'] : [])
           .concat(x.head && x.head.vetoed ? ['另有 ' + x.head.vetoed + ' 个时间窗的分数也过了线，但模型自己给这类乐器的概率太低（不到 0.01）或者更像竖琴，没有算进来'] : [])
-          .concat(note ? [note] : []).concat(bleed ? ['伴奏轨里还漏着人声，可能影响判断'] : []),
+          .concat(note ? [note] : []).concat(bleed ? ['伴奏轨里还漏着人声，可能影响判断'] : [])
+          .concat(all ? [] : ['没列出的时间不代表这件乐器停了：被别的声部盖住、或者混得靠后的时候，模型常常听不出']),
         detail: '伴奏轨每 10 秒一窗（步长 ' + n0(I.hop) + ' 秒）过声音类别模型；过“误报 5%”那条线算听出',
         entry: all ? { t: 0, en: en, zh: zh, sec: -1 } : { t: first.t0, en: en, zh: zh, sec: si }
       }));
@@ -763,10 +765,19 @@
     }
     // 弓弦：大提琴和小提琴都听出来就并成一条
     if (has('cello') && has('violin')) {
-      var c1 = by.cello, v1 = by.violin, merged = c1.spans.concat(v1.spans).sort(function (a, b) { return a.t0 - b.t0; }), cov = 0;
-      merged.forEach(function (s) { cov += s.t1 - s.t0; });
-      add('strings', 'bowed strings', '弓弦乐', { very: (c1.very || 0) + (v1.very || 0), strong: c1.strong + v1.strong, clear: c1.clear + v1.clear, windows: c1.windows, auc: Math.max(c1.auc, v1.auc), coverage: r2(Math.min(1, cov / dur)), spans: merged },
-        { celloWindows: c1.clear, violinWindows: v1.clear });
+      var c1 = by.cello, v1 = by.violin, U = I.groups && I.groups.strings;
+      if (!U) {
+        // 没有并好的时间线时自己并：重叠或相接的时间段合成一段，窗数按合并后的时长折算，不把同一段时间算两遍
+        var merged = [], cov = 0;
+        c1.spans.concat(v1.spans).sort(function (a, b) { return a.t0 - b.t0; }).forEach(function (sp) {
+          var last = merged[merged.length - 1];
+          if (last && sp.t0 <= last.t1) { last.t1 = Math.max(last.t1, sp.t1); last.peak = Math.max(last.peak, sp.peak); last.windows = Math.max(last.windows, sp.windows, Math.round((last.t1 - last.t0) / (I.hop || 5))); }
+          else merged.push({ t0: sp.t0, t1: sp.t1, peak: sp.peak, windows: sp.windows, clear: sp.clear });
+        });
+        merged.forEach(function (sp) { cov += sp.t1 - sp.t0; });
+        U = { very: Math.max(c1.very || 0, v1.very || 0), strong: Math.max(c1.strong, v1.strong), clear: Math.max(c1.clear, v1.clear), windows: c1.windows, auc: Math.max(c1.auc, v1.auc), coverage: r2(Math.min(1, cov / dur)), spans: merged };
+      }
+      add('strings', 'bowed strings', '弓弦乐', U, { celloWindows: c1.clear, violinWindows: v1.clear });
     } else if (has('cello')) add('cello', 'cello', '大提琴', by.cello);
     else if (has('violin')) add('violin', 'violin', '小提琴', by.violin);
     ['saxophone', 'trumpet', 'trombone', 'flute', 'clarinet', 'accordion', 'mallet_percussion', 'banjo', 'mandolin', 'ukulele'].forEach(function (id) {
@@ -947,14 +958,17 @@
     secs.forEach(function (sc, k) { if (evs.length < 3 && los[k] != null && top != null && los[k] >= top - 2 && k !== stepI) evs.push(ev(sc.start, sc.end, names[k].zh + '：低频 ' + sdb(los[k]) + ' dB')); });
     if (!evs.length) evs.push(ev(0, F.f.duration, '全曲的低频'));
     var hasLegacy = ctx.items.some(function (it) { return it.group === 'instrument' && /bass/.test(it.en); });
-    var tag = hasLegacy ? null : long && perBar <= 1.6 ? (B.roots >= 0.65 ? { en: 'sustained root-note bass', zh: '长音根音贝斯' } : { en: 'sustained bass notes', zh: '长音贝斯' })
+    // 低音线量的是整曲 32–260 Hz 里最突出的音高。最低也到不了 E3 的“低音线”不是贝斯：多半是人声或别的声部的低音区（清唱、无伴奏合唱）
+    var notBass = B.lo >= 52 || !!(ctx.S && ctx.S.quality && ctx.S.quality.vocShare > 0.9);
+    var tag = hasLegacy || notBass ? null : long && perBar <= 1.6 ? (B.roots >= 0.65 ? { en: 'sustained root-note bass', zh: '长音根音贝斯' } : { en: 'sustained bass notes', zh: '长音贝斯' })
       : perBar >= 3 ? { en: 'busy, moving bass line', zh: '密集走动的贝斯线' } : B.roots >= 0.7 ? { en: 'bass follows the chord roots', zh: '贝斯跟着和弦根音走' } : null;
     list.push(make({
       id: 'bass.line', area: 'arrangement', topic: '贝斯', claim: { en: en.join('; ') + '.', zh: zh.join('；') + '。' }, tag: tag, evidence: evs,
       measures: { lowNote: noteZh(B.lo), highNote: noteZh(B.hi), cover: e.cover, notes: e.notes, longShare: e.longShare, newNotesPerBar: r2(perBar), onRoots: B.roots == null ? '—' : B.roots, decayDbPerSec: e.decay },
-      confidence: e.cover >= 0.5 && e.notes >= 40 ? 0.6 : 0.5, source: 'mix', slot: 'instrument', group: 'instrument', pri: 50,
-      entry: stepI >= 0 ? { t: secs[stepI].start, en: 'low end steps up', zh: '低频抬起来', sec: stepI } : null,
-      caveats: ['在整曲的 32–260 Hz 里跟的低音线，底鼓和低音区的键盘也会算进去'], detail: B.why || ''
+      confidence: notBass ? 0.4 : e.cover >= 0.5 && e.notes >= 40 ? 0.6 : 0.5, source: 'mix', slot: 'instrument', group: 'instrument', pri: 50,
+      entry: stepI >= 0 && !notBass ? { t: secs[stepI].start, en: 'low end steps up', zh: '低频抬起来', sec: stepI } : null,
+      caveats: ['在整曲的 32–260 Hz 里跟的低音线，底鼓和低音区的键盘也会算进去']
+        .concat(notBass ? ['这条线最低也只到 ' + noteZh(B.lo) + '，或者伴奏轨几乎是空的：多半是人声或别的声部的低音区，不是贝斯'] : []), detail: B.why || ''
     }));
   }
 
@@ -962,6 +976,9 @@
   function spaceFindings(ctx, names, list) {
     var S = ctx.S, F = ctx.F, secs = F.secs;
     if (!S || !S.levels || S.accompWidth == null) return;
+    // 单声道（或左右完全一样）的文件没有声像可言；伴奏轨几乎是空的（清唱）时量到的只是分离的残留
+    if (F.f.width == null || F.f.width < 1e-5 || S.accompWidth < -40) return;
+    if (S.quality && S.quality.vocShare > 0.9) return;
     var topLevel = Math.max.apply(null, S.levels.map(function (L) { return L.accomp; })), cand = [];
     secs.forEach(function (sc, i) { var L = S.levels[i]; if (L && L.accompWidth != null && sc.end - sc.start >= 8 && L.accomp >= topLevel - 20) cand.push({ i: i, w: L.accompWidth }); });
     if (cand.length < 2) return;
