@@ -2070,8 +2070,47 @@
     };
   }
 
+  /**
+   * 分轨之后再听一遍：人声轨、伴奏轨、声音类别模型的时间线（stems.js）。结果挂在 res.stems 上。
+   * 人声轨里确实有人唱时，res.d.melody 里的音域、最高音、颤音、各段音区换成人声轨上的读数
+   *（整曲上原来的那份留在 d.melodyMix）：页面上所有提到主旋律音域的地方就是同一组数，不会一处说整曲、一处说人声轨。
+   * 音程、节奏、乐句这些仍是整曲那条旋律线上的。
+   * @param {{f:object,d:object}} res deepListen 的结果
+   * @param {Float32Array[]} mix 22.05 kHz 的原混音（左右声道）
+   * @param {{vocals:Float32Array[], frames:object, tags:object|null}} sep separate.js 的结果
+   */
+  async function withStems(res, mix, sep, onProgress) {
+    var stemsMod = (root.TheOne && root.TheOne.stems) || (typeof require === 'function' ? require('./stems.js') : null);
+    var d = res.d;
+    var S = await stemsMod.analyze({ mix: mix, vocals: sep.vocals, frames: sep.frames, tags: sep.tags || null },
+      { duration: res.f.duration, sections: d.sections || [], bars: d.bars || [], pattern: d.pattern || null, meter: d.meter }, onProgress);
+    res.stems = S;
+    syncMelody(d, S);
+    return res;
+  }
+
+  function syncMelody(d, S) {
+    var V = S && S.voice, m = d.melody;
+    if (!V || !m || !m.present || !V.range) return;
+    var R = V.range, rd = Math.round, by = R.bySection || [], secs = d.sections || [], hiSec = -1;
+    secs.forEach(function (s, i) { if (R.hiAt >= s.start && R.hiAt < s.end) hiSec = i; });
+    d.melodyMix = m;
+    d.melody = Object.assign({}, m, {
+      source: 'vocal-stem',
+      // lo / hi 是按时值的 5% / 95% 分位（和原来的定义一样），min / max 是站得住的最低、最高音
+      lo: rd(R.p5), hi: rd(R.p95), min: rd(R.lo), max: rd(R.hi), median: rd(R.median), span: rd(R.p95) - rd(R.p5),
+      vibrato: { share: V.vibrato.share, rate: V.vibrato.rate, extent: V.vibrato.extent },
+      peak: { midi: rd(R.hi), t: R.hiAt, section: hiSec },
+      sections: secs.map(function (s, i) {
+        var b = by[i], old = (m.sections || [])[i] || {}, L = (S.levels || [])[i];
+        return b ? { voiced: L ? L.sung : old.voiced, lo: rd(b.lo), hi: rd(b.hi), median: rd(b.median), density: old.density }
+          : { voiced: L ? L.sung : 0, lo: null, hi: null, median: null, density: old.density };
+      })
+    });
+  }
+
   var api = {
-    deepListen: deepListen, NOTE: NOTE, CHORDS: CHORDS,
+    deepListen: deepListen, withStems: withStems, NOTE: NOTE, CHORDS: CHORDS,
     // 进度条旁边的说明可以按这几个分界换字：总览 → 三遍细听 → 拍子段落 → 旋律 → 配器 → 空间
     STAGES: { one: P_ONE, passes: P_C, grid: P_GRID, melody: P_MEL, timbre: P_TIM },
     _internals: { segment: segment, nameSections: nameSections,

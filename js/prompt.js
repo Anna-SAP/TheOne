@@ -18,6 +18,7 @@
   'use strict';
 
   var producer = (root.TheOne && root.TheOne.producer) || (typeof require === 'function' && require('./producer.js'));
+  var evidence = (root.TheOne && root.TheOne.evidence) || (typeof require === 'function' && require('./evidence.js'));
 
   // ---------- 小工具 ----------
 
@@ -2149,9 +2150,10 @@
     var ln = F.mel && F.line && F.line.kind === 'inst' ? leadNoun(F) : null;
     var lead = ln && ln.layer && style.some(function (x) { return x.lead; }) ? [{ en: ln.en, zh: ln.zh }] : [];
     var inst = lead.concat(by('instrument').filter(function (x) { return !x.lead; })).slice(0, 3).concat(style.filter(function (x) { return x.slot === 'drums' && x.short; }).slice(0, 2), by('mix').slice(0, 2));
-    var vr = vocal && opts.vocal !== 'instrumental' ? by('vocal').filter(function (x) { return !x.user && x.short; })[0] : null;
-    var mf = [cap((m1 ? m1.en + ' ' : '') + primary.en)].concat(tTag ? [tTag.en] : [], inst.map(en), vocal ? [vocal.en] : [], vr ? [vr.en] : [], [dur]);
-    var mfZh = [(m1 ? m1.zh.replace(/的$/, '') + '的' : '') + primary.zh.replace(/（.*$/, '')].concat(tTag ? [tTag.zh] : [], inst.map(zhOf), vocal ? [vocal.zh] : [], vr ? [vr.zh] : [], ['时长 ' + dur]);
+    // 人声：你选的那一个，后面跟人声轨上量到的头两条（没选人声时只有量到的）
+    var vrs = opts.vocal === 'instrumental' ? [] : by('vocal').filter(function (x) { return !x.user && x.short; }).slice(0, 2);
+    var mf = [cap((m1 ? m1.en + ' ' : '') + primary.en)].concat(tTag ? [tTag.en] : [], inst.map(en), vocal ? [vocal.en] : [], vrs.map(en), [dur]);
+    var mfZh = [(m1 ? m1.zh.replace(/的$/, '') + '的' : '') + primary.zh.replace(/（.*$/, '')].concat(tTag ? [tTag.zh] : [], inst.map(zhOf), vocal ? [vocal.zh] : [], vrs.map(zhOf), ['时长 ' + dur]);
 
     return {
       suno: { full: style.map(en).join(', '), short: short.map(en).join(', '), zh: style.map(zhOf).join('，'), shortZh: short.map(zhOf).join('，'), exclude: opts.vocal === 'instrumental' ? 'vocals, singing, rap' : '' },
@@ -2205,6 +2207,9 @@
     if (vocal) {
       if (opts.vocal === 'instrumental') { en.push('No vocals.'); zh.push('不要人声。'); }
       else { en.push(cap(vocal.en) + (sung.length ? ', ' + sung.map(function (x) { return x.en; }).join(', ') : '') + '.'); zh.push(vocal.zh + (sung.length ? '，' + sung.map(function (x) { return x.zh; }).join('，') : '') + '。'); }
+    } else if (sung.length) {
+      // 没有手动选人声：人声轨上量到的结论照样写
+      en.push('Vocals: ' + sung.map(function (x) { return x.en; }).join(', ') + '.'); zh.push('人声：' + sung.map(function (x) { return x.zh; }).join('，') + '。');
     }
     list(by('melody'), 'Melody: ', '旋律：');
     list(by('instrument').filter(function (x) { return !x.lead; }), 'Instruments: ', '配器：');
@@ -3533,15 +3538,22 @@
     items = items.concat(mel.filter(function (x) { return !x.lead; }), instrumentTags(F, primary), soundTags(F, primary), mel.filter(function (x) { return x.lead; }),
       rhythm.filter(function (x) { return x.slot !== 'tempo'; }), percTags(F), arrangeTags(F, struct, primary), spaceTags(F));
 
-    var prompts = buildPrompts(F, G, items, struct, opts);
+    // 候选描述词先落成结构化的结论（每条带证据的时间、测量值、置信度），提示词只从这份数据生成：
+    // 情绪词和泛化的混音形容词在这一步拿掉，分轨分析的结论在这一步加进来，低置信度的结论不进任何提示词
+    F.drumEntry = drumEntry(F);
+    var E = evidence.build({
+      res: res, F: F, items: items, groove: grooveSentence(F, primary), opts: opts,
+      note: function (m) { return noteName(m); }, noteZh: function (m) { return noteName(m, 1); },
+      roleEn: function (role) { return roleEn(role, primary); }, roleZh: function (role) { return rz(F, role); }
+    });
+    var prompts = buildPrompts(F, G, evidence.itemsOf(E), struct, opts);
     var style = prompts._style;
     delete prompts._style;
-    F.drumEntry = drumEntry(F);
-    prompts.producer = producer.describe(F, style, grooveSentence(F, primary));
+    prompts.producer = evidence.describe(E, style);
     prompts.producer.zh = zhSpace(prompts.producer.zh);
     prompts.brief = buildBrief(F, G, struct, style, res, opts, vocal);
     // 依据表就是 Style 本身（按 Style 的顺序），升华版自己加的几条排在最后
-    var clean = function (t) { var o = { en: t.en, zh: t.zh, why: t.why, group: t.group }; if (t.user) o.user = true; if (t.lead) o.lead = true; return o; };
+    var clean = function (t) { var o = { en: t.en, zh: t.zh, why: t.why, group: t.group }; if (t.user) o.user = true; if (t.lead) o.lead = true; if (t.fid) o.fid = t.fid; return o; };
     var tags = style.map(clean);
     if (prompts.elevate) {
       prompts.elevate.items.forEach(function (t) { if (t.group === 'elevate') tags.push(clean(t)); });
@@ -3570,7 +3582,10 @@
       structure: struct,
       blocks: blocks,
       quick: zhSpace(quickTake(F, G, res, struct)),
-      vocalHint: vocalHint(F)
+      vocalHint: vocalHint(F),
+      // 结构化的证据数据：依据表、置信度标注都读它。mode = 'stems'（分轨成功）或 'mix'（整曲，降级）
+      findings: evidence.rows(E).map(function (r) { r.claim = zhSpace(r.claim); r.tagZh = zhSpace(r.tagZh); r.detail = zhSpace(r.detail); r.caveats = r.caveats.map(zhSpace); r.evidence.forEach(function (e) { e.zh = zhSpace(e.zh); }); return r; }),
+      evidence: { mode: E.mode, notes: E.notes.map(zhSpace), quality: E.quality, inStyle: style.filter(function (t) { return t.fid; }).map(function (t) { return t.fid; }) }
     };
   }
 
