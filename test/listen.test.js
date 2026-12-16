@@ -694,3 +694,76 @@ test('高频被切掉的扫弦（卡普拉斯–斯特朗、弦间 20 ms、4 kHz
     d.sections.forEach(s => assert.equal(s.pattern, null));
   }
 });
+
+// ---- 分轨之后回头修整曲分析里的三样：段落叫什么、有没有踩镲、主旋律的音域 ----
+
+test('分轨之后改段落名：有人唱的“间奏”是唱段，没人唱的“主歌”不是主歌；副歌、桥段不动', () => {
+  const sync = listen._internals.syncRoles;
+  const secs = roles => roles.map((role, i) => ({ role, start: i * 20, end: i * 20 + 20 }));
+  const run = (roles, sung, vocal) => {
+    const d = { sections: secs(roles) };
+    sync(d, { vocal: vocal || { present: true, sung: 120 }, levels: sung.map(x => (x == null ? null : { sung: x })) });
+    return d.sections;
+  };
+  // 叫“间奏 / 其他”的段落里有四成以上的时间在唱：紧接着副歌的改叫预副歌，其余改叫主歌
+  let out = run(['intro', 'verse', 'other', 'interlude', 'chorus', 'outro'], [0, 0.8, 0.7, 0.6, 0.9, 0]);
+  assert.deepEqual(out.map(s => s.role), ['intro', 'verse', 'verse', 'pre', 'chorus', 'outro']);
+  assert.deepEqual(out.map(s => s.roleMix), [undefined, undefined, 'other', 'interlude', undefined, undefined], '原来的叫法留在 roleMix');
+  // 开头没人唱的“主歌”并进前奏；连着前奏、没人唱的“间奏”也算前奏；人声进来以后没人唱的主歌改叫间奏
+  out = run(['intro', 'interlude', 'verse', 'verse', 'verse', 'chorus'], [0, 0.01, 0.02, 0.7, 0.03, 0.8]);
+  assert.deepEqual(out.map(s => s.role), ['intro', 'intro', 'intro', 'verse', 'interlude', 'chorus']);
+  // 副歌和桥段没人唱也不改（舞曲的副歌可以是没有人声的 Drop）；唱了三成的间奏不够四成，不改
+  out = run(['verse', 'chorus', 'bridge', 'interlude', 'chorus'], [0.8, 0, 0, 0.3, 0.9]);
+  assert.deepEqual(out.map(s => s.role), ['verse', 'chorus', 'bridge', 'interlude', 'chorus']);
+  // 不到 6 秒的“主歌”没人唱，不改（太短，量不准）
+  const short = { sections: [{ role: 'verse', start: 0, end: 20 }, { role: 'verse', start: 20, end: 25 }, { role: 'chorus', start: 25, end: 45 }] };
+  sync(short, { vocal: { present: true, sung: 30 }, levels: [{ sung: 0.8 }, { sung: 0 }, { sung: 0.9 }] });
+  assert.deepEqual(short.sections.map(s => s.role), ['verse', 'verse', 'chorus']);
+  // 这首歌没有人声（或者只唱了几秒）、段落数对不上：一概不动
+  assert.deepEqual(run(['intro', 'verse', 'other'], [0, 0, 0.9], { present: false, sung: 0 }).map(s => s.role), ['intro', 'verse', 'other']);
+  assert.deepEqual(run(['intro', 'verse', 'other'], [0, 0, 0.9], { present: true, sung: 6 }).map(s => s.role), ['intro', 'verse', 'other']);
+  const d = { sections: secs(['intro', 'verse', 'other']) };
+  sync(d, { vocal: { present: true, sung: 60 }, levels: [{ sung: 0 }, { sung: 0 }] });
+  assert.deepEqual(d.sections.map(s => s.role), ['intro', 'verse', 'other']);
+  sync(d, null);
+  sync({}, { vocal: { present: true, sung: 60 }, levels: [] });
+});
+
+test('分轨之后：伴奏轨上 6 kHz 以上几乎没有新能量时，鼓型标上“没有踩镲”；鼓型不分明时不标', () => {
+  const sync = listen._internals.syncHats;
+  const mk = () => ({ pattern: { levels: { hat: 0.5 } }, sections: [{ pattern: { levels: { hat: 0.4 } } }, { pattern: null }] });
+  let d = mk();
+  sync(d, { drumSound: { contrast: 8, hats: -34 } });
+  assert.equal(d.pattern.noHats, true);
+  assert.equal(d.sections[0].pattern.noHats, true);
+  assert.equal(d.pattern.levels.hat, 0.5, '读数本身不动');
+  d = mk(); sync(d, { drumSound: { contrast: 8, hats: -20 } });
+  assert.equal(d.pattern.noHats, undefined, '高频里有东西：不标');
+  d = mk(); sync(d, { drumSound: { contrast: 2, hats: -34 } });
+  assert.equal(d.pattern.noHats, undefined, '鼓型不分明：不下结论');
+  d = mk(); sync(d, { drumSound: null });
+  assert.equal(d.pattern.noHats, undefined);
+});
+
+test('分轨之后：主旋律的音域、最高音、颤音换成人声轨上的读数，整曲上原来的那份留在 melodyMix', () => {
+  const sync = listen._internals.syncMelody;
+  const m = { present: true, lo: 50, hi: 80, median: 62, sections: [{ voiced: 0.5, density: 2.1 }, { voiced: 0.9, density: 3.3 }] };
+  const d = { melody: m, sections: [{ start: 0, end: 30 }, { start: 30, end: 60 }] };
+  const S = {
+    voice: { range: { lo: 53.2, hi: 75.4, p5: 57.1, p95: 72.8, median: 63.6, hiAt: 41.2, bySection: [null, { lo: 55.2, hi: 75.4, median: 66.1 }] }, vibrato: { share: 0.14, rate: 6.1, extent: 27 } },
+    levels: [{ sung: 0 }, { sung: 0.82 }]
+  };
+  sync(d, S);
+  assert.equal(d.melodyMix, m);
+  assert.equal(d.melody.source, 'vocal-stem');
+  assert.deepEqual([d.melody.lo, d.melody.hi, d.melody.min, d.melody.max, d.melody.median, d.melody.span], [57, 73, 53, 75, 64, 16]);
+  assert.deepEqual(d.melody.peak, { midi: 75, t: 41.2, section: 1 });
+  assert.deepEqual(d.melody.vibrato, { share: 0.14, rate: 6.1, extent: 27 });
+  assert.deepEqual(d.melody.sections[0], { voiced: 0, lo: null, hi: null, median: null, density: 2.1 }, '没唱的段落留空');
+  assert.deepEqual(d.melody.sections[1], { voiced: 0.82, lo: 55, hi: 75, median: 66, density: 3.3 });
+  // 没有人声的读数（纯音乐、分离失败）：原样不动
+  const d2 = { melody: m, sections: [] };
+  sync(d2, { voice: null });
+  assert.equal(d2.melody, m);
+  assert.equal(d2.melodyMix, undefined);
+});

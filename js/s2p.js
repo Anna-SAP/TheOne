@@ -293,13 +293,89 @@
     return STAGE_DONE;
   }
 
+  /**
+   * 分离那一行进度条旁边的一句。p 是 separate.start 报的 {phase, ratio, loaded, total, done, segments, eta}，
+   * 分完以后的分轨分析也走这一行（phase 'stems'）
+   */
+  function sepStageText(p) {
+    if (!p || !p.phase) return '准备分离人声和伴奏';
+    var mb = function (b) { return (Math.max(0, b || 0) / 1048576).toFixed(1); };
+    var eta = finite(p.eta) && p.eta >= 3 ? '，大约还要 ' + Math.round(p.eta) + ' 秒' : '';
+    if (p.phase === 'download') return p.total ? '下载分离模型 ' + mb(p.loaded) + ' / ' + mb(p.total) + ' MB（只在第一次下载，之后走浏览器缓存）' : '下载分离模型';
+    if (p.phase === 'init') return '启动分离引擎';
+    if (p.phase === 'separate') return '分离人声和伴奏：第 ' + (p.done || 0) + ' / ' + (p.segments || '?') + ' 段' + eta;
+    if (p.phase === 'tag') return '识别乐器和声音类别：' + (p.done || 0) + ' / ' + (p.segments || '?') + ' 个时间窗' + eta;
+    if (p.phase === 'stems') return '分轨分析：人声的音域、音色、颤音，伴奏里的乐器和鼓';
+    if (p.phase === 'wait') return '分好了，等整曲听完';
+    return '准备分离人声和伴奏';
+  }
+  /** 分离那一行的进度条：下载到 15%，启动到 20%，分离到 70%，识别声音类别到 88%，分轨分析到 100% */
+  var SEP_SPAN = { download: [0, 0.15], init: [0.15, 0.2], separate: [0.2, 0.7], tag: [0.7, 0.88], wait: [0.88, 0.88], stems: [0.88, 1] };
+  function sepRatio(p) {
+    var sp = p && SEP_SPAN[p.phase];
+    if (!sp) return 0;
+    return sp[0] + (sp[1] - sp[0]) * clamp01(p.ratio);
+  }
+
+  /**
+   * 结果页最上面那条说明：这次有没有分轨、分得怎么样、哪些结论因此变弱。
+   * ev 是 prompt.write 返回的 evidence（mode / notes / quality），sep 是这一首的分离结果摘要
+   */
+  var RETRY_REASONS = { download: 1, corrupt: 1, init: 1, crash: 1, slow: 1, skipped: 1, analysis: 1 };
+  function separationNotice(ev, sep) {
+    ev = ev || {};
+    var notes = (ev.notes || []).slice(), q = ev.quality;
+    if (ev.mode === 'stems') {
+      var tier = q && q.tier === 'poor' ? 'poor' : q && q.tier === 'fair' ? 'fair' : 'good';
+      return {
+        kind: tier === 'poor' ? 'weak' : 'ok',
+        title: tier === 'poor' ? '已自动分离人声和伴奏，但这一首分得不干净：人声的结论大多降为低置信度' : '已自动分离出人声和伴奏：人声、配器的结论来自分轨测量',
+        lines: notes, retry: false
+      };
+    }
+    var reason = sep && sep.reason;
+    return {
+      kind: reason === 'demo' ? 'info' : 'degraded',
+      title: reason === 'demo' ? '示例曲目没有做分离：下面是整曲分析' : '这一首没有分轨，已自动改用整曲分析：人声和配器的结论变弱',
+      lines: notes, retry: !!RETRY_REASONS[reason]
+    };
+  }
+
+  /** 逐项结论按“人声 / 编曲 / 和声 …”分组（rows 已经按这个顺序排好）。每组带各档置信度的条数 */
+  function findingGroups(rows) {
+    var groups = [];
+    (rows || []).forEach(function (r) {
+      var g = groups[groups.length - 1];
+      if (!g || g.area !== r.area) { g = { area: r.area, title: r.areaZh || '', rows: [], counts: { high: 0, medium: 0, low: 0 } }; groups.push(g); }
+      g.rows.push(r);
+      if (g.counts[r.level] !== undefined) g.counts[r.level]++;
+    });
+    return groups;
+  }
+  /** 一条证据的时间写法：0:18–0:27；整曲范围的写“全曲” */
+  function evidenceSpan(e, duration) {
+    if (!e || !finite(e.t0) || !finite(e.t1)) return '';
+    if (finite(duration) && e.t0 <= 0.5 && e.t1 >= duration - 1) return '全曲';
+    // 不到一秒的证据（一个长音、一个齿音）只写一个时间点
+    return clock(e.t0) === clock(e.t1) || e.t1 - e.t0 < 1 ? clock(e.t0) : clock(e.t0) + '–' + clock(e.t1);
+  }
+  /** 试听一条证据：太短的片段前后各放宽一点，至少放 3 秒，不然听不出是什么 */
+  function evidencePlay(e) {
+    var len = Math.max(0.5, e.t1 - e.t0);
+    if (len >= 3) return { start: e.t0, len: len };
+    var start = Math.max(0, e.t0 - (3 - len) / 2);
+    return { start: Math.round(start * 10) / 10, len: 3 };
+  }
+
   // 依据表的“类别”一栏：prompt.js 里每个 group 都要有中文名
   var GROUP_ZH = {
     genre: '曲风', tempo: '速度', key: '调', mood: '情绪', rhythm: '鼓与律动', sound: '音色与制作', form: '结构与和声', vocal: '人声',
-    melody: '旋律', instrument: '配器', space: '空间与效果', arrange: '编曲', elevate: '升华版'
+    melody: '旋律', instrument: '配器', space: '空间与效果', arrange: '编曲', elevate: '升华版',
+    // 分轨之后多出来的几类（evidence.js 里没有单独指定类别的结论，类别就是它所在的分区）
+    harmony: '和声', arrangement: '编曲', background: '背景音', mix: '音色与制作', global: '整体'
   };
 
-  // “我听这几层”：和解读块一一对应（曲风判断对“曲风”；“听不出的”不在这里）
+  // “我听这几层”：和解读块一一对应（曲风判断对“曲风”；“听不出的”和最前面说明分轨情况的那一块不在这里）
   var LAYERS = [
     ['速度与律动', 'BPM、拍号、拍点稳不稳、反拍有没有摇摆'],
     ['鼓型', '底鼓、军鼓、踩镲落在十六分网格的哪一格，主歌和副歌换没换'],
@@ -307,8 +383,8 @@
     ['编曲', '每一段有哪些声部、谁进谁出，鼓什么时候进来，响度和高中低频在哪一段撑满、哪一段抽空'],
     ['低频', '60 Hz 以下的超低频占多少，是长音还是短促，是不是单声道'],
     ['和声', '调、段内和跨段的和弦循环、低音走向，罗马数字和简谱级数'],
-    ['旋律与人声', '主旋律的音域、音区、音程、颤音和滑音，以及主副歌的差别。主唱和演唱语言由你确认'],
-    ['配器', '从起音、衰减和泛音推断乐器家族（只认钢琴、失真吉他、Pad、合成器主音四类），贝斯是超低频长音、合成器还是拨弦，有没有拍手、镲和加花'],
+    ['旋律与人声', '先在本机把人声和伴奏分开，再在人声轨上量音域、音色、气声与咬字、颤音和滑音、叠唱、混响。演唱语言和歌词不识别'],
+    ['配器', '在伴奏轨上逐个时间窗听有哪些乐器（钢琴、吉他、合成器、弦乐、管乐等约 20 类）、各自从哪里进来，贝斯和鼓的律动与音色，背景里还有什么声音。没能分轨时，只按声学特征推断钢琴、失真吉他、Pad、合成器主音四类家族'],
     ['音色与混音', '响度、动态、亮度、各频段的声场宽度、侧链泵感'],
     ['空间与效果', '混响长短和干湿、底噪和 lo-fi 质感、段落交界的上扬音效和骤停，开头怎么进、结尾怎么收'],
     ['曲风', '上面这些加起来像什么，每条依据都给数字']
@@ -352,7 +428,8 @@
     chooseFile: chooseFile, plainClick: plainClick, sectionNamer: sectionNamer, ROLE_ZH: ROLE_ZH, ROLE_ZH_EDM: ROLE_ZH_EDM,
     noteName: noteName, arrCellText: arrCellText, arrangementModel: arrangementModel, arrangementCaption: arrangementCaption,
     melodyModel: melodyModel, melodyLabel: melodyLabel, markPhrases: markPhrases, splitStyle: splitStyle, elevateDiff: elevateDiff, stageText: stageText, GROUP_ZH: GROUP_ZH, LAYERS: LAYERS,
-    chartDensity: chartDensity, cardPlan: cardPlan, voiceDetailsFor: voiceDetailsFor
+    chartDensity: chartDensity, cardPlan: cardPlan, voiceDetailsFor: voiceDetailsFor,
+    sepStageText: sepStageText, sepRatio: sepRatio, separationNotice: separationNotice, findingGroups: findingGroups, evidenceSpan: evidenceSpan, evidencePlay: evidencePlay
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = pure;
   if (typeof document === 'undefined') return;
@@ -447,6 +524,39 @@
 
   function nextFrame() { return new Promise(function (r) { setTimeout(r, 30); }); }
 
+  /**
+   * 进度区：歌名和“取消”，下面两行各有一条进度条。
+   * 第一行是整曲细听（在页面线程上），第二行是人声 / 伴奏分离（在后台线程上，和第一行同时进行），分完接着做分轨分析。
+   * 示例曲目不分离，只有第一行
+   */
+  function progressBox(name, withSep) {
+    el.file.hidden = false;
+    el.file.textContent = '';
+    var step = function (label, stage, extra) {
+      var bar = h('i'), stageEl = h('span', { class: 's2p-file-stage', text: stage });
+      var row = h('div', { class: 's2p-step' }, [h('span', { class: 's2p-step-label', text: label }), stageEl, extra || null, h('span', { class: 'q-bar' }, [bar])]);
+      el.file.appendChild(row);
+      return { row: row, bar: bar, stage: stageEl };
+    };
+    var cancel = h('button', { class: 'btn btn-ghost s2p-cancel', type: 'button', text: '取消' });
+    el.file.appendChild(h('span', { class: 's2p-file-name', text: name }));
+    el.file.appendChild(cancel);
+    var one = step('整曲', '解码中');
+    var skip = withSep ? h('button', { class: 'btn btn-ghost s2p-skip', type: 'button', text: '跳过分离，只做整曲分析' }) : null;
+    var two = withSep ? step('人声 / 伴奏分离', sepStageText(null), skip) : null;
+    return { cancel: cancel, skip: skip, listen: one, sep: two };
+  }
+  function setBar(bar, ratio) { bar.style.width = Math.round(clamp01(ratio) * 100) + '%'; }
+
+  /** 分离引擎要 22.05 kHz 的左右声道：解码出来不是这个采样率（少数浏览器只肯按 44.1 kHz 解）就先降采样 */
+  function stemInput(pcm) {
+    var SR = T.analysis.SAMPLE_RATE;
+    return pcm.sampleRate === SR ? pcm.channels : pcm.channels.map(function (ch) { return T.analysis.resample(ch, pcm.sampleRate, SR); });
+  }
+
+  // 用户点了“取消”：细听和分轨分析在进度回调里抛出这个记号，整个流程就此停下
+  var CANCELLED = { cancelled: true };
+
   async function run(track, extraNote) {
     extraNote = extraNote || '';
     setBusy(true);
@@ -459,26 +569,92 @@
     state.hosts = null;
     // 进度条不是 live region：开始和听完都写进状态行，读屏才知道（和“只选一首”一样）
     setStatus(extraNote + '正在听：' + track.name + '…');
-    var bar = fileRow(track.name, '解码中', 0);
+    var token = { cancelled: false, job: null };
+    var box = progressBox(track.name, !track.spec);
+    box.cancel.addEventListener('click', function () {
+      token.cancelled = true;
+      if (token.job) token.job.cancel();
+      box.cancel.disabled = true;
+      box.cancel.textContent = '正在取消…';
+    });
     try {
       await nextFrame();
       var pcm = track.spec ? demo.renderSong(track.spec) : await ui.decodeFile(track.file);
+      if (token.cancelled) throw CANCELLED;
       if (track.spec) track.pcm = pcm;
-      fileRow(track.name, '细听中：速度、鼓型、和弦、旋律、配器、段落', 0);
-      bar = el.file.querySelector('.q-bar i');
-      var stageEl = el.file.querySelector('.s2p-file-stage');
+
+      // 分离在后台线程上跑，和下面的整曲细听同时进行；它不会抛错，失败时给出原因，后面降级成整曲分析
+      var chans = null, sepDone, listened = false;
+      if (track.spec || !T.separate) {
+        sepDone = Promise.resolve({ ok: false, reason: track.spec ? 'demo' : 'unsupported', message: track.spec ? '示例曲目是合成的纯伴奏，没有做分离' : '这个浏览器缺少分离需要的功能' });
+      } else {
+        chans = stemInput(pcm);
+        token.job = T.separate.start(chans, {
+          onProgress: function (p) {
+            if (token.cancelled) return;
+            box.sep.stage.textContent = sepStageText(p);
+            setBar(box.sep.bar, sepRatio(p));
+          }
+        });
+        box.skip.addEventListener('click', function () { box.skip.disabled = true; token.job.skip(); });
+        sepDone = token.job.promise;
+        sepDone.then(function (r) {
+          box.skip.hidden = true;
+          if (token.cancelled) return;
+          if (!r.ok) {
+            box.sep.row.classList.add('is-off');
+            box.sep.stage.textContent = '没有分离（' + r.message + '），改用整曲分析';
+          } else if (!listened) {
+            box.sep.stage.textContent = sepStageText({ phase: 'wait' });
+            setBar(box.sep.bar, sepRatio({ phase: 'wait' }));
+          }
+        });
+      }
+
+      box.listen.stage.textContent = '细听中：速度、鼓型、和弦、旋律、配器、段落';
       var res = await listen.deepListen(pcm, function (p) {
-        bar.style.width = Math.round(p * 100) + '%';
-        stageEl.textContent = stageText(p);
+        if (token.cancelled) throw CANCELLED;
+        setBar(box.listen.bar, p);
+        box.listen.stage.textContent = stageText(p);
       });
+      listened = true;
+      box.listen.stage.textContent = '整曲听完了';
+      var sep = await sepDone;
+      if (token.cancelled) throw CANCELLED;
+      if (sep.ok) {
+        try {
+          box.sep.stage.textContent = sepStageText({ phase: 'stems' });
+          await nextFrame();
+          await listen.withStems(res, chans, sep, function (p) {
+            if (token.cancelled) throw CANCELLED;
+            setBar(box.sep.bar, sepRatio({ phase: 'stems', ratio: p }));
+          });
+          res.separation = { ok: true, timing: sep.timing };
+        } catch (e) {
+          if (e === CANCELLED) throw e;
+          // 分开了但分轨分析出了错：当作没有分轨，照样给出整曲的结果
+          delete res.stems;
+          res.separation = { ok: false, reason: 'analysis', message: '人声和伴奏分开了，但分轨分析出了错', detail: String((e && e.message) || e), timing: sep.timing };
+        }
+      } else {
+        res.separation = { ok: false, reason: sep.reason, message: sep.message, detail: sep.detail || '', timing: sep.timing || null };
+      }
+      // 人声轨和逐帧数据用完就放掉，结果里只留结论
+      sep.vocals = null; sep.frames = null; sep.tags = null;
       state.track = track;
       state.res = res;
       el.file.hidden = true;
-      setStatus(extraNote + '听完了。解读和提示词在下面。');
+      setStatus(extraNote + (res.separation.ok ? '听完了，人声和伴奏已分开分析。' : track.spec ? '听完了。' : '听完了。这一首没有分轨（' + res.separation.message + '），用的是整曲分析。') + '解读和提示词在下面。');
       render();
     } catch (err) {
-      fileRow(track.name, '没能听', 0);
-      setStatus((err && err.message) || '分析失败', true);
+      if (token.job) token.job.cancel();
+      if (err === CANCELLED || token.cancelled) {
+        el.file.hidden = true;
+        setStatus('已取消。');
+      } else {
+        fileRow(track.name, '没能听', 0);
+        setStatus((err && err.message) || '分析失败', true);
+      }
     }
     setBusy(false);
   }
@@ -691,6 +867,58 @@
     ])]);
   }
 
+  /** 结果页最上面：这次有没有分轨、分得怎么样、哪些结论因此变弱。降级和分得不干净时整段展开，正常时收起细节 */
+  function noticeBox(w, res, track) {
+    var N = separationNotice(w.evidence, res.separation), tm = res.separation && res.separation.timing;
+    var lines = N.lines.slice();
+    if (res.separation && res.separation.ok && tm) {
+      var sec = function (ms) { return (ms / 1000).toFixed(1); };
+      lines.push('这次分离用时 ' + sec(tm.totalMs) + ' 秒（' + (tm.cached ? '模型读缓存' : '下载模型') + ' ' + sec(tm.downloadMs) + ' 秒，启动 ' + sec(tm.initMs) + ' 秒，分离 ' + sec(tm.separateMs) + ' 秒，识别声音类别 ' + sec(tm.tagMs) +
+        ' 秒；' + tm.workers + ' 个后台线程，' + tm.segments + ' 段）。');
+    }
+    var list = lines.length ? h('ul', {}, lines.map(function (t) { return h('li', { text: t }); })) : null;
+    var kids = [h('p', { class: 's2p-notice-title', text: N.title })];
+    if (list) kids.push(N.kind === 'ok' ? h('details', {}, [h('summary', { text: '分离质量、用时和没有写的内容' }), list]) : list);
+    if (N.retry && track && track.file) {
+      kids.push(h('button', { class: 'btn btn-ghost', type: 'button', text: '重新分析，再试一次分离', onclick: function () { if (!state.busy) { el.upload.scrollIntoView({ block: 'start' }); run(track, ''); } } }));
+    }
+    return h('div', { class: 's2p-notice is-' + N.kind, role: 'note' }, kids);
+  }
+
+  /** 逐项结论与证据：一条结论一行，后面跟证据的时间（点一下听那一段）、测量值、置信度和来源 */
+  function findingsTable(w, track) {
+    var dur = state.res ? state.res.f.duration : NaN;
+    var box = h('div', { class: 'findings' });
+    findingGroups(w.findings).forEach(function (g) {
+      var rows = g.rows.map(function (r) {
+        var evs = (r.evidence || []).map(function (e) {
+          var span = evidenceSpan(e, dur);
+          var btn = h('button', { class: 'ev-play', type: 'button', 'aria-pressed': 'false', 'aria-label': '试听 ' + span + (e.zh ? '：' + e.zh : ''), text: span });
+          var seg = evidencePlay(e);
+          btn.addEventListener('click', function () { ui.togglePlay(track, seg.start, seg.len, btn); });
+          return h('li', {}, [btn, e.zh ? h('span', { text: e.zh }) : null]);
+        });
+        var meas = (r.measureList || []).map(function (m) { return h('li', {}, [h('span', { class: 'find-k', text: m.label }), ' ', h('b', { class: 'num', text: m.text })]); });
+        var conf = [h('b', { class: 'find-level', text: r.levelZh + ' ' + r.confidence.toFixed(2) }), h('span', { text: r.sourceZh || '' })];
+        if (r.level === 'low' || r.muted) conf.push(h('span', { class: 'find-out', text: '不进提示词' }));
+        return h('tr', { class: 'is-' + r.level + (r.user ? ' is-user' : '') }, [
+          h('th', { scope: 'row', class: 'find-topic', text: r.topic }),
+          h('td', { class: 'find-claim' }, [h('p', { text: r.claim })].concat((r.caveats || []).map(function (c) { return h('p', { class: 'find-caveat', text: '注意：' + c }); }))),
+          h('td', { class: 'find-ev' }, evs.length ? [h('ul', {}, evs)] : ['—']),
+          h('td', { class: 'find-meas' }, (meas.length ? [h('ul', {}, meas)] : []).concat(r.detail ? [h('p', { class: 'find-detail', text: r.detail })] : meas.length ? [] : ['—'])),
+          h('td', { class: 'find-conf' }, conf)
+        ]);
+      });
+      var c = g.counts;
+      box.appendChild(h('h3', { class: 'find-group' }, [g.title, h('span', { class: 'num', text: g.rows.length + ' 条 · 高 ' + c.high + ' / 中 ' + c.medium + ' / 低 ' + c.low })]));
+      box.appendChild(h('div', { class: 'table-scroll' }, [h('table', { class: 'findings-table' }, [
+        h('thead', {}, [h('tr', {}, [h('th', { scope: 'col', text: '项目' }), h('th', { scope: 'col', text: '结论' }), h('th', { scope: 'col', text: '证据（点时间试听）' }), h('th', { scope: 'col', text: '测量值' }), h('th', { scope: 'col', text: '置信度 · 来源' })])]),
+        h('tbody', {}, rows)
+      ])]));
+    });
+    return box;
+  }
+
   /** 选项和输出共用 prompt 的词表。没有确认的项目留空。 */
   function voicePanel() {
     var summary = h('summary', { text: '补充人声细节（可选）' });
@@ -713,13 +941,14 @@
     ]);
   }
 
-  function vocalPicker(hint) {
+  function vocalPicker(hint, auto) {
     var box = h('div', { class: 'vocal-pick', role: 'group', 'aria-label': '人声' });
-    box.appendChild(h('span', { class: 'vocal-label', text: '人声（手动确认）' }));
+    // 分了轨：男声 / 女声是自动判断的，第一个选项就是“按自动判断”；没分轨：人声要你来确认
+    box.appendChild(h('span', { class: 'vocal-label', text: auto ? '人声（自动判断，可以改）' : '人声（手动确认）' }));
     var panel = null;
     var buttons = VOCAL_CHOICES.map(function (c) {
       return h('button', {
-        class: 'chip', type: 'button', 'aria-pressed': String(state.vocal === c[0]), text: c[1],
+        class: 'chip', type: 'button', 'aria-pressed': String(state.vocal === c[0]), text: auto && c[0] === '' ? '按自动判断' : c[1],
         onclick: function () {
           if (state.vocal === c[0]) return;
           state.vocal = c[0];
@@ -739,7 +968,7 @@
     buttons.forEach(function (btn) { box.appendChild(btn); });
     box.setAttribute('aria-describedby', 's2p-vocal-hint');
     box.appendChild(h('p', { id: 's2p-vocal-hint', class: 'vocal-hint',
-      text: '按主唱选择。同一人叠唱或加和声时，仍选单人主唱。' + (hint || '') }));
+      text: (auto ? '' : '按主唱选择。同一人叠唱或加和声时，仍选单人主唱。') + (hint || '') }));
     return box;
   }
 
@@ -932,6 +1161,7 @@
 
     var body = h('div', { class: 'wrap' });
     root.appendChild(body);
+    body.appendChild(noticeBox(w, res, track));
 
     // 2. 提示词
     var promptHost = h('div');
@@ -940,18 +1170,28 @@
         h('h2', { id: 's2p-h-prompts', text: '提示词' }),
         h('p', { text: '先看「制作人描述」，再按需要复制 Suno、Udio 或 Musicful 提示词。想逐段核对编曲，可以展开「完整描述」。' })
       ]),
-      h('div', { id: 's2p-prompts' }, [vocalPicker(w.vocalHint), promptHost]),
+      h('div', { id: 's2p-prompts' }, [vocalPicker(w.vocalHint, w.evidence && w.evidence.mode === 'stems'), promptHost]),
       h('p', { class: 's2p-live', role: 'status', 'aria-live': 'polite' })
     ]));
 
-    // 3. 每个词从哪儿来
+    // 3. 逐项结论与证据：提示词就是从这份数据生成的
+    var findHost = h('div');
+    body.appendChild(h('section', { class: 'block', 'aria-labelledby': 's2p-h-findings' }, [
+      h('div', { class: 'block-head' }, [
+        h('h2', { id: 's2p-h-findings', text: '逐项结论与证据' }),
+        h('p', { text: '上面的提示词和描述都从这张表生成。每条结论后面是它的证据（点时间可以听那一段）、测量值、置信度和来源；低置信度的只留在表里，不进提示词。' })
+      ]),
+      findHost
+    ]));
+
+    // 4. 每个词从哪儿来
     var tagHost = h('div'), tagNote = h('p');
     body.appendChild(h('section', { class: 'block' }, [
       h('div', { class: 'block-head' }, [h('h2', { text: '每个词从哪儿来' }), tagNote]),
       tagHost
     ]));
 
-    // 4. 解读
+    // 5. 解读
     var blocks = w.blocks, list = h('ol', { class: 'reasons' });
     var chartHost = h('div');
     blocks.forEach(function (b, i) {
@@ -969,7 +1209,7 @@
       list
     ]));
 
-    // 5. 收尾
+    // 6. 收尾
     body.appendChild(h('div', { class: 'closing' }, [
       voice('描述词给的是方向，不是复印件：拿去生成，挑出最像的那一版，再回来对一对数。'),
       h('span', { class: 'sign', text: '—— THE ONE 扒带室 · Song2Prompt' }),
@@ -977,7 +1217,7 @@
     ]));
 
     root.hidden = false;
-    state.hosts = { prompt: promptHost, tag: tagHost, tagNote: tagNote };
+    state.hosts = { prompt: promptHost, tag: tagHost, tagNote: tagNote, find: findHost };
     renderPrompts(w);
 
     var sections = d.sections.map(function (sc) {
@@ -999,6 +1239,12 @@
     var promptHost = state.hosts.prompt, tagHost = state.hosts.tag, tagNote = state.hosts.tagNote;
     promptHost.textContent = '';
     promptHost.appendChild(promptsSection(w));
+    if (state.hosts.find) {
+      // 换人声会重画这张表：正在试听的证据片段先停下，免得按钮没了声音还在
+      ui.stopPlayback();
+      state.hosts.find.textContent = '';
+      state.hosts.find.appendChild(findingsTable(w, state.track));
+    }
     tagHost.textContent = '';
     tagHost.appendChild(tagTable(w));
     tagNote.textContent = '下表列出 Suno Style 的描述词和依据。' +
@@ -1016,6 +1262,12 @@
     el.upload.scrollIntoView({ block: 'start' });
     el.input.focus({ preventScroll: true });  // “换一首再来”随结果一起没了，焦点交给选文件
   }
+
+  // 给自动化验证用的只读出口：当前这首歌的分离结果摘要和写出来的全部内容
+  T.s2p = {
+    current: function () { return state.res ? { name: state.track.name, separation: state.res.separation || null, written: writePrompts() } : null; },
+    busy: function () { return state.busy; }
+  };
 
   show(currentView());
 })();

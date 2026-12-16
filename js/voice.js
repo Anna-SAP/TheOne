@@ -120,7 +120,16 @@
           list.push({ tau: tau + sh, v: Math.max(0, v - 0.25 * (a - b2) * sh) });
         }
       }
-      if (list.length > 5) { list.sort(function (p, q) { return p.v - q.v; }); list.length = 5; }
+      if (list.length > 5) {
+        // 只留 5 个候选。高音的周期只有二三十个样点，它的 2、3、4… 倍周期全在搜索范围里，而且哪个倍数离整数样点近、哪个谷就更深：
+        // 只按谷深排，真周期会被自己的倍数挤出去，高音就成了低八度。所以和 track() 用同一个办法排：够深的谷里周期最短的为准，其余按离它几个八度加代价
+        var vmin = 1, tref = TAU_MAX, q;
+        for (q = 0; q < list.length; q++) if (list[q].v < vmin) vmin = list[q].v;
+        for (q = 0; q < list.length; q++) if (list[q].v < vmin + 0.1 && list[q].tau < tref) tref = list[q].tau;
+        for (q = 0; q < list.length; q++) list[q].rank = list[q].v + 0.06 * Math.abs(Math.log2(list[q].tau / tref));
+        list.sort(function (p, r) { return p.rank - r.rank; });
+        list.length = 5;
+      }
       if (list.length) cand[t] = list;
       if (t % 3000 === 2999) { if (onProgress) onProgress(t / n); await tick(); }
     }

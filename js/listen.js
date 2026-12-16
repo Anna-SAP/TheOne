@@ -2085,6 +2085,7 @@
     var S = await stemsMod.analyze({ mix: mix, vocals: sep.vocals, frames: sep.frames, tags: sep.tags || null },
       { duration: res.f.duration, sections: d.sections || [], bars: d.bars || [], pattern: d.pattern || null, meter: d.meter }, onProgress);
     res.stems = S;
+    syncRoles(d, S);
     syncMelody(d, S);
     syncHats(d, S);
     // 和弦在伴奏轨上再认一遍（色度里没有人声的旋律音），和整曲上认的逐小节对照：两边一致的比例就是这份和弦进行有多稳
@@ -2129,6 +2130,28 @@
   }
 
   /**
+   * 段落叫什么，整曲分析是按和声、响度、鼓来猜的，不知道哪里有人唱。人声轨上量出每一段唱了多少之后，改掉两种明显不对的叫法：
+   *   - 叫“间奏”（interlude / other）的段落里有四成以上的时间在唱：它是唱段。紧接着就是副歌的改叫预副歌，其余改叫主歌
+   *   - 叫“主歌 / 预副歌”的段落里几乎没人唱（不到 5%，且不短于 6 秒）：开头连着前奏的并进前奏，其余改叫间奏；
+   *     开头连着前奏、没人唱的“间奏”也并进前奏
+   * 副歌和桥段不动（舞曲的副歌可以是没有人声的 Drop）。只在这首歌确实有人声（唱了 10 秒以上）时才改；原来的叫法留在 roleMix
+   */
+  function syncRoles(d, S) {
+    var secs = d.sections || [], L = (S && S.levels) || [], V = S && S.vocal;
+    if (!V || !V.present || !(V.sung >= 10) || L.length !== secs.length) return;
+    var lead = true;                                  // 还在开头那几段没人唱的段落里
+    secs.forEach(function (s, i) {
+      var sung = L[i] ? L[i].sung : null, role = s.role, to = null;
+      if (sung == null) { lead = false; return; }
+      if ((role === 'other' || role === 'interlude') && sung >= 0.4) to = secs[i + 1] && secs[i + 1].role === 'chorus' ? 'pre' : 'verse';
+      else if ((role === 'verse' || role === 'pre') && sung < 0.05 && s.end - s.start >= 6) to = lead ? 'intro' : 'interlude';
+      else if ((role === 'other' || role === 'interlude') && sung < 0.05 && lead) to = 'intro';      // 人声进来之前、紧跟着前奏的间奏，还是前奏
+      if (to && to !== role) { s.roleMix = role; s.role = to; }
+      if (s.role !== 'intro') lead = false;
+    });
+  }
+
+  /**
    * 整曲上的“踩镲”一行其实是高频带的起音：人声的辅音、沙锤、镲都算在里面。
    * 伴奏轨上 6 kHz 以上几乎没有新能量（比全频低 28 dB 以上）时，那一行就不是踩镲：
    * 给鼓型标上 noHats（读数本身不动），写字的地方据此不再报踩镲的细分，免得一边写“没有踩镲”一边写“踩镲四分”
@@ -2165,7 +2188,7 @@
     deepListen: deepListen, withStems: withStems, NOTE: NOTE, CHORDS: CHORDS,
     // 进度条旁边的说明可以按这几个分界换字：总览 → 三遍细听 → 拍子段落 → 旋律 → 配器 → 空间
     STAGES: { one: P_ONE, passes: P_C, grid: P_GRID, melody: P_MEL, timbre: P_TIM },
-    _internals: { segment: segment, nameSections: nameSections,
+    _internals: { segment: segment, nameSections: nameSections, syncRoles: syncRoles, syncHats: syncHats, syncMelody: syncMelody,
       recoverFloor: recoverFloor, patternOf: patternOf,
       keyContext: keyContext,
       trackBeats: trackBeats, describePattern: describePattern, recognizeChords: recognizeChords, progressionOf: progressionOf, harmonicLoop: harmonicLoop, swingOf: swingOf, estimateTempo: estimateTempo, tempoChange: tempoChange, beatOnset: beatOnset, passTransient: passTransient, hasKit: hasKit, percShareOf: percShareOf }

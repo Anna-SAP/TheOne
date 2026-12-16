@@ -17,7 +17,7 @@
 (function (root) {
   'use strict';
 
-  // ---------- 模型的几何（和 tools/build_model.py 写进容器头部的一致） ----------
+  // ---------- 模型的几何（和 tools/build_models.py 写进容器头部的一致） ----------
   var SR = 22050, N = 2048, HOP = 512, BINS = 1024, FRAMES = 512, SCALE = 2;
   var HALF = N / 2 + 1;                     // 1025 个频点；模型只看前 1024 个，最高那一个（奈奎斯特）归伴奏
   var MARGIN = 32;                          // 每段两头各丢 32 帧：卷积在边界上补零，边上的掩码不可信
@@ -196,7 +196,7 @@
   };
 
   // ---------- 模型容器 ----------
-  // 'S2PM' | u32 版本 | u32 头部 JSON 字节数 | 头部 JSON | 载荷（偏移都相对载荷起点）。格式说明见 tools/build_model.py
+  // 'S2PM' | u32 版本 | u32 头部 JSON 字节数 | 头部 JSON | 载荷（偏移都相对载荷起点）。格式说明见 tools/build_models.py
 
   /** @param {Uint8Array} bytes @returns {{header:object, payload:Uint8Array, graph:Uint8Array}} */
   function parseContainer(bytes) {

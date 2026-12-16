@@ -996,6 +996,8 @@
     if (F.seventh >= 0.3 && F.tonal && (primary.family === 'jazz' || primary.id === 'rnb' || F.seventh >= 0.5)) {
       add('jazzy', '爵士味', pct(F.seventh) + ' 的和弦带七音' + (F.seventh >= 0.5 ? '（一半以上）' : '，又是' + primary.zh.replace(/（.*$/, '') + '一路的歌'));
       T[T.length - 1].pri = Math.max(T[T.length - 1].pri, 46);
+      // 它是量出来的和声色彩（带七音的和弦占多少），不是按大小调和能量推出来的情绪：归到和声那一类，位置仍在曲风前后
+      T[T.length - 1].group = 'harmony';
     }
     // 能量低的歌（chill、mellow）不配“大合唱感”：那种抬升多半是前面的段落抽得太空
     if (F.lift != null && F.lift >= 5 && E !== 'low') add('anthemic', '大合唱感', (edmFamily(primary) ? 'Drop' : '副歌') + '比主歌响 ' + n1(F.lift) + ' dB');
@@ -2291,8 +2293,7 @@
 
   var BRIEF_LABELS = {
     overview: ['Overview:', '概览：'], groove: ['Groove & drums:', '律动与鼓：'], harmony: ['Harmony:', '和声：'],
-    melody: ['Melody & vocal:', '旋律与人声：'], instruments: ['Instrumentation:', '配器：'], arrangement: ['Arrangement:', '编曲：'], mix: ['Mix & production:', '混音与制作：'],
-    confidence: ['How sure this analysis is:', '这份分析的把握：']
+    melody: ['Melody & vocal:', '旋律与人声：'], instruments: ['Instrumentation:', '配器：'], arrangement: ['Arrangement:', '编曲：'], mix: ['Mix & production:', '混音与制作：']
   };
 
   function briefOverview(F, G, struct, style) {
@@ -2309,9 +2310,9 @@
     var formZh = struct.loop ? '整首一个循环' + (L[0] && L[0].bars ? '（' + L[0].bars + ' 小节）' : '') : struct.free ? '自由段落，没有小节网格' :
       L.map(function (x) { return x.zh + (x.n ? ' ' + x.n : '') + '（' + x.bars + ' 小节）'; }).join(' → ');
     var en = cap(primary.en) + (second ? ' with ' + second.en + ' traits' : '') + ' at ' + tempoEn + ', ' + kEn + ', about ' + dur + ' long.' +
-      (moods.length ? ' Mood: ' + moods.map(function (x) { return x.en; }).join(', ') + '.' : '') + ' Form: ' + formEn + '.';
+      (moods.length ? ' Colour: ' + moods.map(function (x) { return x.en; }).join(', ') + '.' : '') + ' Form: ' + formEn + '.';
     var zh = primary.zh + (second ? '，也带' + second.zh.replace(/（.*$/, '') + '的特征' : '') + '，' + tempoZh + '，' + kZh + '，时长约 ' + dur + '。' +
-      (moods.length ? '情绪：' + moods.map(function (x) { return x.zh; }).join('、') + '。' : '') + '结构：' + formZh + '。';
+      (moods.length ? '色彩：' + moods.map(function (x) { return x.zh; }).join('、') + '。' : '') + '结构：' + formZh + '。';
     return { en: en, zh: zh };
   }
 
@@ -2770,7 +2771,6 @@
     push('instruments', plus(EP.instruments, briefInstruments(F)));
     push('arrangement', briefArrangement(F, struct, primary));
     push('mix', plus(briefMix(F, res), EP.space));
-    if (EP.confidence && EP.confidence.en) push('confidence', EP.confidence);
     return { en: parts.map(function (x) { return x.en; }).join('\n\n'), zh: parts.map(function (x) { return x.zh; }).join('\n\n'), parts: parts };
   }
 
@@ -3617,16 +3617,16 @@
       structure: struct,
       blocks: blocks,
       quick: zhSpace(quickTake(F, G, res, struct)),
-      vocalHint: vocalHint(F),
+      vocalHint: evidence.vocalHint(E) || vocalHint(F),
       // 结构化的证据数据：依据表、置信度标注都读它。mode = 'stems'（分轨成功）或 'mix'（整曲，降级）
       findings: evidence.rows(E).map(function (r) { r.claim = zhSpace(r.claim); r.tagZh = zhSpace(r.tagZh); r.detail = zhSpace(r.detail); r.caveats = r.caveats.map(zhSpace); r.evidence.forEach(function (e) { e.zh = zhSpace(e.zh); }); return r; }),
-      evidence: { mode: E.mode, notes: E.notes.map(zhSpace), quality: E.quality, inStyle: style.filter(function (t) { return t.fid; }).map(function (t) { return t.fid; }) }
+      evidence: { mode: E.mode, notes: E.notes.map(zhSpace), notesEn: E.notesEn.slice(), quality: E.quality, inStyle: style.filter(function (t) { return t.fid; }).map(function (t) { return t.fid; }) }
     };
   }
 
   var api = {
     VOICE_DETAILS: producer.VOICE_DETAILS, write: write, conflicts: conflicts, VOCALS: VOCALS, ROLE_ZH: ROLE_ZH, ROLE_ZH_EDM: ROLE_ZH_EDM,
-    _internals: { features: features, scoreGenres: scoreGenres, progression: progression, nameProgression: nameProgression, parseChord: parseChord, degree: degree, roman: roman, posName: posName, conflicts: conflicts, fit: fit, noteName: noteName, vocalHint: vocalHint }
+    _internals: { features: features, scoreGenres: scoreGenres, progression: progression, nameProgression: nameProgression, parseChord: parseChord, degree: degree, roman: roman, posName: posName, conflicts: conflicts, fit: fit, noteName: noteName, vocalHint: vocalHint, moodTags: moodTags }
   };
   root.TheOne = root.TheOne || {};
   root.TheOne.prompt = api;

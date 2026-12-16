@@ -130,10 +130,17 @@ test('歌词框的段落标签跟着听到的结构走，以 [End] 收尾', asyn
   assert.equal(a, '[Intro]\n[Verse]\n[Drop]\n[Verse]\n[Drop]\n[Bridge]\n[Drop]\n[End]');
 });
 
-test('解读按固定顺序分块（原来的八块不变，加上编曲、旋律与人声、配器、空间与效果），每块有标题和正文；和声只报稳定的循环', async () => {
+test('解读按固定顺序分块（最前面是“这次有没有分轨”，原来的八块不变，加上编曲、旋律与人声、配器、空间与效果），每块有标题和正文；和声只报稳定的循环', async () => {
   await eachOutput((w, name) => {
-    // 原来的八块都在、意思不变；编曲块插在段落和低频之间，旋律、配器在和声之后，空间在音色之后
-    assert.deepEqual(w.blocks.map(b => b.id), ['tempo', 'drums', 'form', 'arrangement', 'low', 'harmony', 'melody', 'instruments', 'sound', 'space', 'genre', 'limits'], name);
+    // 最前面一块说明这次有没有分轨、哪些结论因此变弱；原来的八块都在、意思不变；编曲块插在段落和低频之间，旋律、配器在和声之后，空间在音色之后
+    assert.deepEqual(w.blocks.map(b => b.id), ['evidence', 'tempo', 'drums', 'form', 'arrangement', 'low', 'harmony', 'melody', 'instruments', 'sound', 'space', 'genre', 'limits'], name);
+    // 示例和测试都没有分轨：这一块要照实说是整曲分析、哪几类结论变弱，并且说明低置信度的不进提示词
+    const ev = w.blocks[0];
+    assert.equal(w.evidence.mode, 'mix', name);
+    assert.match(ev.lead, /只有整曲分析/, name);
+    assert.match(ev.body.join(''), /没有分轨/, name);
+    assert.match(ev.body.join(''), /置信度下调/, name);
+    assert.match(ev.body.join(''), /低置信度的结论只留在表里，不进任何提示词/, name);
     assert.deepEqual(['melody', 'instruments', 'space'].map(id => w.blocks.find(b => b.id === id).title), ['旋律与人声', '配器', '空间与效果'], name);
     for (const b of w.blocks) {
       assert.ok(b.title && b.lead && b.body.length, `${name}: ${b.id}`);
@@ -205,7 +212,23 @@ function texts(w) {
   w.tags.forEach(t => out.push(t.en, t.zh, t.why));
   w.blocks.forEach(b => { out.push(b.lead); out.push(...b.body); b.stats.forEach(s => out.push(...s)); });
   w.structure.list.forEach(s => out.push(s.desc, s.zh, s.descZh || ''));
+  // 制作人描述、逐项结论与证据那张表（结论、描述词、证据的说明、测量值、注意事项）、分轨说明
+  out.push(P.producer.en, P.producer.zh, ...w.evidence.notes);
+  w.findings.forEach(r => {
+    out.push(r.topic, r.claim, r.claimEn, r.tag || '', r.tagZh || '', r.detail || '', r.areaZh, r.levelZh, r.sourceZh, ...r.caveats);
+    r.evidence.forEach(e => out.push(e.zh || ''));
+    r.measureList.forEach(m => out.push(m.label, m.text));
+  });
   return out;
+}
+/**
+ * 情绪词（dark / uplifting / tender…）是按大小调和能量档位推出来的，放在哪首歌上都成立，现在不进任何输出。
+ * 推这些词的规则还在内部（能量档位仍然要用）：这几条测试直接读内部算出来的词，确认规则本身没变
+ */
+function moodOf(res) {
+  const I = prompt._internals, F = I.features(res), G = I.scoreGenres(F);
+  F.primary = G[0];
+  return I.moodTags(F, G[0]).tags.filter(t => t.group === 'mood');
 }
 const block = (w, id) => w.blocks.find(b => b.id === id);
 const blockText = (w, id) => { const b = block(w, id); return [b.lead].concat(b.body, b.stats.map(s => s.join(' '))).join('\n'); };
@@ -611,10 +634,11 @@ test('审查修正：桥段比较、打击乐为主、长音不说压过、留�
   assert.ok(!/压过之后/.test(blockText(pad, 'sound')), blockText(pad, 'sound'));
   assert.match(blockText(pad, 'sound'), /说明不了压没压/);
   // (e) “留白多”只给起音真的稀的
-  const why = w => w.tags.filter(t => t.group === 'mood').map(t => t.why).join('\n');
-  assert.match(why(pad), /留白多/);
-  const busy = prompt.write(variant(drumless(a), r => { r.f.lufs = -22; r.f.plr = 6; r.f.onsetRate = 2.5; }));
-  assert.ok(!/留白多/.test(why(busy)), why(busy));
+  const why = r => moodOf(r).map(t => t.why).join('\n');
+  const padRes = variant(drumless(a), r => { r.f.lufs = -22; r.f.plr = 6; r.f.onsetRate = 1; });
+  assert.match(why(padRes), /留白多/);
+  const busyRes = variant(drumless(a), r => { r.f.lufs = -22; r.f.plr = 6; r.f.onsetRate = 2.5; });
+  assert.ok(!/留白多/.test(why(busyRes)), why(busyRes));
   // (f) dembow 每拍也有底鼓，不说“改成四踩”
   const dem = prompt.write(variant(a, r => r.d.sections.forEach(s => { if (s.pattern && s.pattern.fourOnFloor) s.pattern.dembow = true; })));
   assert.ok(!/改成四踩|换成了四踩/.test(blockText(dem, 'drums') + dem.quick), blockText(dem, 'drums'));
@@ -676,7 +700,7 @@ test('新字段：旋律与人声、配器、空间与效果三块都在，旋�
   }
   // 老结果（没有主旋律、配器、空间的测量）：三块不出，其余照旧
   const old = prompt.write(variant(await heard(0), r => { delete r.d.melody; delete r.d.instruments; delete r.d.space; r.d.sections.forEach(s => { delete s.arr; }); }));
-  assert.deepEqual(old.blocks.map(b => b.id), ['tempo', 'drums', 'form', 'arrangement', 'low', 'harmony', 'sound', 'genre', 'limits']);
+  assert.deepEqual(old.blocks.map(b => b.id), ['evidence', 'tempo', 'drums', 'form', 'arrangement', 'low', 'harmony', 'sound', 'genre', 'limits']);
   assert.ok(old.prompts.suno.full.length > 100);
 });
 
@@ -896,24 +920,51 @@ test('升华版：“副歌更有爆发力”只给有真副歌、靠副歌推�
 test('情绪：失真吉他墙、一个和弦的 riff、调不够清晰时不按大小调写明暗，只按能量和音色说', async () => {
   const a = await heard(0), b = await heard(1);
   const VALENCE = /^(uplifting|hopeful|euphoric|energetic|tender|warm|melancholic|introspective|dark|moody|nocturnal|feel-good|chill|mellow)$/;
-  const moods = w => w.tags.filter(t => t.group === 'mood').map(t => t.en);
+  // 这些词现在只在内部算（见 moodOf），不进任何输出；规则本身照旧
+  const moods = r => moodOf(r).map(t => t.en);
   // 失真吉他很确定（金属 / 硬摇滚的门槛）：厚重、凶猛这类词，依据里说 power chord 读不出大小调
   for (const base of [a, b]) {
-    const w = prompt.write(withLayer(base, 'distorted_guitar', 0.9));
-    const m = moods(w);
+    const r = withLayer(base, 'distorted_guitar', 0.9);
+    const m = moods(r);
     assert.ok(!m.some(x => VALENCE.test(x)), m.join(', '));
     assert.ok(m.includes('heavy') || m.includes('brooding'), m.join(', '));
-    assert.ok(w.tags.filter(t => t.group === 'mood').some(t => /power chord/.test(t.why)));
+    assert.ok(moodOf(r).some(t => /power chord/.test(t.why)));
   }
   // 和声几乎不动（一个和弦的 techno）：说“催眠”，不说欢腾
-  const still = prompt.write(variant(a, r => { r.d.chords.changesPerBar = 0.08; r.d.key.tonicShare = 0.95; }));
+  const still = variant(a, r => { r.d.chords.changesPerBar = 0.08; r.d.key.tonicShare = 0.95; });
   assert.ok(moods(still).includes('hypnotic') && !moods(still).some(x => VALENCE.test(x)), moods(still).join(', '));
-  assert.match(still.tags.find(t => t.en === 'hypnotic').why, /每小节只换 0\.08 次/);
+  assert.match(moodOf(still).find(t => t.en === 'hypnotic').why, /每小节只换 0\.08 次/);
   // 调性清晰度 0.55：大小调靠不住
-  const vague = prompt.write(variant(b, r => { r.d.key.clarity = 0.55; }));
+  const vague = variant(b, r => { r.d.key.clarity = 0.55; });
   assert.ok(!moods(vague).some(x => VALENCE.test(x)), moods(vague).join(', '));
   // 调清楚、和声在动、没有失真吉他：照常按大小调写（示例 B 是 D 大调的慢歌）
-  assert.ok(moods(prompt.write(b)).some(x => VALENCE.test(x)), moods(prompt.write(b)).join(', '));
+  assert.ok(moods(b).some(x => VALENCE.test(x)), moods(b).join(', '));
+});
+
+test('情绪词不进任何输出：按大小调和能量推出来的 dark / uplifting / tender 这类词放在哪首歌上都成立，Style、Udio、Musicful、制作人描述、完整描述里都不写', async () => {
+  let seen = 0;
+  for (let i = 0; i < demo.DEMOS.length; i++) {
+    const res = await heard(i), words = moodOf(res);
+    assert.ok(words.length, `${demo.DEMOS[i].name}: 内部应该还是算得出情绪词`);
+    for (const vocal of VOCALS) {
+      const w = prompt.write(res, { vocal }), P = w.prompts, name = `${demo.DEMOS[i].name} / ${vocal || '不写人声'}`;
+      assert.ok(!w.tags.some(t => t.group === 'mood'), `${name}: 依据表里不该有情绪词`);
+      assert.ok(!w.findings.some(r => words.some(m => r.tag === m.en)), `${name}: 结论表里不该有情绪词`);
+      const style = P.suno.full.split(', ').concat(P.suno.short.split(', '), P.elevate ? P.elevate.en.split(', ') : []);
+      for (const m of words) {
+        seen++;
+        assert.ok(!style.includes(m.en), `${name}: Style 里有 ${m.en}`);
+        // 以前的写法：制作人描述 “The feel is dark and driving.”、Udio “A dark, driving … track”、Musicful “Dark pop”、完整描述 “Mood: dark”
+        const head = new RegExp('^(An? )?' + m.en + '\\b', 'i');
+        assert.ok(!head.test(P.udio.en) && !head.test(P.musicful.en), `${name}: ${P.udio.en.slice(0, 60)} | ${P.musicful.en.slice(0, 40)}`);
+        assert.ok(!P.musicful.zh.startsWith(m.zh) && !P.udio.zh.startsWith('一首' + m.zh), `${name}: ${P.musicful.zh.slice(0, 30)}`);
+      }
+      assert.doesNotMatch(P.producer.en, /The feel is/, name);
+      assert.doesNotMatch(P.brief.en, /\bMood: /, name);
+      assert.doesNotMatch(P.brief.zh, /情绪：/, name);
+    }
+  }
+  assert.ok(seen > 0);
 });
 
 test('男女对唱：这条线当成两个人共用的人声线，完整描述不再说“没有当成你选的人声”，和 Style 一致', async () => {
@@ -1006,24 +1057,26 @@ test('鼓很晚才进来：Style、歌词框、编曲块用同一个“有没有
   assert.ok(!/drums (and bass )?enter at the first/.test(prompt.write(a).prompts.suno.full));
 });
 
-test('持续音为主：有 Pad 才说“饱满的铺底”，钢琴独奏说延音踏板的余响，都没有只说以持续音为主', async () => {
+test('持续音为主：“饱满的铺底”“以持续音为主”这类泛化的质感词不再写，量到的 Pad 直接叫出名字；钢琴独奏说延音踏板的余响', async () => {
   const b = await heard(1);
   const soft = r => { r.d.texture.perc = 0.15; };
-  // 示例本来就有 Pad
+  const GENERIC_TEXTURE = /lush sustained textures|mostly sustained tones/;
+  // 示例本来就有 Pad：Style 里写的是量到的那件乐器，不是“饱满的铺底”；打击成分的占比在完整描述里有数
   const pad = prompt.write(variant(b, soft));
-  assert.ok(pad.prompts.suno.full.includes('lush sustained textures'), pad.prompts.suno.full);
-  assert.match(pad.tags.find(t => t.en === 'lush sustained textures').why, /Pad 置信度 0\.\d\d/);
+  assert.ok(!GENERIC_TEXTURE.test(texts(pad).join('\n')), pad.prompts.suno.full);
+  assert.ok(pad.prompts.suno.full.includes('sustained pads'), pad.prompts.suno.full);
+  assert.match(pad.prompts.brief.en, /Texture: 15% of the energy is percussive/);
   // 钢琴独奏：没有 Pad，不说铺底
   const solo = prompt.write(variant(drumless(b), r => {
     soft(r); r.d.low.subShare = 0.02;
     r.d.instruments.layers = [{ id: 'piano', en: 'piano', zh: '钢琴', enSoft: 'struck keys', zhSoft: '击弦键盘音色', role: 'chords', conf: 0.8, share: 0.9, why: '测试 0.8', evidence: {} }];
     r.d.instruments.bass = { kind: 'none', conf: 0 };
   }));
-  assert.ok(!/lush sustained textures/.test(solo.prompts.suno.full) && solo.prompts.suno.full.includes('sustain-pedal resonance'), solo.prompts.suno.full);
+  assert.ok(!GENERIC_TEXTURE.test(solo.prompts.suno.full) && solo.prompts.suno.full.includes('sustain-pedal resonance'), solo.prompts.suno.full);
   assert.ok(!/铺底/.test(blockText(solo, 'sound')), blockText(solo, 'sound'));
-  // 什么家族都没报出来：只说以持续音为主
+  // 什么家族都没报出来：不编乐器，也不拿泛化的质感词凑数
   const bare = prompt.write(variant(b, r => { soft(r); r.d.instruments.layers = []; }));
-  assert.ok(!/lush sustained textures|sustain-pedal/.test(bare.prompts.suno.full) && bare.prompts.suno.full.includes('mostly sustained tones'), bare.prompts.suno.full);
+  assert.ok(!/sustain-pedal|sustained pads/.test(bare.prompts.suno.full) && !GENERIC_TEXTURE.test(texts(bare).join('\n')), bare.prompts.suno.full);
   assert.equal(prompt.conflicts(['sustain-pedal resonance', 'punchy percussive mix']).length, 1);
   assert.equal(prompt.conflicts(['sustain-pedal resonance'], { layers: [] }).length, 1);
 });
@@ -1037,7 +1090,8 @@ test('乐句长短按小节算：2.8 秒在慢歌里还不到一小节，不叫�
   assert.ok(ph(0.8, 0.3).includes('short, punchy phrases'), ph(0.8, 0.3));
   assert.ok(!/short, punchy phrases/.test(ph(1.3, 0.5)), '0.5 小节但 1.3 秒：不算短促');
   const w = prompt.write(withMelody(b, 67, { phrase: 4.2, phraseBars: 1.6 }), { vocal: 'female' });
-  assert.equal(w.tags.find(t => t.en === 'long flowing phrases').why, '乐句中位 4.2 秒（约 1.6 小节）');
+  // 依据还是那句带数字的话，后面跟着证据的范围和置信度
+  assert.equal(w.tags.find(t => t.en === 'long flowing phrases').why, '乐句中位 4.2 秒（约 1.6 小节）；证据：全曲；置信度中（0.55，整曲）');
 });
 
 test('和弦节奏：四分之三以上的小节有两个和弦才说“一小节两个和弦”，一半到四分之三说“一到两个”', async () => {
@@ -1359,15 +1413,22 @@ test('鼓型块拿来比的那两段和全曲平均的抬升差得多时，说�
   assert.match(blockText(same, 'drums'), /用的是同一套鼓型，这两段的响度也差不多/);
 });
 
-test('Musicful 的中文开头：情绪和曲风之间加“的”（有推进感的雷鬼动，不是“有推进感雷鬼动”）', async () => {
-  let checked = 0;
+test('Musicful 的中文开头：曲风前面的修饰词和曲风之间加“的”（爵士味的流行，不是“爵士味流行”）；没有修饰词就直接以曲风开头', async () => {
+  // 情绪词不再写了，曲风前面剩下的修饰词只有量出来的“爵士味”
+  let plain = 0;
   await eachOutput(w => {
-    const m1 = w.tags.find(t => t.group === 'mood'), zh = w.prompts.musicful.zh, g = w.genre.primary.zh.replace(/（.*$/, '');
-    if (!m1) return;
-    assert.ok(zh.startsWith(m1.zh + '的' + g) || zh.startsWith(m1.zh + '的 ' + g), zh);
-    checked++;
+    const zh = w.prompts.musicful.zh, g = w.genre.primary.zh.replace(/（.*$/, '');
+    if (w.tags.some(t => t.en === 'jazzy')) return;
+    assert.ok(zh.startsWith(g), zh);
+    assert.ok(w.prompts.musicful.en.toLowerCase().startsWith(w.genre.primary.en.toLowerCase()), w.prompts.musicful.en);
+    plain++;
   });
-  assert.ok(checked > 0);
+  assert.ok(plain > 0);
+  const jazzy = prompt.write(variant(await heard(1), r => { r.d.chords.seventh = 0.6; }));
+  const g = jazzy.genre.primary.zh.replace(/（.*$/, ''), zh = jazzy.prompts.musicful.zh;
+  assert.ok(zh.startsWith('爵士味的' + g) || zh.startsWith('爵士味的 ' + g), zh);
+  assert.match(jazzy.prompts.musicful.en, /^Jazzy /);
+  assert.match(jazzy.prompts.udio.zh, /^一首爵士味的/);
 });
 
 test('“爵士味”只给爵士 / 酒廊、R&B 一路的歌或一半以上带七音的歌，而且不和“七和弦色彩”一起写', async () => {
@@ -1384,6 +1445,12 @@ test('“爵士味”只给爵士 / 酒廊、R&B 一路的歌或一半以上带�
   assert.ok(!/seventh-chord colour/.test(style(most)), style(most));
   assert.match(most.tags.find(t => t.en === 'jazzy').why, /60% 的和弦带七音（一半以上）/);
   assert.ok(prompt.conflicts(['jazzy', 'seventh-chord colour']).length > 0);
+  // 它是量出来的和声色彩，不是情绪词：归在和声里，结论那一句带着数字，制作人描述和 Style 说的是同一件事
+  assert.equal(most.tags.find(t => t.en === 'jazzy').group, 'harmony');
+  const row = most.findings.find(r => r.tag === 'jazzy');
+  assert.equal(row.area, 'harmony');
+  assert.match(row.claimEn, /60% of the chords carry a seventh/);
+  assert.ok(most.prompts.producer.en.includes(row.claimEn), most.prompts.producer.en);
 });
 
 test('不认识的人声选项（空串、none、拼错的值）当作不写人声，不会报错', async () => {
@@ -1444,8 +1511,17 @@ test('制作人描述按照实测写出转位、奏法、分段叠层以及末�
   const r = await bandMix();
   const out = prompt.write(r), p = out.prompts, en = p.producer.en;
   for (const part of [/pop rock/i, /pop-punk/, /152 BPM/, /4\/4/, /D major/, /8-bar D–A\/C#–Bm–G/, /descending/,
-    /palm-muted/, /power chords/, /pre-chorus/, /higher hook/, /extra kick on beat 3/, /sharp stop/]) assert.match(en, part);
+    /palm-muted/, /power chords/, /pre-chorus/, /higher chorus hook/, /extra kick on beat 3/, /sharp stop/i]) assert.match(en, part);
   assert.doesNotMatch(en, /duet|vocals|Mandarin|rapper|singing|hard rock|aggressive|beatless|undefined|NaN/i);
+  // 描述按组分行：标题行、和声、旋律、编曲、鼓、段落；没选人声、也没有分轨，旋律那一行不挂在“人声”名下
+  assert.deepEqual(en.split('\n').slice(1).map(l => l.split(' — ')[0]), ['Harmony', 'Melody', 'Arrangement', 'Drums', 'Form']);
+  // 主歌的鼓型是完整的（鼓活跃度 0.95），只是副歌更密：不说“鼓到副歌才满起来”
+  assert.doesNotMatch(en + p.suno.full, /full strength|full drums hold back/);
+  // 描述里的每一句都对得上结论表里的一条（中、高置信度）
+  const claims = out.findings.filter(r => r.inPrompts).map(r => r.claimEn);
+  for (const c of ['The chorus is 7.5 dB louder than the verses.', 'The 8-bar intro (0:00–0:13) has no drums and no low end; the drums enter at 0:13 (verse).']) {
+    assert.ok(en.includes(c) && claims.includes(c), c + '\n' + en);
+  }
   assert.match(p.producer.zh, /D–A\/C♯–Bm–G/);
   assert.equal(out.structure.list.filter(s => s.tag === 'Chorus').length, 2);
   assert.match(p.lyrics.rich, /Chorus 2: .*extra kick on 3/);
@@ -1542,18 +1618,23 @@ test('电子流行：速度带以外也用主鼓重入、动机回归和循环�
     for (const word of [/2010s-style dance-pop/i, /139 BPM/, /four-on-the-floor/, /8-bit/, /Bm–G–D–A/]) assert.match(text, word);
     assert.doesNotMatch(text, /cinematic|beatless|no drum pattern|no instrument family|instrumental lead line|alto range|tenor range|cold ending|undefined|NaN/i);
   }
-  assert.match(p.producer.en, /first two drops/);
-  assert.match(p.producer.en, /short tail/);
+  assert.match(p.producer.en, /Opening synth hook reprised in the drops\./);
+  assert.match(p.producer.en, /Short decay on the final note\./);
   assert.match(p.producer.zh, /合成器动机/);
+  // 动机在哪两处回来，写在这条结论的证据里（两次 Drop 的开头）
+  const hook = w.findings.find(r => r.tag === 'opening synth hook reprised in the drops');
+  assert.deepEqual(hook.evidence.map(e => Math.round(e.t0)), w.structure.list.filter(x => x.tag === 'Drop').map(x => Math.round(x.start)));
   assert.match(p.lyrics.rich, /opening synth hook returns/);
   assert.match(blockText(w, 'instruments'), /13 dB/);
   assert.doesNotMatch(blockText(w, 'tempo'), /量化过|跟着节拍器|程序化鼓/);
   assert.doesNotMatch(p.brief.en, /locked to the grid|1[.]00 chord changes/);
   assert.ok(w.tags.every(t => t.why && !t.zh.includes('，')));
-  // 绝对响度标签应随电平改变。曲风、乐句和编曲则应完全一致。
+  // 绝对响度只在完整描述里按读数写（“loud modern master”这类泛化的母带形容词不再写）；整体调低 10 dB，曲风、乐句和编曲完全一致
   const quiet = prompt.write(variant(r, t => t.f.lufs -= 10), { vocal: 'male' });
-  assert.doesNotMatch(quiet.prompts.producer.en, /loud modern master/i);
-  assert.equal(quiet.prompts.producer.en, p.producer.en.replace(/Loud modern master, d/, 'D'));
+  for (const t of [p.producer.en, p.suno.full, quiet.prompts.producer.en, quiet.prompts.suno.full]) assert.doesNotMatch(t, /loud modern master/i);
+  assert.equal(quiet.prompts.producer.en, p.producer.en);
+  assert.match(p.brief.en, /−9\.0 LUFS integrated/);
+  assert.match(quiet.prompts.brief.en, /−19\.0 LUFS integrated/);
 });
 
 test('方波音色、旋律重现、风格类比各有门槛；混合主线不替歌手定音域', async () => {
@@ -1565,6 +1646,8 @@ test('方波音色、旋律重现、风格类比各有门槛；混合主线不�
   assert.equal(v.tags.filter(t => t.user).length, 4);
   const inst = prompt.write(r, { vocal: 'instrumental' });
   assert.doesNotMatch(inst.prompts.producer.en, /vocal|speech|chant|singing/i);
+  assert.match(inst.prompts.producer.en, /^Instrumental throughout \(your choice\)\.$/m);
+  assert.match(inst.prompts.producer.zh, /^全曲为纯音乐（你选的）。$/m);
   assert.doesNotMatch(blockText(inst, 'melody'), /近口语|齐唱|说唱|人数/);
   assert.match(blockText(inst, 'melody'), /短促的重复音/);
   for (const change of [
@@ -1590,18 +1673,23 @@ test('稳定脉冲与无鼓分开：最响段未分类时先看全曲，两者�
   r.d.songPattern = p;
   const w = prompt.write(r);
   assert.notEqual(w.genre.primary.id, 'cinematic');
-  assert.match(w.prompts.producer.en, /pulse is steady/);
+  assert.match(w.prompts.producer.en, /^Drums — The pulse is steady, though the exact drum pattern is unclear\.$/m);
+  // 这句是一条中等置信度的结论：证据是全曲，测量值里有拍点稳定度
+  const pulse = w.findings.find(x => x.id === 'rhythm.groove');
+  assert.equal(pulse.level, 'medium');
+  assert.ok(pulse.measureList.some(m => m.label === '拍点稳定度'), JSON.stringify(pulse.measureList));
   assert.doesNotMatch(w.prompts.suno.full, /beatless|four-on-the-floor/);
   assert.doesNotMatch(w.quick, /没有固定的鼓型|推进靠持续的和声/);
 });
 
 test('慢歌的情绪：67 BPM、起音稀的抒情歌，母带压到 −8 LUFS、副歌进了鼓也不说成昂扬或欢腾；真在动的歌照旧按能量走', async () => {
   const b = await heard(1);
-  const moods = w => w.tags.filter(t => t.group === 'mood');
-  const at = (bpm, on, lufs) => prompt.write(variant(b, r => {
+  // 情绪词现在只在内部算（见 moodOf），不进任何输出；能量档位的规则照旧
+  const moods = r => moodOf(r);
+  const at = (bpm, on, lufs) => variant(b, r => {
     Object.assign(r.d.tempo, { bpm, oneBpm: bpm, gridBpm: bpm, range: [bpm - 0.1, bpm + 0.1] });
     r.f.bpm = bpm; r.f.onsetRate = on; r.f.lufs = lufs;
-  }));
+  });
   const LIFTED = /^(uplifting|hopeful|euphoric|energetic|feel-good|groovy|driving|anthemic)$/, CALM = /^(tender|warm|chill|mellow)$/;
   const names = w => moods(w).map(t => t.en);
   const ballad = moods(at(67, 2.1, -8));
@@ -1616,12 +1704,24 @@ test('慢歌的情绪：67 BPM、起音稀的抒情歌，母带压到 −8 LUFS�
 test('制作人描述里鼓什么时候进来，按每段量到的鼓说：主歌没鼓就不说“前奏之后鼓进来”', async () => {
   const b = await heard(1);
   const producer = w => w.prompts.producer;
-  // 示例 B：只有前奏没鼓
-  assert.match(producer(prompt.write(b)).en, /The drums enter after an 8-bar intro\./);
+  // 示例 B：只有前奏没鼓。那一句带着前奏的起止时间、小节数和鼓进来的时间
+  const plain = prompt.write(b);
+  assert.ok(producer(plain).en.includes('The 8-bar intro (0:00–0:21) has no drums and no low end; the drums enter at 0:21 (verse 1).'), producer(plain).en);
+  assert.ok(producer(plain).zh.includes('前奏（0:00–0:21，8 小节）没有鼓，也没有低频；鼓在 0:21（主歌 1）进来。'), producer(plain).zh);
+  // 主歌的鼓型是完整的，副歌只是更密：不另说“鼓到副歌才满起来”
+  assert.doesNotMatch(producer(plain).en + plain.prompts.suno.full, /full strength|full drums hold back/);
   // 两段主歌和间奏的鼓活跃度都不到 0.35：鼓到副歌才进来，前面 8 + 12 + 4 + 8 小节都没有鼓
   const w = prompt.write(variant(b, r => r.d.sections.forEach(s => { if (s.role !== 'chorus') s.drums = Math.min(s.drums, 0.2); })));
   const p = producer(w);
-  assert.ok(!/after an? \d+-bar intro/.test(p.en), p.en);
-  assert.match(p.en, /The drums hold back until the chorus, 32 bars in\./);
-  assert.match(p.zh, /鼓组一直等到副歌才加入（前面 32 小节没有鼓）。/);
+  assert.ok(!/the drums enter at 0:21|after an? \d+-bar intro/.test(p.en), p.en);
+  assert.ok(p.en.includes('The 8-bar intro (0:00–0:21) has no drums and no low end.'), p.en);
+  assert.ok(p.en.includes('The drums hold back until the chorus at 1:23, 32 bars in.'), p.en);
+  assert.ok(p.zh.includes('鼓一直等到 1:23 的副歌才进来（前面 32 小节没有鼓）。'), p.zh);
+  // 示例 A：主歌只有一层轻的鼓（鼓活跃度 0.38），Drop 才满起来（0.99）——两个时间都照实写，不把 0:04 说成“鼓进来”
+  const a = prompt.write(await heard(0)), pa = producer(a);
+  assert.ok(pa.en.includes('a lighter drum part comes in at 0:04 (verse 1)'), pa.en);
+  assert.match(pa.en, /The drums reach full strength at 0:19 \(drop 1, drum activity 0\.99\); in every earlier section the drum activity stays at or below 0\.38/);
+  const entry = a.findings.find(x => x.id === 'rhythm.entry');
+  assert.deepEqual(entry.evidence.map(e => Math.round(e.t0)), [19, 4]);
+  assert.ok(a.prompts.suno.full.includes('full drums hold back until 0:19'), a.prompts.suno.full);
 });

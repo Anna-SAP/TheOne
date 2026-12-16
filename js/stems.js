@@ -94,8 +94,8 @@
 
   /**
    * 探针：标签器 192 维向量上的 20 个线性分类器（OpenMIC-2018 训练，见 tagdata.js 的说明）。
-   * 每个时间窗、每一类给一个等级：3 = 超过“误报 2%”的线，2 = 超过“误报 5%”，1 = 超过“误报 15%”，0 = 没过线。
-   * 这三条线是在 OpenMIC 官方测试集的反例上定的。
+   * 每个时间窗、每一类给一个等级：4 = 超过“误报 0.5%”的线，3 = 超过“误报 2%”，2 = 超过“误报 5%”，1 = 超过“误报 15%”，0 = 没过线。
+   * 这四条线是在 OpenMIC 官方测试集的反例上定的。
    */
   function probeScores(P, embed) {
     var out = new Float32Array(P.classes.length);
@@ -106,7 +106,16 @@
     }
     return out;
   }
-  function levelOf(P, c, s) { return s > P.strong[c] ? 3 : s > P.clear[c] ? 2 : s > P.weak[c] ? 1 : 0; }
+  function levelOf(P, c, s) { return P.very && s > P.very[c] ? 4 : s > P.strong[c] ? 3 : s > P.clear[c] ? 2 : s > P.weak[c] ? 1 : 0; }
+
+  /**
+   * 模型自带的分类头（AudioSet 类别）给探针把一道关。只对“分类头有判别力”的乐器起作用：
+   * OpenMIC 里真有这件乐器的片段，90% 的同类概率都在 0.05 以上的那几类（现在是吉他和钢琴）。
+   *   - 一个窗探针过了线，但分类头的同类概率不到 HEAD_FLOOR：不算（OpenMIC 上这种情况 8 条里只有 2 条是真的）
+   *   - 一个窗里“像竖琴”的概率比同类概率还高：不算（探针的 20 类里没有竖琴，拨弦的琶音会被它归到吉他或钢琴）
+   * 被否决的窗降成“弱”，仍然参与把相邻的段连起来
+   */
+  var HEAD_FLOOR = 0.01, HEAD_INFORMATIVE = 0.05, RIVALS = { guitar: ['Harp'], piano: ['Harp'] };
 
   /**
    * 过了“误报 5%”那条线的窗连成一段；中间只隔一个窗、而且那个窗也过了“误报 15%”的线，就并在一起。
@@ -139,7 +148,7 @@
   function instrumentsOf(tags, duration, sections, levelAt) {
     var D = tagdata();
     if (!tags || !tags.accomp || !tags.accomp.length || !D || !D.probe) return null;
-    var P = D.probe, win = tags.window || 10, wins = tags.accomp;
+    var P = D.probe, H = P.head || null, win = tags.window || 10, wins = tags.accomp;
     var hop = wins.length > 1 ? Math.max(1, wins[1].t - wins[0].t) : win;
     var rows = wins.map(function (w) { return { t0: w.t, t1: Math.min(duration, w.t + win), s: probeScores(P, w.embed), logits: w.logits }; });
     var quiet = 0;
@@ -150,20 +159,41 @@
     }
     var label = function (name) { return D.labels.indexOf(name); };
     var prob = function (row, name) { var i = label(name); return i < 0 ? 0 : sigmoid(row.logits[i]); };
+    // 分类头的同类概率：同类的几个 AudioSet 类别里取最大的
+    var family = function (row, c) {
+      var ix = H.family[c], m = 0;
+      for (var i = 0; i < ix.length; i++) { var p = sigmoid(row.logits[ix[i]]); if (p > m) m = p; }
+      return m;
+    };
+    var levels = [];
     var list = P.classes.map(function (id, c) {
-      var lv = rows.map(function (r) { return r.quiet ? 0 : levelOf(P, c, r.s[c]); });
+      var checked = !!(H && H.p10[c] >= HEAD_INFORMATIVE), vetoed = 0, rivals = RIVALS[id] || [];
+      var lv = rows.map(function (r) {
+        if (r.quiet) return 0;
+        var v = levelOf(P, c, r.s[c]);
+        if (v >= 2 && checked) {
+          var f = family(r, c), rival = 0;
+          rivals.forEach(function (nm) { rival = Math.max(rival, prob(r, nm)); });
+          if (f < HEAD_FLOOR || rival > f) { vetoed++; return 1; }
+        }
+        return v;
+      });
+      levels.push(lv);
       var spans = spansOf(rows, lv, hop, duration);
-      var strong = 0, clear = 0, weak = 0, best = -Infinity, bestAt = 0;
+      var very = 0, strong = 0, clear = 0, weak = 0, best = -Infinity, bestAt = 0, headSum = 0;
       lv.forEach(function (v, k) {
-        if (v >= 3) strong++; if (v >= 2) clear++; if (v >= 1) weak++;
+        if (v >= 4) very++; if (v >= 3) strong++; if (v >= 2) clear++; if (v >= 1) weak++;
+        if (v >= 2 && checked) headSum += family(rows[k], c);
         var m = rows[k].s[c] - P.clear[c];
         if (m > best) { best = m; bestAt = k; }
       });
       var covered = 0;
       spans.forEach(function (sp) { covered += sp.t1 - sp.t0; });
       return {
-        id: id, auc: P.auc[c], recall: P.recall[c], strong: strong, clear: clear, weak: weak, windows: rows.length,
+        id: id, auc: P.auc[c], recall: P.recall[c], very: very, strong: strong, clear: clear, weak: weak, windows: rows.length,
         margin: r1(best), bestAt: r1(rows[bestAt].t0), spans: spans, coverage: r2(covered / Math.max(1, duration)),
+        // 分类头的同类概率在“听出”的那些窗上的平均，以及 OpenMIC 正例的 5% / 10% 分位（只有吉他、钢琴有）
+        head: checked ? { mean: clear ? Math.round(headSum / clear * 1000) / 1000 : 0, p05: H.p05[c], p10: H.p10[c], vetoed: vetoed } : null,
         sections: sections.map(function (s) {
           var o = 0;
           spans.forEach(function (sp) { o += overlap(sp.t0, sp.t1, s.start, s.end); });
@@ -171,12 +201,12 @@
         })
       };
     });
-    // 原始类别里用得上的几个限定词：在这件乐器过线的那些窗上取平均概率
+    // 原始类别里用得上的几个限定词：在这件乐器“听出”的那些窗上取平均概率
     function rawOver(inst, names) {
       var lvIdx = P.classes.indexOf(inst), out = {}, n = 0;
       names.forEach(function (nm) { out[nm] = 0; });
-      rows.forEach(function (r) {
-        if (r.quiet || (lvIdx >= 0 && levelOf(P, lvIdx, r.s[lvIdx]) < 2)) return;
+      rows.forEach(function (r, k) {
+        if (r.quiet || (lvIdx >= 0 && levels[lvIdx][k] < 2)) return;
         n++;
         names.forEach(function (nm) { out[nm] += prob(r, nm); });
       });
@@ -184,7 +214,7 @@
       out.windows = n;
       return out;
     }
-    // 不在 20 类里、只能看原始类别的几样：概率过 0.08 的窗连成段（没有标定过，下游只给低置信度）
+    // 不在 20 类里、只能看原始类别的几样：概率过线的窗连成段（没有标定过，下游只给低置信度）
     function rawSpans(name, thr) {
       var lv = rows.map(function (r) { var p = r.quiet ? 0 : prob(r, name); return p >= 2 * thr ? 3 : p >= thr ? 2 : p >= thr / 2 ? 1 : 0; });
       var sp = spansOf(rows, lv, hop, duration), peak = 0;
@@ -197,14 +227,14 @@
       window: win, hop: hop, windows: rows.length, quietWindows: quiet, list: list, byId: byId,
       qualifiers: {
         piano: rawOver('piano', ['Piano', 'Electric piano', 'Keyboard (musical)']),
-        guitar: rawOver('guitar', ['Acoustic guitar', 'Electric guitar', 'Steel guitar, slide guitar', 'Bass guitar']),
+        guitar: rawOver('guitar', ['Guitar', 'Acoustic guitar', 'Electric guitar', 'Steel guitar, slide guitar', 'Bass guitar']),
         organ: rawOver('organ', ['Organ', 'Electronic organ', 'Hammond organ']),
         strings: rawOver(null, ['Bowed string instrument', 'String section', 'Violin, fiddle', 'Cello', 'Double bass', 'Pizzicato', 'Orchestra']),
         drums: rawOver('drums', ['Drum kit', 'Drum machine', 'Snare drum', 'Bass drum', 'Hi-hat', 'Cymbal', 'Tambourine'])
       },
       extras: BACKGROUND.filter(function (b) { return label(b[0]) >= 0; }).map(function (b) { return rawSpans(b[0], b[1]); })
         .filter(function (x) { return x.spans.length; }),
-      rows: rows.map(function (r) { return { t0: r1(r.t0), t1: r1(r.t1), quiet: !!r.quiet, levels: P.classes.map(function (_, c) { return r.quiet ? 0 : levelOf(P, c, r.s[c]); }) }; })
+      rows: rows.map(function (r, k) { return { t0: r1(r.t0), t1: r1(r.t1), quiet: !!r.quiet, levels: P.classes.map(function (_, c) { return levels[c][k]; }) }; })
     };
   }
 
