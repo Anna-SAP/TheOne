@@ -564,7 +564,7 @@ test('页面文案只说量得到的：配器分两种情况写（分轨时在�
 
 test('分离那一行的说明：下载写出已下 / 总共多少 MB 并说明只下一次；分离和识别写第几段、还要多久', () => {
   assert.equal(s2p.sepStageText(null), '准备分离人声和伴奏');
-  assert.equal(s2p.sepStageText({ phase: 'download', loaded: 4 * 1048576, total: 17468018 }), '下载分离模型 4.0 / 16.7 MB（只在第一次下载，之后走浏览器缓存）');
+  assert.equal(s2p.sepStageText({ phase: 'download', loaded: 4e6, total: 17468018 }), '下载分离模型 4.0 / 17.5 MB（只在第一次下载，之后走浏览器缓存）');
   assert.equal(s2p.sepStageText({ phase: 'download' }), '下载分离模型');
   assert.equal(s2p.sepStageText({ phase: 'init' }), '启动分离引擎');
   assert.equal(s2p.sepStageText({ phase: 'separate', done: 3, segments: 24, eta: 12.4 }), '分离人声和伴奏：第 3 / 24 段，大约还要 12 秒');

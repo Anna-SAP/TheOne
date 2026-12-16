@@ -555,7 +555,10 @@
     if (Vb && Vb.held >= 4) {
       var wv = where(Vb.share, REF.vibShare), vc, vtag;
       if (Vb.share < 0.07) {
-        vc = { en: 'Held notes stay straight: vibrato on only ' + pct(Vb.share) + ' of ' + n0(Vb.held) + ' s of long notes.', zh: '长音基本是直的：' + n0(Vb.held) + ' 秒的长音里只有 ' + pct(Vb.share) + ' 带颤音。' };
+        // 四舍五入后是 0% 时不写“只有 0%”
+        vc = Math.round(100 * Vb.share) < 1
+          ? { en: 'Held notes stay straight: no vibrato found in ' + n0(Vb.held) + ' s of long notes.', zh: '长音是直的：' + n0(Vb.held) + ' 秒的长音里没有量到颤音。' }
+          : { en: 'Held notes stay straight: vibrato on only ' + pct(Vb.share) + ' of ' + n0(Vb.held) + ' s of long notes.', zh: '长音基本是直的：' + n0(Vb.held) + ' 秒的长音里只有 ' + pct(Vb.share) + ' 带颤音。' };
         vtag = { en: 'straight-toned held notes', zh: '长音直声不加颤音' };
       } else {
         var many = wv >= 3;
@@ -730,7 +733,7 @@
         caveats: (x.auc < 0.85 ? ['这一类乐器模型本身认得不准（测试集 AUC ' + n2(x.auc) + '）'] : [])
           .concat(c < 0.5 ? ['只在零星的时间窗里过线，可能是碰巧（每个窗有 2%–5% 的误报）'] : [])
           .concat(headFaint(x) ? ['模型自带的同类概率偏低（这些窗平均 ' + n2(x.head.mean) + '；真有这件乐器的样本 95% 在 ' + n2(x.head.p05) + ' 以上）：可能混得很靠后，也可能是音色相近的别的乐器'] : [])
-          .concat(x.head && x.head.vetoed ? ['另有 ' + x.head.vetoed + ' 个窗探针过了线，但模型自带的类别不支持（同类概率不到 0.01，或更像竖琴），没有算进来'] : [])
+          .concat(x.head && x.head.vetoed ? ['另有 ' + x.head.vetoed + ' 个时间窗的分数也过了线，但模型自己给这类乐器的概率太低（不到 0.01）或者更像竖琴，没有算进来'] : [])
           .concat(note ? [note] : []).concat(bleed ? ['伴奏轨里还漏着人声，可能影响判断'] : []),
         detail: '伴奏轨每 10 秒一窗（步长 ' + n0(I.hop) + ' 秒）过声音类别模型；过“误报 5%”那条线算听出',
         entry: all ? { t: 0, en: en, zh: zh, sec: -1 } : { t: first.t0, en: en, zh: zh, sec: si }
@@ -927,8 +930,11 @@
     }
     var perBar = e.newPerBeat * meter, long = e.longShare >= 0.7, short = e.longShare <= 0.3;
     var en = ['Bass between ' + note(B.lo) + ' and ' + note(B.hi) + ', sounding for ' + pct(e.cover) + ' of the track'], zh = ['贝斯在 ' + noteZh(B.lo) + '–' + noteZh(B.hi) + ' 之间，全曲 ' + pct(e.cover) + ' 的时间有音'];
-    en.push((long ? 'mostly long held notes' : short ? 'mostly short notes' : 'a mix of long and short notes') + ' (' + pct(e.longShare) + ' long), about ' + n1(perBar) + ' new notes per bar');
-    zh.push((long ? '以长音为主' : short ? '以短音为主' : '长短音都有') + '（长音占 ' + pct(e.longShare) + '），每小节大约 ' + n1(perBar) + ' 个新音');
+    // perBar 量的是“有低音的拍里，几拍是在拍点上起新音的”：落在反拍上的音不算，所以不能说成“每小节几个音”
+    en.push((long ? 'mostly long held notes' : short ? 'mostly short notes' : 'a mix of long and short notes') + ' (' + pct(e.longShare) + ' long)');
+    zh.push((long ? '以长音为主' : short ? '以短音为主' : '长短音都有') + '（长音占 ' + pct(e.longShare) + '）');
+    if (perBar < 0.25) { en.push('new notes almost never start on the beat'); zh.push('新音几乎不落在拍点上'); }
+    else { en.push('a new note starts on about ' + n1(perBar) + ' of every ' + meter + ' beats'); zh.push('每 ' + meter + ' 拍里大约 ' + n1(perBar) + ' 拍起新音'); }
     if (B.roots != null) { en.push(pct(B.roots) + ' of the notes sit on the chord root'); zh.push(pct(B.roots) + ' 的音落在和弦根音上'); }
     if (B.kind && B.kind !== 'none' && B.en) { en.push('envelope reads as ' + B.en); zh.push('包络像' + B.zh); }
     var evs = [];
@@ -1400,8 +1406,8 @@
     rt60Sec: ['句尾衰减', 's'], spreadSec: ['各句相差', 's'], phraseEnds: ['句尾', 'n'], at300msDb: ['300 毫秒后', 'db'],
     windowsClear: ['听出的时间窗', 'n'], windowsStrong: ['很明确的时间窗', 'n'], windowsVery: ['非常明确的时间窗', 'n'], windowsTotal: ['时间窗总数', 'n'], coverage: ['覆盖', 'pct'], classAuc: ['这一类的区分度（AUC）', 'x'],
     electricPianoProb: ['电钢琴概率', 'p'], pianoProb: ['钢琴概率', 'p'], electricGuitarProb: ['电吉他概率', 'p'], acousticGuitarProb: ['原声吉他概率', 'p'], celloWindows: ['像大提琴的窗', 'n'], violinWindows: ['像小提琴的窗', 'n'],
-    headProb: ['模型自带的同类概率（听出的窗平均）', 'p'], headVetoed: ['探针过线但被否决的窗', 'n'],
-    lowNote: ['最低', 'x'], highNote: ['最高', 'x'], cover: ['有音的时间', 'pct'], longShare: ['长音占', 'pct'], newNotesPerBar: ['每小节新音', 'x'], onRoots: ['落在根音', 'pct'], decayDbPerSec: ['长音每秒衰减', 'db'],
+    headProb: ['模型自带的同类概率（听出的窗平均）', 'p'], headVetoed: ['分数过线但没算进来的时间窗', 'n'],
+    lowNote: ['最低', 'x'], highNote: ['最高', 'x'], cover: ['有音的时间', 'pct'], longShare: ['长音占', 'pct'], newNotesPerBar: ['每小节里起新音的拍数', 'x'], onRoots: ['落在根音', 'pct'], decayDbPerSec: ['长音每秒衰减', 'db'],
     peakProb: ['模型概率最高', 'p'], spans: ['出现', 'times'], mean: ['平均概率', 'p'], peak: ['最高概率', 'p'], top: ['最多', 'x'],
     kick: ['底鼓强度', 'x'], snare: ['军鼓强度', 'x'], hat: ['高频起音强度', 'x'], kickSteps: ['底鼓落在十六分格', 'x'], snareSteps: ['军鼓落在十六分格', 'x'],
     activity: ['鼓活跃度', 'x'], before: ['之前最高', 'x'], drumsActivity: ['鼓活跃度', 'x'], pulseStability: ['拍点稳定度', 'x'], percShare: ['打击成分占能量', 'pct'],

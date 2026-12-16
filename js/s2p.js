@@ -299,7 +299,8 @@
    */
   function sepStageText(p) {
     if (!p || !p.phase) return '准备分离人声和伴奏';
-    var mb = function (b) { return (Math.max(0, b || 0) / 1048576).toFixed(1); };
+    // 十进制的 MB，和页面上写的“约 17.5 MB”是同一种算法
+    var mb = function (b) { return (Math.max(0, b || 0) / 1e6).toFixed(1); };
     var eta = finite(p.eta) && p.eta >= 3 ? '，大约还要 ' + Math.round(p.eta) + ' 秒' : '';
     if (p.phase === 'download') return p.total ? '下载分离模型 ' + mb(p.loaded) + ' / ' + mb(p.total) + ' MB（只在第一次下载，之后走浏览器缓存）' : '下载分离模型';
     if (p.phase === 'init') return '启动分离引擎';
