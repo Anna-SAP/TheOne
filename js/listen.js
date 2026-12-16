@@ -2086,7 +2086,59 @@
       { duration: res.f.duration, sections: d.sections || [], bars: d.bars || [], pattern: d.pattern || null, meter: d.meter }, onProgress);
     res.stems = S;
     syncMelody(d, S);
+    syncHats(d, S);
+    // 和弦在伴奏轨上再认一遍（色度里没有人声的旋律音），和整曲上认的逐小节对照：两边一致的比例就是这份和弦进行有多稳
+    try {
+      var n = Math.min(mix[0].length, sep.vocals[0].length), acc = new Float32Array(n), ML = mix[0], MR = mix[1] || ML, VL = sep.vocals[0], VR = sep.vocals[1] || VL;
+      for (var i = 0; i < n; i++) acc[i] = (ML[i] + MR[i] - VL[i] - VR[i]) / 2;
+      S.chords = await chordsOn(acc, d);
+    } catch (e) { S.chords = null; }
     return res;
+  }
+
+  /** 给一条单声道（伴奏轨），沿用整曲上已经数好的拍和小节，逐拍认和弦，再按小节归并 */
+  async function chordsOn(mono, d) {
+    var beats = d.beats || [], bars = d.bars || [], meter = d.meter || 4;
+    if (beats.length < 8 || !bars.length || !d.chords || !d.chords.perBar) return null;
+    var B = await passChroma(mono), C = await passBass(mono, B.tuning);
+    var nb = beats.length, tc = [], bc = [];
+    for (var i = 0; i < nb; i++) {
+      var tb = i + 1 < nb ? beats[i + 1] : beats[i] + (beats[i] - beats[i - 1]);
+      tc.push(norm12(chromaRange(B.chroma, B, beats[i], tb)));
+      bc.push(norm12(chromaRange(C.chroma, C, beats[i], tb)));
+    }
+    var tonalE = beats.slice(0, -1).map(function (t, j) { return meanRange(B.energy, B, t, beats[j + 1]); });
+    var seq = recognizeChords(beats, tc, bc, tonalE);
+    // 小节 → 这一小节里占多数的和弦（和整曲那边同一个归并办法的简化版：一小节一个）
+    var perBar = bars.map(function (bar) {
+      var cnt = {}, best = -1, bn = 0;
+      for (var j = 0; j < seq.length; j++) {
+        if (beats[j] < bar.t0 - 0.02 || beats[j] >= bar.t1 - 0.02) continue;
+        var c = seq[j]; cnt[c] = (cnt[c] || 0) + 1;
+        if (cnt[c] > bn) { bn = cnt[c]; best = c; }
+      }
+      return chordName(best);
+    });
+    var mixBars = d.chords.perBar, both = 0, same = 0;
+    perBar.forEach(function (c, k) {
+      var m = mixBars[k] && mixBars[k][0];
+      if (!m || m === 'N' || c === 'N') return;
+      both++; if (m === c) same++;
+    });
+    return { perBar: perBar, bars: both, agree: both ? Math.round(same / both * 100) / 100 : null, tuning: Math.round(B.tuning) };
+  }
+
+  /**
+   * 整曲上的“踩镲”一行其实是高频带的起音：人声的辅音、沙锤、镲都算在里面。
+   * 伴奏轨上 6 kHz 以上几乎没有新能量（比全频低 28 dB 以上）时，那一行就不是踩镲：
+   * 给鼓型标上 noHats（读数本身不动），写字的地方据此不再报踩镲的细分，免得一边写“没有踩镲”一边写“踩镲四分”
+   */
+  function syncHats(d, S) {
+    var D = S && S.drumSound;
+    if (!D || !(D.contrast >= 3) || !(D.hats <= -28)) return;
+    var fix = function (p) { if (p) p.noHats = true; };
+    fix(d.pattern);
+    (d.sections || []).forEach(function (s) { fix(s.pattern); });
   }
 
   function syncMelody(d, S) {

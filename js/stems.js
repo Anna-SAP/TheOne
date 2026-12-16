@@ -63,16 +63,34 @@
   }
 
   /** 每一段：人声轨、伴奏轨的电平（dBFS，均方），和这一段里有人唱的时间占比 */
-  function levelsOf(vp, ap, hop, sections, active, fps) {
+  function levelsOf(vp, ap, hop, sections, active, fps, sp) {
     return sections.map(function (s) {
       var v = meanBetween(vp, hop, s.start, s.end), a = meanBetween(ap, hop, s.start, s.end);
       var f0 = Math.round(s.start * fps), f1 = Math.min(active ? active.length : 0, Math.round(s.end * fps)), on = 0;
       for (var i = f0; i < f1; i++) if (active[i]) on++;
-      return { vocal: r1(db(v)), accomp: r1(db(a)), sung: f1 > f0 ? r2(on / (f1 - f0)) : 0 };
+      var out = { vocal: r1(db(v)), accomp: r1(db(a)), sung: f1 > f0 ? r2(on / (f1 - f0)) : 0 };
+      // 伴奏的声像宽度：侧声道（左减右）比中间（左加右）低多少 dB。人声一般在正中，去掉它以后量到的才是编曲自己铺得多开
+      if (sp) { var sd = meanBetween(sp, hop, s.start, s.end); out.accompWidth = a > 1e-9 && sd > 0 ? r1(db(sd) - db(a)) : null; }
+      return out;
     });
   }
 
   // ---------- 3. 声音类别模型：乐器时间线 ----------
+
+  /**
+   * 20 类乐器之外的背景音、采样和效果：只能看模型的原始类别（AudioSet 的类名，过线的概率）。
+   * 这些类别没有单独标定过，下游最多给到中等置信度，多数只作为低置信度的线索留在依据表里。
+   */
+  var BACKGROUND = [
+    ['Harp', 0.1], ['Choir', 0.1], ['Pizzicato', 0.1], ['Brass instrument', 0.12], ['Harmonica', 0.1], ['String section', 0.12], ['Orchestra', 0.15],
+    ['Wind chime', 0.1], ['Chime', 0.1], ['Bell', 0.12], ['Church bell', 0.12], ['Jingle bell', 0.12], ['Tubular bells', 0.12], ['Glockenspiel', 0.12], ['Vibraphone', 0.12],
+    ['Marimba, xylophone', 0.12], ['Steelpan', 0.12], ['Singing bowl', 0.12], ['Gong', 0.12], ['Timpani', 0.12], ['Tabla', 0.12],
+    ['Tambourine', 0.12], ['Maraca', 0.12], ['Cowbell', 0.12], ['Clapping', 0.12], ['Finger snapping', 0.12], ['Whistling', 0.12],
+    ['Theremin', 0.12], ['Sitar', 0.12], ['Didgeridoo', 0.12], ['Bagpipes', 0.12], ['Steel guitar, slide guitar', 0.12],
+    ['Scratching (performance technique)', 0.1], ['Distortion', 0.15], ['Echo', 0.15], ['Static', 0.12], ['White noise', 0.12], ['Radio', 0.15],
+    ['Bird vocalization, bird call, bird song', 0.12], ['Rain', 0.12], ['Thunder', 0.12], ['Ocean', 0.12], ['Waves, surf', 0.12], ['Wind', 0.12], ['Stream', 0.12], ['Fire', 0.12], ['Crackle', 0.12],
+    ['Applause', 0.12], ['Crowd', 0.12], ['Cheering', 0.12], ['Laughter', 0.12], ['Telephone', 0.12], ['Siren', 0.12], ['Heart sounds, heartbeat', 0.12], ['Tick-tock', 0.12], ['Whoosh, swoosh, swish', 0.12]
+  ];
 
   /**
    * 探针：标签器 192 维向量上的 20 个线性分类器（OpenMIC-2018 训练，见 tagdata.js 的说明）。
@@ -184,7 +202,7 @@
         strings: rawOver(null, ['Bowed string instrument', 'String section', 'Violin, fiddle', 'Cello', 'Double bass', 'Pizzicato', 'Orchestra']),
         drums: rawOver('drums', ['Drum kit', 'Drum machine', 'Snare drum', 'Bass drum', 'Hi-hat', 'Cymbal', 'Tambourine'])
       },
-      extras: [rawSpans('Harp', 0.08), rawSpans('Choir', 0.08), rawSpans('Pizzicato', 0.08), rawSpans('Brass instrument', 0.12), rawSpans('Harmonica', 0.1), rawSpans('Wind chime', 0.08), rawSpans('Scratching (performance technique)', 0.08)]
+      extras: BACKGROUND.filter(function (b) { return label(b[0]) >= 0; }).map(function (b) { return rawSpans(b[0], b[1]); })
         .filter(function (x) { return x.spans.length; }),
       rows: rows.map(function (r) { return { t0: r1(r.t0), t1: r1(r.t1), quiet: !!r.quiet, levels: P.classes.map(function (_, c) { return r.quiet ? 0 : levelOf(P, c, r.s[c]); }) }; })
     };
@@ -327,11 +345,19 @@
     await tick();
     var vm = new Float32Array(n), am = new Float32Array(n), i;
     for (i = 0; i < n; i++) { vm[i] = (VL[i] + VR[i]) / 2; am[i] = (ML[i] + MR[i]) / 2 - vm[i]; }
-    var HOP = 1024, vp = powerSeries(vm, HOP), ap = powerSeries(am, HOP), mp = new Float64Array(vp.length);
-    for (i = 0; i < mp.length; i++) { var s = 0, o = i * HOP; for (var j = 0; j < HOP; j++) { var x = (ML[o + j] + MR[o + j]) / 2; s += x * x; } mp[i] = s / HOP; }
+    var HOP = 1024, vp = powerSeries(vm, HOP), ap = powerSeries(am, HOP), mp = new Float64Array(vp.length), sp = new Float64Array(vp.length);
+    for (i = 0; i < mp.length; i++) {
+      var s = 0, sd = 0, o = i * HOP;
+      for (var j = 0; j < HOP; j++) {
+        var x = (ML[o + j] + MR[o + j]) / 2, y = ((ML[o + j] - VL[o + j]) - (MR[o + j] - VR[o + j])) / 2;   // y：伴奏的侧声道
+        s += x * x; sd += y * y;
+      }
+      mp[i] = s / HOP; sp[i] = sd / HOP;
+    }
     // 有没有人声：唱的时间不到 4 秒、也不到全曲的 3%，当作没有（纯音乐，或者只有零星的采样人声）
     var present = V.activity.sung >= 4 && V.activity.share >= 0.03;
-    var levels = levelsOf(vp, ap, HOP, sections, V._track.active, V.fps);
+    var levels = levelsOf(vp, ap, HOP, sections, V._track.active, V.fps, sp);
+    var accompWidth = (function () { var a = meanBetween(ap, HOP, 0, duration), b = meanBetween(sp, HOP, 0, duration); return a > 1e-9 && b > 0 ? r1(db(b) - db(a)) : null; })();
     report(0.78);
     var instruments = instrumentsOf(input.tags, duration, sections, function (t0, t1) { return db(meanBetween(ap, HOP, t0, t1)); });
     var classes = classesOf(input.tags, present ? V.activity.phrases : null);
@@ -358,7 +384,7 @@
       mode: 'stems', duration: duration, quality: quality,
       crosstalk: { voiceInAccomp: voiceIn, vocalFloor: floor, farRate: V.diction ? V.diction.farRate : null },
       vocal: { present: present, sung: V.activity.sung, share: V.activity.share, first: V.activity.first, last: V.activity.last },
-      voice: present ? V : null, levels: levels, instruments: instruments, classes: classes, drumSound: drumSound
+      voice: present ? V : null, levels: levels, accompWidth: accompWidth, instruments: instruments, classes: classes, drumSound: drumSound
     };
   }
 
