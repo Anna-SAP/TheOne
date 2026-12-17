@@ -411,16 +411,27 @@
     var offset = Math.atan2(cy, cx) / (2 * Math.PI);
     var inTune = 0;
     w.forEach(function (x) { var dev = x.m - offset - Math.round(x.m - offset); if (Math.abs(dev) <= 0.25) inTune += x.d; });
+    // 中心音：唱得最久的那一个半音（四舍五入到半音），hold 是它占这一段音符总时值的比例。
+    // 旋律在几个音之间走的唱法 hold 一般不到四成；一直钉在一个音上念唱的能到六七成
+    function centreOf(list) {
+      var hist = {}, sum = 0, best = null;
+      list.forEach(function (x) { var k = Math.round(x.m); hist[k] = (hist[k] || 0) + x.d; sum += x.d; });
+      Object.keys(hist).forEach(function (k) { if (best === null || hist[k] > hist[best]) best = k; });
+      return best === null || !(sum > 0) ? null : { midi: +best, hold: r2(hist[best] / sum) };
+    }
     var bySection = (sections || []).map(function (s) {
-      var ms = [], dur = 0;
-      N.notes.forEach(function (nt) { if (nt.t0 >= s.start && nt.t0 < s.end && nt.t1 - nt.t0 >= 0.1) { ms.push(nt.midi); dur += nt.t1 - nt.t0; } });
+      var ms = [], dur = 0, list = [];
+      N.notes.forEach(function (nt) { if (nt.t0 >= s.start && nt.t0 < s.end && nt.t1 - nt.t0 >= 0.1) { ms.push(nt.midi); dur += nt.t1 - nt.t0; list.push({ m: nt.midi, d: nt.t1 - nt.t0 }); } });
       if (ms.length < 4) return null;
-      return { median: r1(median(ms)), lo: r1(percentile(ms, 0.05)), hi: r1(percentile(ms, 0.95)), sung: r1(dur) };
+      var c = centreOf(list);
+      return { median: r1(median(ms)), lo: r1(percentile(ms, 0.05)), hi: r1(percentile(ms, 0.95)), sung: r1(dur), centre: c ? c.midi : null, hold: c ? c.hold : null };
     });
+    var cAll = centreOf(w);
     return {
       lo: r1(lo.midi), hi: r1(hi.midi), loAt: r2(lo.t0), hiAt: r2(hi.t0), hiDur: r2(hi.t1 - hi.t0),
       p5: r1(at(0.05)), p25: r1(at(0.25)), median: r1(at(0.5)), p75: r1(at(0.75)), p95: r1(at(0.95)),
-      span: r1(hi.midi - lo.midi), tuning: Math.round(offset * 100), inTune: r2(inTune / total), bySection: bySection
+      span: r1(hi.midi - lo.midi), tuning: Math.round(offset * 100), inTune: r2(inTune / total), bySection: bySection,
+      centre: cAll ? cAll.midi : null, hold: cAll ? cAll.hold : null, noteSec: r1(total)
     };
   }
 

@@ -647,3 +647,52 @@ test('依据表的类别名：分轨之后多出来的类别（和声、编曲�
   for (const area of evidence.AREA_ORDER) assert.ok(s2p.GROUP_ZH[area], `分区 ${area} 当类别用时没有中文名`);
   for (const g of ['genre', 'tempo', 'key', 'rhythm', 'sound', 'form', 'vocal', 'melody', 'instrument', 'space', 'arrange', 'harmony', 'elevate']) assert.ok(s2p.GROUP_ZH[g], g);
 });
+
+// ---------- 速度：头部一行、候选表、速度曲线表（纯函数） ----------
+
+test('速度头部一行：固定 / 两种数法 / 实测在变 / 中途换了 / 读不准 / 没有拍子，各有各的写法，不拿一个数糊过去', () => {
+  const H = s2p.tempoHead;
+  assert.deepEqual(H(null, null), { value: '—', note: '没有稳定的拍子' });
+  assert.deepEqual(H({ bpm: 0 }, { kind: 'none' }), { value: '—', note: '没有稳定的拍子' });
+  assert.deepEqual(H({ bpm: 120.2 }, { kind: 'fixed' }), { value: '120 BPM', note: '全曲固定' });
+  // 记快的：半速感写在后面；记慢的：快的数法也写出来
+  assert.deepEqual(H({ bpm: 160, feel: { kind: 'half-time', bpm: 80 }, other: { bpm: 80, reading: 'backbeat' } }, { kind: 'fixed' }), { value: '160 BPM', note: '全曲固定，半速感 80' });
+  assert.deepEqual(H({ bpm: 80, feel: null, other: { bpm: 160, reading: 'half-time' } }, { kind: 'fixed' }), { value: '80 BPM', note: '全曲固定，也可数成 160（半速感）' });
+  // 实测漂移：渐快 / 渐慢写起止，来回浮动写范围
+  const drift = shape => ({ kind: 'drift', drift: { shape, from: 107.4, to: 152.3, lo: 105.8, hi: 153.8, median: 129.8, mean: 129.8, sections: [], curve: [] } });
+  assert.deepEqual(H({ bpm: 130, free: true }, drift('accelerando')), { value: '107→152 BPM', note: '实测在变：渐快' });
+  assert.deepEqual(H({ bpm: 130, free: true }, drift('ritardando')).note, '实测在变：渐慢');
+  assert.equal(H({ bpm: 130, free: true }, drift('wander')).value, '106–154 BPM');
+  assert.deepEqual(H({ bpm: 140, free: true, changing: [90, 140] }, { kind: 'change' }), { value: '90→140 BPM', note: '中途换了速度' });
+  // 读不准：写“约”，不写成自由速度，也不装成固定
+  assert.deepEqual(H({ bpm: 107.3, free: true }, { kind: 'unclear' }), { value: '约 107 BPM', note: '把握不大' });
+  assert.deepEqual(H({ bpm: 107.3, free: true }, null), { value: '约 107 BPM', note: '把握不大' });
+});
+
+test('候选速度表：一行一个候选，分数统一成两位小数，没有网格支撑的写明不能当选；不到两个候选不出表', () => {
+  assert.equal(s2p.tempoTableModel(null), null);
+  assert.equal(s2p.tempoTableModel({ candidates: [{ bpm: 120, chosen: true, supported: true, score: 1 }] }), null);
+  const rows = s2p.tempoTableModel({ candidates: [
+    { bpm: 160, relationZh: '选定', chosen: true, supported: true, score: 0.99, grid: 0.76, accent: 0.32, lanes: { kick: 0.55, snare: 0.82, hat: 0.7 }, loopBeats: 15.97, loopFit: 1, ioiBeats: 1, ioiFit: 1 },
+    { bpm: 80, relationZh: '同一张网格的半速数法', chosen: false, supported: true, score: 0.99, grid: 0.76, accent: 0.32, lanes: null, loopBeats: null, ioiBeats: null },
+    { bpm: 106.6, relationZh: '主值的 2/3，把另一层细分当成了拍', chosen: false, supported: false, score: 0.12, grid: 0.08, accent: 0.05, lanes: { kick: 0.24, snare: 0.09, hat: 0.12 }, loopBeats: 10.65, loopFit: 0, ioiBeats: 0.67, ioiFit: 0 }] });
+  assert.deepEqual(rows[0], { bpm: '160.0 BPM', relation: '选定', score: '0.99', grid: '0.76', accent: '0.32', lanes: '0.55 / 0.82 / 0.70', loop: '16 拍（1.00）', ioi: '1 拍（1.00）', verdict: '选定', chosen: true, supported: true });
+  assert.deepEqual([rows[1].verdict, rows[1].lanes, rows[1].loop, rows[1].ioi], ['有网格支撑', '—', '—', '—']);
+  assert.deepEqual([rows[2].bpm, rows[2].score, rows[2].verdict, rows[2].loop, rows[2].ioi], ['106.6 BPM', '0.12', '无网格支撑，不能当选', '10.7 拍（0.00）', '0.67 拍（0.00）']);
+});
+
+test('速度曲线表：只有判成实测漂移才有；每段一行（中位 + 这一段的最低–最高），摘要里范围、中位、平均一起给', () => {
+  const D = { shape: 'accelerando', from: 107.9, to: 189.2, lo: 106.6, hi: 191.1, median: 125.3, mean: 138.9,
+    sections: [{ index: 0, label: '前奏', t0: 0, t1: 31, bpm: 107.7, lo: 106.9, hi: 108.4 }, { index: 1, label: '副歌', t0: 31, t1: 75, bpm: 143.1, lo: 131.2, hi: 160 }],
+    curve: [[5, 107.5], [7.5, 107.9], [10, 108.2], [12.5, 110], [15, 113.4]] };
+  assert.equal(s2p.driftTableModel({ kind: 'fixed', drift: D }), null, '固定速度不出分段 BPM');
+  assert.equal(s2p.driftTableModel({ kind: 'unclear', drift: null }), null);
+  assert.equal(s2p.driftTableModel({ kind: 'drift', drift: Object.assign({}, D, { sections: [] }) }), null);
+  const M = s2p.driftTableModel({ kind: 'drift', drift: D });
+  assert.equal(M.summary, '全曲范围 106.6–191.1 BPM（各窗读数的 5%–95% 分位）；中位 125.3、平均 138.9（只是摘要，不能单独代表这首歌）');
+  assert.deepEqual(M.rows, [{ label: '前奏', span: '0:00–0:31', bpm: '107.7 BPM', range: '106.9–108.4' }, { label: '副歌', span: '0:31–1:15', bpm: '143.1 BPM', range: '131.2–160.0' }]);
+  // 曲线的纵轴按读数自己的最低、最高画（全曲范围是分位数，按它画会把超出去的那几窗切掉）
+  assert.deepEqual([M.curve.points.length, M.curve.lo, M.curve.hi, M.curve.t0, M.curve.t1], [5, 107.5, 113.4, 5, 15]);
+  // 读数不到 4 个：不画曲线，表照出
+  assert.equal(s2p.driftTableModel({ kind: 'drift', drift: Object.assign({}, D, { curve: D.curve.slice(0, 3) }) }).curve, null);
+});

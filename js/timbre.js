@@ -1251,7 +1251,17 @@
       out.glide = 0;
       return out;
     }
-    if (kind === 'sub') {
+    // 808 式的低音：音区在超低频（中位不高于 D2，基频 73 Hz 以下），低音在响的时候 60 Hz 以下占了 28–260 Hz 的大头
+    //（只比整段低 6 dB 以内），每个音起音之后拖着往下掉（每秒 8 dB 以上；一直撑住的是合成器长音）。
+    // 语料里的电贝斯中位在 F2 上下、60 Hz 以下比整段低 16–18 dB，管弦乐的低音提琴低 14 dB，都到不了这条线
+    var deep808 = (kind === 'sub' || kind === 'plucked') && medMidi <= 38 && subRel >= -6 && dec !== null && dec <= -8;
+    if (deep808) {
+      out.style = '808';
+      out.en = out.glide >= 0.3 ? 'gliding 808 bass' : 'deep 808 bass';
+      out.zh = out.glide >= 0.3 ? '带滑音的 808 式贝斯' : '低沉的 808 式贝斯';
+      out.why = '低音 ' + range + '（中位 ' + noteName(medMidi) + '），低音在响的时候 60 Hz 以下只比 28–260 Hz 整段低 ' + Math.abs(Math.round(subRel)) + ' dB，' + hrTxt + decTxt +
+        '：音区在超低频、每个音起音之后拖着往下掉，是 808 式的低音' + glTxt;
+    } else if (kind === 'sub') {
       out.en = out.glide >= 0.3 ? 'gliding sub bass' : 'deep sustained sub bass';
       out.zh = out.glide >= 0.3 ? '带滑音的超低频贝斯' : '低沉持续的超低频贝斯';
       out.why = '低音 ' + range + '，' + hrTxt + '（接近正弦）' + decTxt + glTxt;

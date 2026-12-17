@@ -25,9 +25,38 @@
   var melodyMod = (root.TheOne && root.TheOne.melody) || (typeof require === 'function' ? require('./melody.js') : null);
   var timbreMod = (root.TheOne && root.TheOne.timbre) || (typeof require === 'function' ? require('./timbre.js') : null);
   var spaceMod = (root.TheOne && root.TheOne.space) || (typeof require === 'function' ? require('./space.js') : null);
+  var tempoMod = (root.TheOne && root.TheOne.tempo) || (typeof require === 'function' ? require('./tempo.js') : null);
 
   var SR = 22050;
   var NOTE = ['C', 'C♯', 'D', 'E♭', 'E', 'F', 'F♯', 'G', 'A♭', 'A', 'B♭', 'B'];
+  // 一首歌里的音名按判定的调统一成一套拼法：升号调用 SHARP，降号调用 FLAT（调名、和弦名、循环、低音走向都从这里出）
+  var SHARP = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'];
+  var FLAT = ['C', 'D♭', 'D', 'E♭', 'E', 'F', 'G♭', 'G', 'A♭', 'A', 'B♭', 'B'];
+  /**
+   * 这个调用降号还是升号（prompt.js 的 flatKey 是同一条规则）：主音本身带 ♯ / ♭ 就跟着它；
+   * 白键主音看调号（F 大调和 D、G、C、F 小调是降号调；C 大调 / A 小调按降号）。
+   * 例外：8 号音上的小调记成 G♯ 小调（5 个升号，B 大调的关系小调），不记成要 7 个降号的 A♭ 小调——
+   * 否则同一个循环会一处写 G♯m–E–B–F♯、一处写 A♭m
+   */
+  function flatKey(k) {
+    if (k.mode === 'minor' && k.tonic === 8) return false;
+    var t = NOTE[k.tonic];
+    if (/♭/.test(t)) return true;
+    if (/♯/.test(t)) return false;
+    var rel = k.mode === 'minor' ? (k.tonic + 3) % 12 : k.tonic;
+    return rel === 0 || rel === 5 || rel === 10 || rel === 3 || rel === 8;
+  }
+  function spellOf(k) { return k && typeof k.tonic === 'number' && NOTE[k.tonic] ? (flatKey(k) ? FLAT : SHARP) : NOTE; }
+  function keyNames(tonic, mode) {
+    var n = spellOf({ tonic: tonic, mode: mode })[tonic];
+    return { name: n + (mode === 'major' ? ' 大调' : ' 小调'), en: n.replace('♯', '#').replace('♭', 'b') + (mode === 'major' ? ' major' : ' minor') };
+  }
+  function relativeOf(k) { return k.mode === 'minor' ? { tonic: (k.tonic + 3) % 12, mode: 'major' } : { tonic: (k.tonic + 9) % 12, mode: 'minor' }; }
+  var LETTER_PC = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+  /** 和弦名 / 音名（G♯m、D/F♯、A♭）换成指定的拼法，别的字符不动 */
+  function respellName(name, spell) {
+    return String(name).replace(/([A-G])([♯♭]?)/g, function (m, l, a) { return spell[(LETTER_PC[l] + (a === '♯' ? 1 : a === '♭' ? 11 : 0)) % 12]; });
+  }
 
   // ---------- 小工具 ----------
 
@@ -155,19 +184,20 @@
       if (f >= H_LO && f < H_HI) hmap[k] = Math.min(nH - 1, Math.floor(Math.log2(f / H_LO) * H_PER_OCT));
     }
     var onset = new Float32Array(nFr), kick = new Float32Array(nFr), snare = new Float32Array(nFr), hat = new Float32Array(nFr);
-    var pad = new Float32Array(nFr), pow = new Float32Array(nFr), flat = new Float32Array(nFr);
+    var pad = new Float32Array(nFr), pow = new Float32Array(nFr), flat = new Float32Array(nFr), pitched = new Float32Array(nFr);
     var low = new Float32Array(nFr), mid = new Float32Array(nFr), high = new Float32Array(nFr), sub = new Float32Array(nFr);
     var hb = new Float32Array(nFr * nH), ltas = new Float64Array(half + 1);
 
     for (var fr = 0; fr < nFr; fr++) {
       powerFrame(mono, fr * A_HOP, T, re, im, pw);
-      var on = 0, kf = 0, sf = 0, sPos = 0, hf = 0, pp = 0, tot = 0, lsum = 0, psum = 0, lo = 0, md = 0, hi = 0, row = fr * nH;
+      var on = 0, kf = 0, sf = 0, sPos = 0, hf = 0, pp = 0, tot = 0, lsum = 0, psum = 0, lo = 0, md = 0, hi = 0, row = fr * nH, nf = 0, nPos = 0;
       for (var b = 1; b <= half; b++) {
         var p = pw[b], v = Math.log(1 + 100 * Math.sqrt(p)), d = fr ? v - prev[b] : 0;
         prev[b] = v;
         if (b >= O0 && b < O1) { tot += p; if (d > 0) on += d; }
         if (b >= K0 && b < K1 && d > 0) kf += d;
         if (b >= S0 && b < S1 && d > 0) { sf += d; sPos++; }
+        if (b >= L1 && b < P1 && d > 0) { nf += d; nPos++; }
         if (b >= T0 && b < T1 && d > 0) hf += d;
         if (b >= P0 && b < P1) pp += p;
         if (b >= F0 && b < F1) { lsum += Math.log(p + 1e-14); psum += p; }
@@ -181,6 +211,10 @@
       // 军鼓 / 拍手是宽带噪声：同时上冲的频点越多越像，单个旋律音只抬几个频点
       snare[fr] = (sf / (S1 - S0)) * (sPos / (S1 - S0));
       hat[fr] = hf / (T1 - T0);
+      // 有音高的音头（拨弦、琴键、合成器的一个音）：150–3000 Hz 里只有少数几个频点上冲。
+      // 和军鼓那一路正相反——同时上冲的频点越多越像鼓，这里就越不算
+      var npos = 1 - nPos / (P1 - L1);
+      pitched[fr] = (nf / (P1 - L1)) * npos * npos;
       pad[fr] = pp; pow[fr] = tot; low[fr] = lo; mid[fr] = md; high[fr] = hi;
       sub[fr] = pw[1] + pw[2]; // 60 Hz 以下（46 ms 一帧，比低频那一遍的 371 ms 窗短得多，分得清长音和一下一下的鼓头）
       // 200 Hz–8 kHz 几乎没有能量（直流、静音）时几何均值只剩 1e-14 的垫底，比值会爆掉：记 0，并且不超过 1
@@ -226,7 +260,7 @@
     if (onProgress) onProgress(1);
     return {
       fps: fps, t0: A_N / 2 / SR, n: nFr,
-      onset: onset, kick: kick, snare: snare, hat: hat, pad: pad, pow: pow, flat: flat,
+      onset: onset, kick: kick, snare: snare, hat: hat, pitched: pitched, pad: pad, pow: pow, flat: flat,
       low: low, mid: mid, high: high, sub: sub, harmE: harmE, percE: percE,
       octave: octave, rolloffHz: roll
     };
@@ -360,23 +394,46 @@
     return out;
   }
 
-  function trackBeats(onset, fps, t0, bpm, duration) {
+  /**
+   * 跟拍（动态规划）：拍点落在起音的峰上，相邻两拍的间隔偏离拍长要受罚。
+   * curve：实测到速度在漂时的速度曲线（[秒, BPM] 的点列）。给了就让每一帧用它自己的拍长，
+   * 否则全曲一个拍长——渐快渐慢的演奏用一个拍长跟不住，拍点会在快的那一段隔一拍跳着走
+   */
+  function trackBeats(onset, fps, t0, bpm, duration, curve) {
     var P = 60 * fps / bpm, ls = localScore(onset, fps, P), n = ls.length;
     var lo = Math.max(1, Math.round(P / 2)), hi = Math.round(2 * P);
     var pen = new Float64Array(hi + 1);
     for (var lag = lo; lag <= hi; lag++) pen[lag] = 100 * Math.pow(Math.log(lag / P), 2);
+    var Pt = null;
+    if (curve && curve.length >= 2) {
+      Pt = new Float32Array(n);
+      for (var ft = 0, ci = 0; ft < n; ft++) {
+        var sec = ft / fps + t0;
+        while (ci + 2 < curve.length && curve[ci + 1][0] <= sec) ci++;
+        var ca = curve[ci], cb = curve[ci + 1], cu = clamp((sec - ca[0]) / (cb[0] - ca[0] || 1), 0, 1);
+        Pt[ft] = 60 * fps / (ca[1] + (cb[1] - ca[1]) * cu);
+      }
+    }
     var score = new Float64Array(n), back = new Int32Array(n).fill(-1);
     for (var t = 0; t < n; t++) {
       var best = -Infinity, arg = -1;
-      for (var l = lo; l <= hi && t - l >= 0; l++) {
-        var v = score[t - l] - pen[l];
-        if (v > best) { best = v; arg = t - l; }
+      if (Pt) {
+        var Pc = Pt[t], lo2 = Math.max(1, Math.round(Pc / 2)), hi2 = Math.round(2 * Pc);
+        for (var l2 = lo2; l2 <= hi2 && t - l2 >= 0; l2++) {
+          var lg = Math.log(l2 / Pc), v2 = score[t - l2] - 100 * lg * lg;
+          if (v2 > best) { best = v2; arg = t - l2; }
+        }
+      } else {
+        for (var l = lo; l <= hi && t - l >= 0; l++) {
+          var v = score[t - l] - pen[l];
+          if (v > best) { best = v; arg = t - l; }
+        }
       }
       score[t] = ls[t] + (arg >= 0 ? best : 0);
       back[t] = arg;
     }
     var end = -1, endScore = -Infinity;
-    for (var e = Math.max(0, n - Math.round(P)); e < n; e++) if (score[e] > endScore) { endScore = score[e]; end = e; }
+    for (var e = Math.max(0, n - Math.round(Pt ? Pt[n - 1] : P)); e < n; e++) if (score[e] > endScore) { endScore = score[e]; end = e; }
     var frames = [];
     for (var c = end; c >= 0; c = back[c]) frames.push(c);
     frames.reverse();
@@ -390,9 +447,9 @@
       return (f + p) / fps + t0;
     });
     // 把拍点网格往前后延伸到整首歌：开头的静音、结尾的余音也有小节位置
-    var per = 60 / bpm;
-    while (beats.length && beats[0] - per > -0.05) beats.unshift(beats[0] - per);
-    while (beats.length && beats[beats.length - 1] + per < duration) beats.push(beats[beats.length - 1] + per);
+    var per = 60 / bpm, per0 = Pt ? Pt[0] / fps : per, per1 = Pt ? Pt[n - 1] / fps : per;
+    while (beats.length && beats[0] - per0 > -0.05) beats.unshift(beats[0] - per0);
+    while (beats.length && beats[beats.length - 1] + per1 < duration) beats.push(beats[beats.length - 1] + per1);
     return { beats: beats, ls: ls };
   }
 
@@ -956,6 +1013,43 @@
   }
   function r2(x) { return Math.round(x * 100) / 100; }
 
+  /**
+   * 踩镲这一层在哪些小节里。按主鼓型的细分看每小节的那几格（八分看 8 格、十六分看 16 格）：
+   * 六成以上的格子比这一小节自己的格间底噪高出 0.15（1 = 全曲踩镲那一路的 95 分位），这一小节就算有踩镲。
+   * 人声的齿音、军鼓的噪声也在这个频段，但它们一小节里落不满六成的格子。
+   * 孤零零的一小节不算；中间只空一小节的连成一段；不到 2 小节的段不要。
+   * 只打四分的踩镲不看：四分的格子上本来就有底鼓和军鼓，分不出是不是踩镲。
+   * @param {{steps:number, rows:{hat:number[][]}, floor:{hat:number[]}}} G drumGrid 的结果
+   * @param {Array<{t0:number,t1:number}>} bars
+   * @param {number} div 主鼓型的踩镲细分（8 / 16）
+   * @returns {{div:number, on:boolean[], cover:number[], spans:Array<{b0:number,b1:number,t0:number,t1:number}>, bars:number, share:number, entry:{bar:number,t:number}|null}|null}
+   */
+  function hatLayer(G, bars, div) {
+    if (!G || G.steps !== 16 || !bars || bars.length < 4 || !(div === 8 || div === 16) || !G.rows || !G.rows.hat) return null;
+    var pos = [], n = bars.length, i;
+    for (var s = 0; s < 16; s += div === 16 ? 1 : 2) pos.push(s);
+    var cover = [], on = [];
+    for (i = 0; i < n; i++) {
+      var row = G.rows.hat[i] || [], fl = G.floor && G.floor.hat ? G.floor.hat[i] || 0 : 0, c = 0;
+      pos.forEach(function (p) { if ((row[p] || 0) - fl >= 0.15) c++; });
+      cover.push(r2(c / pos.length));
+      on.push(c / pos.length >= 0.6);
+    }
+    // 中间只空一小节的补上，孤零零的一小节去掉
+    for (i = 1; i + 1 < n; i++) if (!on[i] && on[i - 1] && on[i + 1]) on[i] = true;
+    var spans = [], total = 0;
+    for (i = 0; i < n;) {
+      if (!on[i]) { i++; continue; }
+      var a = i;
+      while (i < n && on[i]) i++;
+      if (i - a >= 2) { spans.push({ b0: a, b1: i, t0: bars[a].t0, t1: bars[i - 1].t1 }); total += i - a; }
+      else on[a] = false;
+    }
+    // 进来的位置：第一段撑够 4 小节的（零星两三小节的不算“进来了”）
+    var first = spans.filter(function (sp) { return sp.b1 - sp.b0 >= 4; })[0] || null;
+    return { div: div, on: on, cover: cover, spans: spans, bars: total, share: r2(total / n), entry: first ? { bar: first.b0, t: first.t0 } : null };
+  }
+
   // ---------- 摇摆 ----------
 
   /** 以拍为单位叠起来看：反拍的那一下落在拍里的什么位置（50% = 平均，66.7% = 三连音） */
@@ -1239,9 +1333,7 @@
       first--;
     }
     var names = [], bass = [], lengths = [], roots = {};
-    var major = key.mode === 'minor' ? (key.tonic + 3) % 12 : key.tonic;
-    var flat = /♭/.test(NOTE[key.tonic]) || [0, 5, 10, 3, 8].indexOf(major) >= 0;
-    var spell = flat ? 'C D♭ D E♭ E F G♭ G A♭ A B♭ B'.split(' ') : 'C C♯ D D♯ E F F♯ G G♯ A A♯ B'.split(' ');
+    var spell = spellOf(key);
     slots.forEach(function (slot) {
       var ch = slot.chord, low = spell[slot.bass];
       roots[ch.root] = true;
@@ -1271,7 +1363,9 @@
     // 置信度是周期、覆盖、和弦贴合与低音支持、调性清晰度的综合评分，不是概率。
     var evidence = mean(slots.map(function (c) { return (c.fit + c.support) / 2; }));
     var out = { bars: period, chords: names, bass: bass, lengths: lengths, repeats: repeats,
-      cover: r2(cover), confidence: r2((periodicity + cover + evidence + key.clarity) / 4) };
+      cover: r2(cover), confidence: r2((periodicity + cover + evidence + key.clarity) / 4),
+      // 每个小节位置上的和弦（根音、大小、低音的音级），以及一轮从第几小节起（对 bars 取余）：判关系大小调时要看循环从哪个和弦起
+      slots: slots.map(function (c) { return { root: c.chord.root, minor: c.chord.q === 'min', bass: c.bass }; }), origin: mod(first, period) };
     if (key.clarity < 0.6 && out.confidence < 0.8) return null;
     if (down >= 2 && down >= 0.7 * repeats) out.descending = true;
     return out;
@@ -1309,7 +1403,7 @@
     if (best.fit < 0.9 || best.fit - scores[1].fit < 0.08 || best.fit - prev.fit < 0.14 ||
         bass < 0.88 || bass - oldBass < 0.1 || inScale(chroma, best) < inScale(chroma, prev) - 0.03) return null;
     best.clarity = Math.min(key.clarity, best.fit, bass, inScale(chroma, best));
-    best.name = NOTE[best.tonic] + ' 大调';
+    best.name = keyNames(best.tonic, 'major').name;
     var alt = keyFromChords(best, seq, beats);
     if (alt.tonicShare < 0.15) return null;
     var loop = harmonicLoop(rows, alt, heights);
@@ -1320,7 +1414,7 @@
     alt.context = { chordFit: r2(best.fit), previousFit: r2(prev.fit), bassFit: r2(bass), previousBassFit: r2(oldBass) };
     var penta = [0, 2, 4, 7, 9].reduce(function (s, n) { return s + chroma[(best.tonic + n) % 12]; }, 0);
     alt.penta = penta / (mean(chroma) * 12 || 1);
-    return { key: alt, loop: loop };
+    return { key: alt, loop: loop, pk: best };
   }
 
   /**
@@ -1681,6 +1775,17 @@
       return b > a ? Math.max(-70, analysis._internals.toLufs((L.pre[b] - L.pre[a]) / (b - a))) : -70;
     }
 
+    // 低频
+    var subAll = 0, bassAll = 0, subFrames = [];
+    for (var c = 0; c < C.n; c++) { subAll += C.sub[c]; bassAll += C.bass[c]; subFrames.push(db(C.sub[c])); }
+    // 持续度：有超低频的帧里，有多少离最响的那 10% 不到 6 dB。
+    // 低频那一遍的窗有 371 ms，快歌里一下一下的底鼓、短促的贝斯会被抹成一片长音；再用 46 ms 一帧的超低频包络量一遍，取小的
+    function sustainOf(frames) {
+      var top = percentile(frames, 0.9), act = frames.filter(function (v) { return v > top - 30; });
+      return act.length ? act.filter(function (v) { return v >= top - 6; }).length / act.length : 0;
+    }
+    var sustain = Math.min(sustainOf(subFrames), sustainOf(Array.prototype.map.call(A.sub, db)));
+
     // 节拍网格。速度先在这里重新估一遍（细听用的是 86 帧/秒、底鼓加重的起音）：
     // 和 The One 测的差不到 3%，就沿用 The One 的数，两个模块报同一个速度；差得多（常见的是 2/3、3/2），用这里的
     var O = beatOnset(A);
@@ -1698,9 +1803,37 @@
     // 中途换速度（90 → 140 这种）：一个拍长的跟拍会把另一段硬套在错的网格上，局部速度也看不出漂。分窗再看一遍。
     // 全曲的速度是两段混着数的，八度可能和两段都不一样（80 → 120 的歌全曲读成 160）：
     // 网格挪到和它对得上的那一段自己选的八度上再跟拍，报出来的速度、鼓型图和段落的网格才是同一个数
-    var change = hasTempo ? tempoChange(O, A.fps, bpm, A.onset, A) : null;
+    // 多假设验证（tempo.js）：上面的估计只看“隔多久重复一次”，3+3+2 的底鼓会把它骗到真实速度的 2/3。
+    // 这里把估计值和它的 1/2、2/3、3/4、4/3、3/2、2 倍都拿去铺网格，看音头对不对得齐；
+    // 原来的估计对得齐就不动，对不齐而别的候选对得齐才换。差一倍的数法这里不分高下，留给下面按鼓型和和声节奏定
+    var loopP = hasTempo && tempoMod ? tempoMod.loopPeriod(B.chroma, B.n, B.fps) : null;
+    var TV = hasTempo && tempoMod ? tempoMod.analyze({ onset: A.onset, kick: A.kick, snare: A.snare, hat: A.hat, pitched: A.pitched }, A.fps,
+      { bpms: [bpm, est.bpm, f.bpm], loopSec: loopP ? loopP.sec : 0 }) : null;
+    if (TV && !TV.stability) TV = null;
+    // 换过去的那个速度要在它自己那一段里对得上网格，另一段的速度也要在另一段里对得上：
+    // 估计值被骗到 2/3 的那几窗，“自己的速度”在哪一段都铺不出网格，不是换速度。
+    // 换速度还得是两段各自稳住的速度：各窗的局部速度挤在两个台阶上（六成以上）。一路渐快 / 渐慢的歌，分窗数也会
+    // 数出“前后两个速度”，但它的局部速度摊成一条斜线——那是漂移，留给下面按速度曲线报，不能说成“从 A 换到 B”
+    function realChange(ch) {
+      if (!ch || !TV) return ch;
+      var a = TV.support(ch.off, ch.t0, ch.t1, false), b = TV.support(ch.match, ch.t0, ch.t1, true);
+      if (!((!a || a.ok) && (!b || b.ok))) return null;
+      var steps = tempoMod.plateauShare(TV);
+      return steps === null || steps >= 0.6 ? ch : null;
+    }
+    var change = hasTempo ? realChange(tempoChange(O, A.fps, bpm, A.onset, A)) : null;
+    var estBpm = bpm, pick = null;
+    if (TV && !change) {
+      pick = tempoMod.choose(TV, bpm, { prefer: function (b) { return est.comb(60 * A.fps / b); } });
+      if (pick.changed) {
+        bpm = pick.bpm; tempoSource = 'grid';
+        change = realChange(tempoChange(O, A.fps, bpm, A.onset, A));
+      }
+    }
     if (change && change.oct) bpm *= Math.pow(2, change.oct);
-    var tr = trackBeats(O, A.fps, A.t0, bpm, duration);
+    // 实测到速度在漂（渐快渐慢、现场演奏）：跟拍时让拍长跟着速度曲线走
+    var driftCurve = TV && !change && tempoMod.stabilityKind(TV) === 'drift' ? tempoMod.tempoCurve(TV, bpm) : null;
+    var tr = trackBeats(O, A.fps, A.t0, bpm, duration, driftCurve ? driftCurve.curve : null);
     var beats = tr.beats;
     var shifted = hasTempo && halfBeatCheck(beats, A);
     if (shifted) {
@@ -1713,24 +1846,72 @@
     // 拍子按底鼓和军鼓的一来一回数：军鼓隔一拍一下（2、4 拍）的那一层才是人跟着点头的拍子。
     // 唯一不改的是网格上真有一串十六分踩镲（trap 的滚镲，每秒九、十下）：那一层快拍子是听得见的，按习惯记快速度、标半速律动。
     // 没有踩镲、或者踩镲只有四分 / 八分，都不妨碍按军鼓数
-    var gridBpm = bpm, halved = false;
+    var gridBpm = bpm, halved = false, count = null;
     // 换过速度的那一段要赶在判半速之前排除：它套在错的网格上读出来的鼓型（满格的底鼓）不能拿来判半速
     function offGridBar(t0, t1) { return !!change && t0 >= change.t0 && t1 <= change.t1; }
+    // 把拍子按“快的那一层”铺开，看两种数法是不是都说得通、该记哪一种。fb：快拍子的拍点，fbpm：快的速度。
+    // 快的数法下不是半速鼓型（军鼓只在第 3 拍）就返回 null：那就只有一种数法，没什么可选的
+    function twoCounts(fb, fbpm) {
+      var pre = findDownbeat(fb, A, B, C);
+      if (pre.meter !== 4) return null;
+      var preBars = [];
+      for (var pi = pre.phase; pi + 4 < fb.length; pi += 4) preBars.push({ i0: pi, t0: fb[pi], t1: fb[pi + 4] });
+      var G0 = drumGrid(preBars, fb, 4, A), act0 = [];
+      G0.activity.forEach(function (a, i) { if (a >= 0.35 && !offGridBar(preBars[i].t0, preBars[i].t1)) act0.push(i); });
+      // 这里不看 hasKit：判半速只要求军鼓位置的规律（第 3 拍一下、踩镲不密），
+      // 高频被切掉的鼓过不了 hasKit，却照样该记成半速（lo-fi 低通后 144 → 72）
+      var p0 = act0.length >= 8 ? patternOf(G0, act0) : null;
+      if (!p0 || !p0.halfTime || fbpm / 2 < 55) return null;
+      // 同一张网格的两种数法：快的（军鼓在第 3 拍，半速律动）和慢的（一半的速度，军鼓在 2、4 拍）。
+      // 默认记慢的。只有踩镲、和声、低音三样都指着快的那一层才记快的（trap 一类就是这么做、这么数的）：
+      //   踩镲在快拍子上稳定地打八分或更密，而且听得见（踩镲那一路最响的 1% 到全频段起音 95 分位的三成）；
+      //   和声差不多每个快小节换一次（相邻两个快小节和弦不同的占七成半以上）——慢的数法下就成了每小节两个和弦；
+      //   超低频是一条拖长的 808 式低音（超低频占低频的四分之一以上、持续度过半）。
+      // 十六分踩镲铺满的（滚镲）不用看后两样，一直就是记快的
+      var hatLv = percentile(A.hat, 0.99) / (onsetRef || 1);
+      var te0 = fb.slice(0, -1).map(function (t, i) { return meanRange(B.energy, B, t, fb[i + 1]); });
+      var sq0 = recognizeChords(fb, pre.tc, pre.bc, te0), maj0 = preBars.map(function (bar) { return majority(sq0.slice(bar.i0, bar.i0 + 4)); });
+      var pairs0 = 0, diff0 = 0;
+      for (var m0 = 1; m0 < maj0.length; m0++) {
+        if (maj0[m0] < 0 || maj0[m0 - 1] < 0) continue;
+        pairs0++; if (maj0[m0] !== maj0[m0 - 1]) diff0++;
+      }
+      var chordRate = pairs0 >= 8 ? diff0 / pairs0 : 0, lowShare = subAll / (subAll + bassAll || 1);
+      var hatsFast = p0.hatDiv >= 8 && p0.levels.hat >= 0.35 && hatLv >= 0.3;
+      var keepFast = p0.hatDiv === 16 || (hatsFast && chordRate >= 0.75 && lowShare >= 0.25 && sustain >= 0.5);
+      return {
+        phase: pre.phase, keepFast: keepFast,
+        count: {
+          fast: fbpm, slow: fbpm / 2, primary: keepFast ? 'fast' : 'slow',
+          hatDiv: p0.hatDiv, hatLevel: r2(hatLv), hatsFast: hatsFast, chordRate: r2(chordRate), subShare: r2(lowShare), sustain: r2(sustain)
+        }
+      };
+    }
+    // slowAlt：估计值本来就在慢的那一层、也照慢的记，但快的数法（半速律动）同样说得通时，快的那个速度
+    var slowAlt = 0;
     if (hasTempo && bpm >= 115) {
-      var pre = findDownbeat(beats, A, B, C);
-      if (pre.meter === 4) {
-        var preBars = [];
-        for (var pi = pre.phase; pi + 4 < beats.length; pi += 4) preBars.push({ i0: pi, t0: beats[pi], t1: beats[pi + 4] });
-        var G0 = drumGrid(preBars, beats, 4, A), act0 = [];
-        G0.activity.forEach(function (a, i) { if (a >= 0.35 && !offGridBar(preBars[i].t0, preBars[i].t1)) act0.push(i); });
-        // 这里不看 hasKit：判半速只要求军鼓位置的规律（第 3 拍一下、踩镲不密），
-        // 高频被切掉的鼓过不了 hasKit，却照样该记成半速（lo-fi 低通后 144 → 72）
-        var p0 = act0.length >= 8 ? patternOf(G0, act0) : null;
-        if (p0 && p0.halfTime && p0.hatDiv !== 16 && bpm / 2 >= 55) {
-          beats = beats.filter(function (_, i) { return mod(i - pre.phase, 2) === 0; });
+      var cf = twoCounts(beats, bpm);
+      if (cf) {
+        count = cf.count;
+        if (!cf.keepFast) {
+          beats = beats.filter(function (_, i) { return mod(i - cf.phase, 2) === 0; });
           bpm = bpm / 2; halved = true;
         }
       }
+    } else if (hasTempo && !change && bpm >= 57.5 && 2 * bpm <= 190 && TV && tempoMod.stabilityKind(TV) === 'fixed' &&
+        TV.candidates.some(function (c) { return c.supported && Math.abs(c.bpm / (2 * bpm) - 1) < 0.02; })) {
+      // 估计值落在慢的那一层时，同一条规则反过来问一遍：把网格加密一倍（拍点之间各插一个），快的数法下三样是不是都指着快的。
+      // 这样记哪一种只看音乐本身，不看最初的估计碰巧落在哪个八度上。只在速度固定、快一倍的网格也对得上音头时才问
+      var fb2 = [];
+      beats.forEach(function (t, i) { fb2.push(t); fb2.push(i + 1 < beats.length ? (t + beats[i + 1]) / 2 : t + (t - beats[i - 1]) / 2); });
+      var cs2 = twoCounts(fb2, 2 * bpm), c2 = cs2 && cs2.count;
+      // 从慢往快改比从快往慢改要严：三样必须齐（不走“十六分踩镲铺满”那条近路——慢拍子上摇摆的八分踩镲，
+      // 铺到快一倍的网格上也会落在十六分的位置）
+      var triple = !!c2 && c2.hatsFast && c2.chordRate >= 0.75 && c2.subShare >= 0.25 && c2.sustain >= 0.5;
+      if (triple) { c2.primary = 'fast'; count = c2; beats = fb2; bpm = 2 * bpm; gridBpm = bpm; }
+      // 照慢的记：踩镲在快拍子上是规整的八分（慢的数法下是十六分）、和声也是一个快小节一换时，
+      // 快的那种数法（半速律动）同样说得通，写出来；普通的慢歌不提
+      else if (c2 && c2.hatsFast && c2.hatDiv === 8 && c2.chordRate >= 0.75) { c2.primary = 'slow'; count = c2; slowAlt = 2 * bpm; }
     }
     var strength = beats.map(function (t) { return maxNear(tr.ls, A, t, 1); });
     var drift = tempoDrift(beats, strength);
@@ -1874,19 +2055,18 @@
       : mainSec ? mainSec.pattern : null;
     var songPattern = kit && activeBars.length ? patternOf(G, activeBars) : null;
 
+    // 踩镲这一层在哪些小节里（按主鼓型的细分逐小节看）：进来得比鼓晚、中途抽掉，都从这里读
+    var hatPat = mainPattern && mainPattern.hatDiv >= 8 ? mainPattern : songPattern && songPattern.hatDiv >= 8 ? songPattern : null;
+    var hatsTl = kit && hasTempo && !change && meter === 4 && hatPat ? hatLayer(G, bars, hatPat.hatDiv) : null;
+    sections.forEach(function (s) {
+      if (!hatsTl) { s.hats = null; return; }
+      var c = 0;
+      for (var i = s.b0; i < s.b1; i++) if (hatsTl.on[i]) c++;
+      s.hats = s.b1 > s.b0 ? r2(c / (s.b1 - s.b0)) : 0;
+    });
+
     // 泵感：只在有底鼓的拍里看
     var pump = hasTempo ? pumpOf(beats, kickBeat, A) : null;
-
-    // 低频
-    var subAll = 0, bassAll = 0, subFrames = [];
-    for (var c = 0; c < C.n; c++) { subAll += C.sub[c]; bassAll += C.bass[c]; subFrames.push(db(C.sub[c])); }
-    // 持续度：有超低频的帧里，有多少离最响的那 10% 不到 6 dB。
-    // 低频那一遍的窗有 371 ms，快歌里一下一下的底鼓、短促的贝斯会被抹成一片长音；再用 46 ms 一帧的超低频包络量一遍，取小的
-    function sustainOf(frames) {
-      var top = percentile(frames, 0.9), act = frames.filter(function (v) { return v > top - 30; });
-      return act.length ? act.filter(function (v) { return v >= top - 6; }).length / act.length : 0;
-    }
-    var sustain = Math.min(sustainOf(subFrames), sustainOf(Array.prototype.map.call(A.sub, db)));
 
     // 质感
     var flatAct = [], powRef = percentile(Array.prototype.slice.call(A.pow), 0.5);
@@ -1903,16 +2083,80 @@
       var rk = analysis._internals.detectKey(chromaSum);
       pk = { tonic: rk.tonic, mode: rk.mode, name: rk.name, clarity: rk.clarity, penta: rk.penta };
     }
+    // 这个调解释不了认出来的和弦、而“占时最长的和弦当主和弦”解释得了：换过去（见 keyByChordFit），音高分布原来指的调留作备选
+    var chordFix = keyByChordFit(pk, seq, beats), pkProfile = pk;
+    if (chordFix) pk = { tonic: chordFix.tonic, mode: chordFix.mode, name: keyNames(chordFix.tonic, chordFix.mode).name, clarity: pk.clarity, penta: pk.penta };
     var key = keyFromChords(pk, seq, beats);
+    // 速度是固定的、在漂、中途换了，还是读不准。两条互相独立的证据都能说“固定”：
+    // 全曲对得上一张固定间隔的网格（tempo.js），或者跟拍出来的拍点每 16 拍的局部速度离散不到 1%。
+    // “在漂”只认 tempo.js 实测到的：每一窗里脉冲都清楚、局部速度连着变。脉冲不清、拍点也不稳，是读不准，不是自由速度
+    var tvKind = TV ? tempoMod.stabilityKind(TV) : null, steadyBeats = f.pulse >= 0.2 && !(drift.drift > 0.01);
+    var tempoKind = !hasTempo ? 'none' : change ? 'change' : tvKind === 'fixed' || tvKind === 'drift' ? tvKind : steadyBeats ? 'fixed' : 'unclear';
+    var tempoBasis = tempoKind !== 'fixed' ? null : tvKind === 'fixed' ? 'grid' : 'beats';
+    var gridSteady = tempoKind === 'fixed' && (drift.drift === null || drift.drift <= 0.01);
     // 转调和变速段的色度不能折叠到同一套网格上。
-    var loop = null;
-    if (hasTempo && f.pulse >= 0.2 && drift.drift <= 0.01 && !change && !sg.hard.length) {
+    var loop = null, pkUsed = pk;
+    if (hasTempo && gridSteady && drift.drift !== null && !sg.hard.length) {
       var heights = barBassHeights(bars, C);
       loop = harmonicLoop(barF, key, heights);
       if (!loop) {
         var context = keyContext(key, seq, beats, barF, heights, chromaSum);
-        if (context) { key = context.key; loop = context.loop; }
+        if (context) { key = context.key; loop = context.loop; pkUsed = context.pk; }
       }
+    }
+    // 一小节两个和弦的循环（数成慢速的歌常见）按整小节对不出来：改按半小节再找一遍。它只用来回答
+    // “循环从哪个和弦起”（判关系大小调），和声骨架的显示不用它，各段自己的和弦进行照常报。
+    // 只认确实有半小节换和弦的循环：每个和弦都占满整小节的，是上面按小节已经看过、没认下来的
+    var halfLoop = null;
+    if (!loop && meter === 4 && hasTempo && gridSteady && drift.drift !== null && !sg.hard.length) {
+      var halves = [], halfSpans = [];
+      bars.forEach(function (bar, i) {
+        for (var h = 0; h < 2; h++) {
+          var hc = new Float64Array(12), hb = new Float64Array(12), j0 = bar.i0 + 2 * h;
+          for (var j = j0; j < j0 + 2; j++) for (var k = 0; k < 12; k++) { hc[k] += db0.tc[j][k]; hb[k] += db0.bc[j][k]; }
+          halves.push({ chroma: norm12(hc), bass: norm12(hb), loud: barF[i].loud });
+          halfSpans.push({ t0: beats[j0], t1: h ? bar.t1 : beats[j0 + 2] });
+        }
+      });
+      halfLoop = harmonicLoop(halves, key, barBassHeights(halfSpans, C));
+      if (halfLoop && !halfLoop.lengths.some(function (n) { return n % 2 === 1; })) halfLoop = null;
+      if (halfLoop) halfLoop.half = true;
+    }
+    // 关系大小调里主音落在哪一个：主和弦的时长分不出来时，看循环从哪个和弦起（见 relativeTonic）
+    var keyLoop = loop || halfLoop;
+    // 一轮的头落在哪，看编曲上的进出点：段落起点，加上踩镲这一层进来和退出的小节（段落少的歌光靠段落起点不够三个）
+    var headBars = {};
+    sections.forEach(function (s) { headBars[s.b0] = true; });
+    if (hatsTl && hatsTl.spans) hatsTl.spans.forEach(function (sp) { headBars[sp.b0] = true; if (sp.b1 < bars.length) headBars[sp.b1] = true; });
+    var secStarts = Object.keys(headBars).map(Number).sort(function (x, y) { return x - y; }).map(function (b) { return halfLoop && !loop ? 2 * b : b; });
+    alignLoop(keyLoop, secStarts, key);
+    var rt = relativeTonic(key, keyLoop, secStarts);
+    if (rt.flip) {
+      var before = key;
+      key = keyFromChords(pkUsed, seq, beats, relativeOf(before));
+      if (before.context) { key.context = before.context; key.penta = before.penta; key.profile = before.profile; key.switched = false; }
+      rt = relativeTonic(key, keyLoop, secStarts);
+    }
+    var relKey = relativeOf(key), relNm = keyNames(relKey.tonic, relKey.mode);
+    // 备选调：同一套音的关系调。basis 是逐条依据，decidedBy 是最后靠哪一条定的（loopStart / chordShare / profile）
+    key.alt = { tonic: relKey.tonic, mode: relKey.mode, name: relNm.name, en: relNm.en };
+    key.basis = rt.basis; key.decidedBy = rt.decidedBy;
+    if (chordFix && key.tonic === chordFix.tonic && key.mode === chordFix.mode) {
+      var pfNm = keyNames(pkProfile.tonic, pkProfile.mode);
+      key.profile = { tonic: pkProfile.tonic, mode: pkProfile.mode, name: pfNm.name };
+      key.alt = { tonic: pkProfile.tonic, mode: pkProfile.mode, name: pfNm.name, en: pfNm.en, relation: 'profile' };
+      key.basis = key.basis.filter(function (b) { return b.id !== 'profile'; });
+      key.basis.unshift({ id: 'chordFit', chord: CHORDS[chordFix.chord].name, share: chordFix.share, fit: chordFix.fit, profileName: pfNm.name, profileFit: chordFix.profileFit, favors: 'self' });
+      key.decidedBy = 'chordFit';
+    }
+    // 调定了，全曲的和弦名、循环、低音走向按它的调号统一拼法
+    var SP = spellOf(key);
+    function cname(c) { return c < 0 ? 'N' : SP[CHORDS[c].root] + (CHORDS[c].q === 'min' ? 'm' : ''); }
+    key.basis.forEach(function (b) { if (b.id === 'chordFit') b.chord = respellName(b.chord, SP); });
+    if (keyLoop) {
+      keyLoop.chords = keyLoop.chords.map(function (n) { return respellName(n, SP); });
+      keyLoop.bass = keyLoop.bass.map(function (n) { return respellName(n, SP); });
+      key.basis.forEach(function (b) { if (b.chord) b.chord = respellName(b.chord, SP); if (b.note) b.note = respellName(b.note, SP); if (b.order) b.order = b.order.map(function (n) { return respellName(n, SP); }); });
     }
 
     // 每段自己的调（转调）：转调点把全曲分成几块，哪一块的音高集合清楚地换成了另一个调，这一块里的段落就带上那个调，否则 null。
@@ -1937,7 +2181,7 @@
     // 没有拍子时小节、拍点是按 120 BPM 假设出来的，照样传（段落要用），但 bpm 记 0：模块就不在上面读节奏位置、扫频、上升音效
     var barsOut = bars.map(function (b) { return { t0: b.t0, t1: b.t1 }; });
     var secCtx = sections.map(function (s) { return { start: s.start, end: s.end, role: s.role, b0: s.b0, b1: s.b1, drums: s.drums }; });
-    var perBeat = seq.map(function (c, i) { return { t: beats[i], c: chordName(c) }; });
+    var perBeat = seq.map(function (c, i) { return { t: beats[i], c: cname(c) }; });
     var keyCtx = { tonic: key.tonic, mode: key.mode, clarity: key.clarity };
     var ctxBpm = hasTempo ? bpm : 0;
     var mel = melodyMod ? await melodyMod.analyze(mono, {
@@ -1956,6 +2200,52 @@
     }, prog(P_TIM, 0.995)) : null;
     var arrs = arrangement(sections, bars.length, mel, tim, spc);
 
+    // ---------- 速度的结论：候选和验证分、另一种数法、稳定性、漂移 ----------
+    var r1t = function (x) { return Math.round(x * 10) / 10; }, r3t = function (x) { return Math.round(x * 1000) / 1000; };
+    var REL = [[1, 'primary'], [2, 'double'], [0.5, 'half'], [4, 'x4'], [0.25, 'x1/4'], [1.5, 'x3/2'], [2 / 3, 'x2/3'], [4 / 3, 'x4/3'], [0.75, 'x3/4'], [3, 'x3'], [1 / 3, 'x1/3']];
+    function relationOf(q) {
+      for (var i = 0; i < REL.length; i++) if (Math.abs(q / REL[i][0] - 1) <= 0.025) return REL[i][1];
+      return 'other';
+    }
+    var SAME_GRID = { primary: 1, double: 1, half: 1, x4: 1, 'x1/4': 1 };
+    var cands = [];
+    if (hasTempo && TV && tempoKind !== 'change') {
+      cands = TV.candidates.map(function (c) {
+        var v = c.supported ? c.refined : c.bpm, rel = relationOf(v / bpm);
+        return {
+          bpm: r1t(v), relation: rel, chosen: rel === 'primary', supported: c.supported, score: c.score,
+          grid: c.grid, accent: c.accent, gridOk: c.gridOk, accentOk: c.accentOk, lanes: c.lanes,
+          loop: c.loop, ioi: c.ioi,
+          // 原来只看“隔多久重复一次”的估计给的是不是这个数
+          estimate: Math.abs(c.bpm / estBpm - 1) < 0.02
+        };
+      }).sort(function (a, b) {
+        return (b.chosen - a.chosen) || (b.supported - a.supported) || ((SAME_GRID[b.relation] || 0) - (SAME_GRID[a.relation] || 0)) || (b.score - a.score) || (b.bpm - a.bpm);
+      });
+      // 对到网格上以后落在同一个数上的候选只留分高的那个
+      cands = cands.filter(function (c, i) {
+        for (var j = 0; j < i; j++) if (Math.abs(cands[j].bpm / c.bpm - 1) < 0.01) { cands[j].estimate = cands[j].estimate || c.estimate; return false; }
+        return true;
+      });
+    }
+    var prim = cands.filter(function (c) { return c.chosen; })[0] || null;
+    var rival = cands.filter(function (c) { return c.supported && !SAME_GRID[c.relation]; }).reduce(function (m, c) { return Math.max(m, c.score); }, 0);
+    // 置信度（0–1）：主值的验证分，按稳定性打折（在漂 ×0.85、读不准 ×0.6）；另一族候选也对得上网格、分数差不到 0.1 再 ×0.7；
+    // 主值自己没有网格支撑时不超过 0.35。差一倍的数法不算对手（同一张网格）
+    var conf = !hasTempo ? 0 : tempoKind === 'change' ? 0.5 : !prim ? (tempoKind === 'fixed' ? 0.6 : 0.3)
+      : Math.min(prim.supported ? 1 : 0.35, prim.score * (tempoKind === 'fixed' ? 1 : tempoKind === 'drift' ? 0.85 : 0.6) * (prim.score - rival < 0.1 ? 0.7 : 1));
+    // 实测漂移：速度曲线、范围、各段的中位数。只在判成“在漂”时才有
+    var driftInfo = null;
+    if (tempoKind === 'drift') {
+      var tcv = driftCurve || tempoMod.tempoCurve(TV, bpm);
+      if (tcv) driftInfo = {
+        shape: tcv.shape, from: tcv.from, to: tcv.to, lo: tcv.lo, hi: tcv.hi, median: tcv.median, mean: tcv.mean,
+        sections: tempoMod.sectionTempos(tcv.curve, sections), curve: tcv.curve
+      };
+    }
+    var st = TV ? TV.stability : null;
+    var halfFeel = hasTempo && !halved && !!mainPattern && mainPattern.halfTime && meter === 4;
+
     report(1);
     return {
       f: f,
@@ -1963,29 +2253,64 @@
         tuning: B.tuning,
         tempo: {
           bpm: hasTempo ? bpm : 0, oneBpm: f.bpm, source: tempoSource, halfBeatShift: shifted, halved: halved, gridBpm: hasTempo ? gridBpm : 0,
-          reliable: hasTempo && f.pulse >= 0.2 && !(drift.drift > 0.01) && !change, free: !hasTempo || f.pulse < 0.2 || drift.drift > 0.01 || !!change,
+          // reliable：速度固定、拍点网格也稳，鼓型、和弦循环可以放心在上面读；free：不是固定速度（在漂、中途换了、读不准或根本没有拍子）
+          reliable: hasTempo && gridSteady && (f.pulse >= 0.2 || tempoBasis === 'grid'), free: !hasTempo || tempoKind !== 'fixed',
           pulse: f.pulse, drift: drift.drift, range: drift.range || null,
           // 两段明显不同的速度：[先, 后]（BPM），否则 null
-          changing: change ? change.bpms : null
+          changing: change ? change.bpms : null,
+          // 原来的估计（只看间隔重复）给的数；source 为 'grid' 时它被网格验证否决了
+          estimate: hasTempo ? r1t(estBpm) : 0,
+          confidence: r2(conf),
+          // 军鼓只在第 3 拍：按 bpm 数是半速律动，听感上的拍子是一半
+          feel: halfFeel ? { kind: 'half-time', bpm: r1t(bpm / 2) } : null,
+          // 同一张网格的另一种数法。reading：按那个速度数时军鼓的位置（half-time：只在第 3 拍；backbeat：2、4 拍）
+          other: !hasTempo ? null : halved ? { bpm: r1t(gridBpm), reading: 'half-time' } : slowAlt ? { bpm: r1t(slowAlt), reading: 'half-time' } : halfFeel && bpm / 2 >= 40 ? { bpm: r1t(bpm / 2), reading: 'backbeat' } : null,
+          // 定数法时看的三样（只在两种数法都说得通时才有）：踩镲的细分和响度、每个快小节换和弦的比例、超低频的占比和持续度
+          count: count ? { fast: r1t(count.fast), slow: r1t(count.slow), primary: count.primary, hatDiv: count.hatDiv, hatLevel: count.hatLevel, hatsFast: count.hatsFast, chordRate: count.chordRate, subShare: count.subShare, sustain: count.sustain } : null,
+          // 候选速度和各自的验证分（见 tempo.js）。relation 是它和主值的关系：double / half 是同一张网格的另一种数法，
+          // x2/3、x3/2、x4/3、x3/4 是把别的细分层级当成了拍。supported 为假的没有网格支撑，不能当选
+          candidates: cands,
+          // 网格本身：最整齐的那一层脉冲的间隔（秒）和对齐度（0–1；floor 是和网格无关时的读数），有音高的音头间隔，和弦循环的周期
+          grid: TV ? {
+            pulseSec: r3t(TV.pulse.period), coherence: TV.pulse.coherence, floor: TV.pulse.floor, threshold: TV.threshold,
+            pitchedSec: TV.pitched ? r3t(TV.pitched.period) : null, loopSec: loopP && st.fixed ? r2(loopP.sec) : null
+          } : null,
+          // 稳定性。kind：fixed 全曲固定 / drift 实测到漂移 / change 中途换了速度 / unclear 读不准 / none 没有拍子。
+          // basis：判成固定靠的是哪条证据（grid：全曲对得上一张固定间隔的网格；beats：拍点间隔的离散程度）。
+          // beatCv：跟拍出来的拍点每 16 拍的局部速度的变异系数；windowCv、spread：每 10 秒一窗的局部速度的变异系数和 5%–95% 范围；
+          // residualMs：音头离全曲那张固定网格最近一条格线的距离（中位数，毫秒），localResidualMs：换成每一窗自己的网格
+          stability: {
+            kind: tempoKind, basis: tempoBasis, beatCv: drift.drift, beatRange: drift.range ? drift.range.map(r1t) : null,
+            windowCv: st ? st.cv : null, spread: st ? st.spread : null, rigid: st ? st.rigid : null,
+            residualMs: st ? st.residualMs : null, localResidualMs: st ? st.localResidualMs : null,
+            windows: TV ? TV.windows : 0, winSec: TV ? TV.winSec : 0, clearShare: st ? r2(st.clearShare) : null
+          },
+          tempoDrift: driftInfo
         },
         meter: meter, meterEvidence: { r3: db0.r3, r4: db0.r4 }, downbeatMargin: db0.margin,
         beats: beats, bars: bars.map(function (b) { return { t0: b.t0, t1: b.t1 }; }),
         pattern: mainPattern, songPattern: songPattern,
+        // 踩镲这一层的时间线（见 hatLayer）：细分、在的那几段、进来的时间；各段有踩镲的小节占比在 sections[i].hats
+        hats: hatsTl ? {
+          div: hatsTl.div, share: hatsTl.share, bars: hatsTl.bars,
+          spans: hatsTl.spans.map(function (sp) { return { t0: sp.t0, t1: sp.t1, b0: sp.b0, b1: sp.b1 }; }),
+          entry: hatsTl.entry, perBar: hatsTl.on.map(function (x) { return x ? 1 : 0; })
+        } : null,
         swing: swing, pump: pump,
         low: { subShare: subAll / (subAll + bassAll || 1), sustain: sustain, width: width ? width.low : null },
         width: width,
         texture: { flatness: percentile(flatAct, 0.5), perc: percShare, rolloffHz: A.rolloffHz, octave: A.octave, octaveHz: OCT },
         chords: {
           loop: loop,
-          perBeat: seq.map(function (c, i) { return { t: beats[i], c: chordName(c) }; }),
-          perBar: barChordList.map(function (cs) { return cs.map(chordName); }),
+          perBeat: perBeat,
+          perBar: barChordList.map(function (cs) { return cs.map(cname); }),
           seventh: seventh,
           changesPerBar: changesPerBar(barChordList)
         },
         key: key,
         chroma: Array.prototype.map.call(norm12(chromaSum), r2),
         sections: sections.map(function (s, i) {
-          s.chords = s.loop.bars.map(function (bar) { return bar.map(chordName); });
+          s.chords = s.loop.bars.map(function (bar) { return bar.map(cname); });
           s.chordRepeats = s.loop.repeats; s.chordCover = s.loop.cover;
           delete s.loop;
           s.arr = arrs[i];
@@ -2040,7 +2365,37 @@
     return n ? ch / n : 0;
   }
 
-  function keyFromChords(pk, seq, beats) {
+  /**
+   * 音高分布（K-S）选出来的调，要解释得了逐拍认出来的和弦。解释不了（调内三和弦不到一半的时长）时，
+   * 试一试“占时最长的那个和弦就是主和弦”：它的根音当主音、大小三和弦定大小调。这个调要解释得了 85% 以上的和弦时长、
+   * 并且比原来的调多解释三成以上，才换过去。小调除了自然小调的七个音，和声小调的属和弦（主音上方纯五度的大三和弦）也算调内。
+   * 最常见的情形：小调曲子的属和弦、属音很重，K-S 把属调当成了主调（B 小调读成 F♯ 大调）。
+   * 关系大小调（同一套音）不在这里管，交给 keyFromChords / relativeTonic。
+   * @returns {null | {tonic:number, mode:string, fit:number, profileFit:number, chord:number, share:number}}
+   */
+  function keyByChordFit(pk, seq, beats) {
+    var dur = new Float64Array(CHORDS.length), total = 0, i;
+    seq.forEach(function (c, j) { if (c < 0) return; var dt = beats[j + 1] - beats[j]; if (dt > 0) { dur[c] += dt; total += dt; } });
+    if (total < 20) return null;
+    function fit(k) {
+      var sc = SCALE[k.mode], sum = 0;
+      CHORDS.forEach(function (ch, c) {
+        var ok = QUAL[ch.q].every(function (iv) { return sc.indexOf(mod(ch.root + iv - k.tonic, 12)) >= 0; });
+        if (!ok && k.mode === 'minor' && ch.q === 'maj' && mod(ch.root - k.tonic, 12) === 7) ok = true;
+        if (ok) sum += dur[c];
+      });
+      return sum / total;
+    }
+    var top = 0;
+    for (i = 1; i < CHORDS.length; i++) if (dur[i] > dur[top]) top = i;
+    var share = dur[top] / total, cand = { tonic: CHORDS[top].root, mode: CHORDS[top].q === 'min' ? 'minor' : 'major' }, rel = relativeOf(pk);
+    if (share < 0.4 || (cand.tonic === pk.tonic && cand.mode === pk.mode) || (cand.tonic === rel.tonic && cand.mode === rel.mode)) return null;
+    var f0 = fit(pk), f1 = fit(cand);
+    if (f0 >= 0.5 || f1 < 0.85 || f1 - f0 < 0.3) return null;
+    return { tonic: cand.tonic, mode: cand.mode, fit: r2(f1), profileFit: r2(f0), chord: top, share: r2(share) };
+  }
+
+  function keyFromChords(pk, seq, beats, force) {
     var dur = {}, first = null, last = null, total = 0;
     seq.forEach(function (c, i) {
       if (c < 0) return;
@@ -2056,18 +2411,87 @@
       return (dur[c] || 0) + (last === c ? 0.08 * total : 0) + (first === c ? 0.04 * total : 0);
     }
     var wBase = weight(pk), wRel = weight(rel);
-    var useRel = total > 0 && wRel > 1.3 * wBase && wRel >= 0.12 * total;
-    var k = useRel ? rel : { tonic: pk.tonic, mode: pk.mode };
+    var useRel = force ? force.tonic !== pk.tonic || force.mode !== pk.mode : total > 0 && wRel > 1.3 * wBase && wRel >= 0.12 * total;
+    var k = useRel ? rel : { tonic: pk.tonic, mode: pk.mode }, other = useRel ? pk : rel, nm = keyNames(k.tonic, k.mode);
     return {
-      tonic: k.tonic, mode: k.mode, name: NOTE[k.tonic] + (k.mode === 'major' ? ' 大调' : ' 小调'),
-      en: NOTE[k.tonic].replace('♯', '#').replace('♭', 'b') + (k.mode === 'major' ? ' major' : ' minor'),
+      tonic: k.tonic, mode: k.mode, name: nm.name, en: nm.en,
       clarity: pk.clarity, penta: pk.penta, switched: useRel,
-      profile: { tonic: pk.tonic, mode: pk.mode, name: pk.name },
+      profile: { tonic: pk.tonic, mode: pk.mode, name: keyNames(pk.tonic, pk.mode).name },
       tonicShare: total ? (dur[idx(k.tonic, k.mode)] || 0) / total : 0,
+      // 关系大小调（同一套音、另一个主音）的主和弦占多少时长；weights 是加上首尾和弦以后拿来比的数
+      relShare: total ? (dur[idx(other.tonic, other.mode)] || 0) / total : 0,
+      weights: total ? { self: (useRel ? wRel : wBase) / total, rel: (useRel ? wBase : wRel) / total } : { self: 0, rel: 0 },
       // 第一个 / 最后一个认出来的和弦是不是主和弦（关系大小调的切换常常靠它）
       startsOn: first !== null && first === idx(k.tonic, k.mode),
-      endsOn: last !== null && last === idx(k.tonic, k.mode)
+      endsOn: last !== null && last === idx(k.tonic, k.mode),
+      relStartsOn: first !== null && first === idx(other.tonic, other.mode),
+      relEndsOn: last !== null && last === idx(other.tonic, other.mode)
     };
+  }
+
+  /**
+   * 关系大小调（同一套音、两个可能的主音）里定主音，并把依据逐条记下来。
+   * keyFromChords 已经按主和弦的时长定过一次（谁的主和弦长出三成以上就归谁）。时长分不出来时再看循环：
+   * 一轮和弦从哪个和弦起、那一小节低音落在哪个音上——vi–IV–I–V 和 I–V–vi–IV 用的是同一组和弦、每个和弦一样长，
+   * 就是靠“从哪儿起”区分小调和大调的。循环的起点要对得上段落的起点（六成以上的段落从一轮的开头起）才算数；
+   * 段落太少没法对时，认循环自己的起点（全曲第一处有和声的小节）。
+   * favors：这一条依据指着现在的调（self）还是它的关系调（rel），null 是分不出来
+   * @returns {{flip:boolean, basis:object[], decidedBy:string}}
+   */
+  /**
+   * 一轮和声循环的头在哪：harmonicLoop 是从第一个听得清的小节数起的，那不一定是一轮的头（前奏只有半轮、开头有弱起、
+   * 开头几小节没有低音都会错开）。编曲上的进出点（段落起点、踩镲这一层进来和退出的小节）是落在一轮的头上的：
+   * 这些小节（至少 3 个）有六成以上落在循环的同一个位置上，就把那个位置当作一轮的头，整个循环转过去
+   *（和弦、低音、各自占几小节跟着重排）。
+   * 那个位置正好在一个长和弦的中间（前后两小节是同一个和弦）时不转。就地改 loop，返回转了几格（没转是 0）
+   */
+  function alignLoop(loop, starts, key) {
+    // 循环本来就和全曲的小节数对得齐（从第 1 小节数起正好是一轮的头）就不动：段落的切点有时落在一轮中间
+    // （和声变化最大的那个小节），不能反过来把对齐的循环转歪
+    if (!loop || !loop.slots || loop.slots.length !== loop.bars || loop.origin === 0) return 0;
+    var P = loop.bars, hist = [], n = 0;
+    for (var i = 0; i < P; i++) hist.push(0);
+    (starts || []).forEach(function (b) { if (b > loop.origin) { n++; hist[mod(b - loop.origin, P)]++; } });
+    if (n < 3) return 0;
+    var p = hist.indexOf(Math.max.apply(null, hist));
+    if (p === 0 || hist[p] < 0.6 * n) return 0;
+    var S = loop.slots, a = S[p], z = S[p - 1];
+    if (a.root === z.root && a.minor === z.minor && a.bass === z.bass) return 0;
+    var slots = S.slice(p).concat(S.slice(0, p)), spell = spellOf(key), names = [], bass = [], lengths = [];
+    slots.forEach(function (c) {
+      var name = spell[c.root] + (c.minor ? 'm' : '') + (c.bass === c.root ? '' : '/' + spell[c.bass]);
+      if (names[names.length - 1] === name) lengths[lengths.length - 1]++;
+      else { names.push(name); bass.push(spell[c.bass]); lengths.push(1); }
+    });
+    loop.slots = slots; loop.chords = names; loop.bass = bass; loop.lengths = lengths;
+    loop.origin = mod(loop.origin + p, P);
+    loop.rotated = p;
+    // “低音一路下行”是按原来的头数的，换了头就不一定成立，不留
+    delete loop.descending;
+    return p;
+  }
+
+  function relativeTonic(key, loop, starts) {
+    var rel = relativeOf(key), basis = [], w = key.weights || { self: 0, rel: 0 };
+    var durFav = w.self > 1.3 * w.rel ? 'self' : w.rel > 1.3 * w.self ? 'rel' : null;
+    var prof = key.profile && key.profile.tonic === key.tonic && key.profile.mode === key.mode ? 'self'
+      : key.profile && key.profile.tonic === rel.tonic && key.profile.mode === rel.mode ? 'rel' : null;
+    var flip = false, decidedBy = durFav === 'self' ? 'chordShare' : 'profile';
+    if (loop && loop.slots && loop.slots.length) {
+      var s0 = loop.slots[0], is = function (k) { return s0.root === k.tonic && s0.minor === (k.mode === 'minor'); };
+      var n = 0, hit = 0;
+      (starts || []).forEach(function (b) { if (b > loop.origin) { n++; if (mod(b - loop.origin, loop.bars) === 0) hit++; } });
+      var aligned = n >= 3 ? hit / n : null, fav = is(key) ? 'self' : is(rel) ? 'rel' : null, trust = aligned === null || aligned >= 0.6;
+      basis.push({ id: 'loopStart', chord: loop.chords[0], favors: trust ? fav : null, aligned: aligned === null ? null : r2(aligned), starts: n, half: !!loop.half });
+      basis.push({ id: 'bassStart', note: loop.bass[0], order: loop.bass.slice(), favors: !trust ? null : s0.bass === key.tonic ? 'self' : s0.bass === rel.tonic ? 'rel' : null, half: !!loop.half });
+      if (fav === 'rel' && trust && durFav !== 'self') { flip = true; decidedBy = 'loopStart'; }
+      else if (fav === 'self' && trust && durFav !== 'rel') decidedBy = 'loopStart';
+    }
+    basis.push({ id: 'chordShare', self: r2(key.tonicShare), rel: r2(key.relShare || 0), favors: durFav });
+    var endsSelf = key.startsOn || key.endsOn, endsRel = key.relStartsOn || key.relEndsOn;
+    basis.push({ id: 'ends', startsOn: !!key.startsOn, endsOn: !!key.endsOn, relStartsOn: !!key.relStartsOn, relEndsOn: !!key.relEndsOn, favors: endsSelf && !endsRel ? 'self' : endsRel && !endsSelf ? 'rel' : null });
+    basis.push({ id: 'profile', name: key.profile ? key.profile.name : null, clarity: r2(key.clarity), favors: prof });
+    return { flip: flip, basis: basis, decidedBy: decidedBy };
   }
 
   /**
@@ -2086,8 +2510,12 @@
       { duration: res.f.duration, sections: d.sections || [], bars: d.bars || [], pattern: d.pattern || null, meter: d.meter }, onProgress);
     res.stems = S;
     syncRoles(d, S);
+    // 哪几段唱的是同一条旋律、哪一条是反复回来的副歌：整曲上同一个和声循环、同一套鼓的主副歌只能靠它分
+    S.parts = vocalParts(d, S);
+    syncParts(d, S);
     syncMelody(d, S);
     syncHats(d, S);
+    vocalKeyBasis(d, S);
     // 和弦在伴奏轨上再认一遍（色度里没有人声的旋律音），和整曲上认的逐小节对照：两边一致的比例就是这份和弦进行有多稳
     try {
       var n = Math.min(mix[0].length, sep.vocals[0].length), acc = new Float32Array(n), ML = mix[0], MR = mix[1] || ML, VL = sep.vocals[0], VR = sep.vocals[1] || VL;
@@ -2109,7 +2537,7 @@
       bc.push(norm12(chromaRange(C.chroma, C, beats[i], tb)));
     }
     var tonalE = beats.slice(0, -1).map(function (t, j) { return meanRange(B.energy, B, t, beats[j + 1]); });
-    var seq = recognizeChords(beats, tc, bc, tonalE);
+    var seq = recognizeChords(beats, tc, bc, tonalE), SP = spellOf(d.key);
     // 小节 → 这一小节里占多数的和弦（和整曲那边同一个归并办法的简化版：一小节一个）
     var perBar = bars.map(function (bar) {
       var cnt = {}, best = -1, bn = 0;
@@ -2118,7 +2546,7 @@
         var c = seq[j]; cnt[c] = (cnt[c] || 0) + 1;
         if (cnt[c] > bn) { bn = cnt[c]; best = c; }
       }
-      return chordName(best);
+      return best < 0 ? 'N' : SP[CHORDS[best].root] + (CHORDS[best].q === 'min' ? 'm' : '');
     });
     var mixBars = d.chords.perBar, both = 0, same = 0;
     perBar.forEach(function (c, k) {
@@ -2140,14 +2568,142 @@
     var secs = d.sections || [], L = (S && S.levels) || [], V = S && S.vocal;
     if (!V || !V.present || !(V.sung >= 10) || L.length !== secs.length) return;
     var lead = true;                                  // 还在开头那几段没人唱的段落里
+    var first = S.voice && S.voice.activity ? S.voice.activity.first : null;
     secs.forEach(function (s, i) {
       var sung = L[i] ? L[i].sung : null, role = s.role, to = null;
       if (sung == null) { lead = false; return; }
+      // 开头的段落只在最后三成才有人唱（下一段的弱起），唱的时间不到四分之一：它是前奏，不是主歌
+      var pickup = lead && sung < 0.25 && first != null && first >= s.start + 0.7 * (s.end - s.start) && s.end - s.start >= 6;
       if ((role === 'other' || role === 'interlude') && sung >= 0.4) to = secs[i + 1] && secs[i + 1].role === 'chorus' ? 'pre' : 'verse';
       else if ((role === 'verse' || role === 'pre') && sung < 0.05 && s.end - s.start >= 6) to = lead ? 'intro' : 'interlude';
       else if ((role === 'other' || role === 'interlude') && sung < 0.05 && lead) to = 'intro';      // 人声进来之前、紧跟着前奏的间奏，还是前奏
+      else if ((role === 'verse' || role === 'pre' || role === 'other' || role === 'interlude') && pickup) to = 'intro';
       if (to && to !== role) { s.roleMix = role; s.role = to; }
       if (s.role !== 'intro') lead = false;
+    });
+  }
+
+  /**
+   * 人声轨上各段唱的是不是同一条旋律，以及哪一条是反复回来的那一条（副歌 / hook）。
+   * 整曲分析分不出“同一套和弦、同一套鼓上唱的两段不同的词曲”：全曲一个和声循环的歌（trap、舞曲）里，
+   * 主歌和副歌在整曲上长得一样，只能靠人声的旋律分。
+   *
+   * 相似度：每小节切 8 格，每格取那一刻在唱的音高。两段按整小节错开对齐，
+   * “两边都在唱、音高差不到 0.6 个半音的格子”占“至少一边在唱的格子”的比例，取最好的那个错位（至少重叠 4 小节、16 格）。
+   * 相似度 ≥ 0.5 的段落连成一组。
+   *
+   * 副歌那一组：至少两段、中间隔着唱别的旋律的段落又回来，并且其中至少一段整曲分析也叫它副歌
+   *（主歌的旋律同样会回来，光凭“回来”分不出主副歌，所以要和整曲的判断至少对上一段）。
+   * 找到了才改叫法，原来的叫法留在 roleMix：
+   *   - 这一组的段落都叫副歌（抽掉鼓再唱一遍的 hook 也是副歌）
+   *   - 有人唱（四成以上）、却不是这条旋律的段落：原来叫副歌 / 桥段 / 间奏 / 抽空段的，改叫主歌；
+   *     只有“前面已经有过主歌、紧跟在副歌后面、只出现一次”的才留作桥段。预副歌不动
+   * 速度不固定时小节线是估的，不做这一步
+   * @returns {{sections:number[], sim:Array<[number,number,number]>, groups:number[][], hook:number[]|null}|null}
+   */
+  function vocalParts(d, S) {
+    var secs = d.sections || [], L = (S && S.levels) || [], V = S && S.voice, bars = d.bars || [];
+    if (!V || !V.notes || !S.vocal || !S.vocal.present || L.length !== secs.length || !d.tempo || !d.tempo.reliable || bars.length < 8) return null;
+    var SUB = 8, notes = V.notes, ni = 0;
+    var grid = bars.map(function (b) {
+      var row = [];
+      for (var q = 0; q < SUB; q++) {
+        var t = b.t0 + (b.t1 - b.t0) * (q + 0.5) / SUB, m = null;
+        while (ni < notes.length && notes[ni].t1 <= t) ni++;
+        if (ni < notes.length && notes[ni].t0 <= t) m = notes[ni].midi;
+        row.push(m);
+      }
+      return row;
+    });
+    function sim(a, b) {
+      var A = secs[a], B = secs[b], la = A.b1 - A.b0, lb = B.b1 - B.b0, best = 0;
+      for (var sh = -(lb - 1); sh <= la - 1; sh++) {
+        var either = 0, same = 0, n = 0;
+        for (var k = 0; k < la; k++) {
+          var kb = k - sh;
+          if (kb < 0 || kb >= lb) continue;
+          var ra = grid[A.b0 + k], rb = grid[B.b0 + kb];
+          if (!ra || !rb) continue;
+          n++;
+          for (var q = 0; q < SUB; q++) {
+            if (ra[q] === null && rb[q] === null) continue;
+            either++;
+            if (ra[q] !== null && rb[q] !== null && Math.abs(ra[q] - rb[q]) <= 0.6) same++;
+          }
+        }
+        if (n >= 4 && either >= 16 && same / either > best) best = same / either;
+      }
+      return best;
+    }
+    var idx = [];
+    secs.forEach(function (s, i) { if (L[i] && L[i].sung >= 0.3 && s.b1 - s.b0 >= 4) idx.push(i); });
+    if (idx.length < 2) return { sections: idx, sim: [], groups: idx.map(function (i) { return [i]; }), hook: null };
+    var parent = {}, sims = [];
+    idx.forEach(function (i) { parent[i] = i; });
+    function find(x) { while (parent[x] !== x) x = parent[x]; return x; }
+    for (var p = 0; p < idx.length; p++) for (var q2 = p + 1; q2 < idx.length; q2++) {
+      var sv = sim(idx[p], idx[q2]);
+      sims.push([idx[p], idx[q2], r2(sv)]);
+      if (sv >= 0.5) parent[find(idx[q2])] = find(idx[p]);
+    }
+    var byRoot = {}, groups = [];
+    idx.forEach(function (i) { var r = find(i); (byRoot[r] = byRoot[r] || []).push(i); });
+    Object.keys(byRoot).forEach(function (k) { groups.push(byRoot[k]); });
+    groups.sort(function (a, b) { return a[0] - b[0]; });
+    // 回来过的那一组：第一段和最后一段之间有唱别的旋律的段落
+    var hook = null, hookW = 0;
+    groups.forEach(function (g) {
+      if (g.length < 2) return;
+      var a = g[0], b = g[g.length - 1];
+      var returns = idx.some(function (i) { return i > a && i < b && g.indexOf(i) < 0; });
+      var asChorus = 0;
+      g.forEach(function (i) { if (secs[i].role === 'chorus') asChorus += secs[i].b1 - secs[i].b0; });
+      if (returns && asChorus > hookW) { hook = g; hookW = asChorus; }
+    });
+    return { sections: idx, sim: sims, groups: groups, hook: hook };
+  }
+
+  /** 按 vocalParts 找到的副歌旋律改段落的叫法（规则见 vocalParts 的说明） */
+  function syncParts(d, S) {
+    var P = S && S.parts, secs = d.sections || [], L = (S && S.levels) || [];
+    if (!P || !P.hook) return;
+    var inHook = {}, groupOf = {};
+    P.hook.forEach(function (i) { inHook[i] = true; });
+    P.groups.forEach(function (g, gi) { g.forEach(function (i) { groupOf[i] = gi; }); });
+    var set = function (s, to) { if (to !== s.role) { if (!s.roleMix) s.roleMix = s.role; s.role = to; } };
+    var seenVerse = false;
+    secs.forEach(function (s, i) {
+      var sung = L[i] ? L[i].sung : 0;
+      if (inHook[i]) { set(s, 'chorus'); return; }
+      if (sung >= 0.4 && /^(chorus|bridge|other|interlude|breakdown|loop)$/.test(s.role)) {
+        var g = P.groups[groupOf[i]] || [i];
+        var afterHook = i > 0 && secs[i - 1].role === 'chorus';
+        set(s, seenVerse && afterHook && g.length === 1 ? 'bridge' : 'verse');
+      }
+      if (s.role === 'verse') seenVerse = true;
+    });
+  }
+
+  /**
+   * 人声的中心音给调性作证：人声时值最多的那个音级。关系大小调共用三和弦里的两个音（小调的三音、五音 = 大调的根音、三音），
+   * 中心音落在这两个音上时两边都说得通，不算依据；落在小调主音上指向小调，落在大调的五音上指向大调。
+   * 只往 d.key.basis 里添一条，不改调（旋律、和弦的读数都已经按定下来的调算过了）
+   */
+  function vocalKeyBasis(d, S) {
+    var V = S && S.voice, key = d.key;
+    if (!V || !V.notes || !S.vocal || !S.vocal.present || !key || !Array.isArray(key.basis) || typeof key.tonic !== 'number') return;
+    var w = new Float64Array(12), tot = 0;
+    V.notes.forEach(function (nt) { var dur = nt.t1 - nt.t0; if (dur >= 0.1) { w[mod(Math.round(nt.midi), 12)] += dur; tot += dur; } });
+    if (!(tot >= 10)) return;
+    var top = 0;
+    for (var k = 1; k < 12; k++) if (w[k] > w[top]) top = k;
+    var minor = key.mode === 'minor' ? key.tonic : mod(key.tonic + 9, 12), major = mod(minor + 3, 12);
+    var favMode = top === minor ? 'minor' : top === mod(major + 7, 12) ? 'major' : null;
+    var shared = top === major || top === mod(minor + 7, 12);
+    key.basis = key.basis.filter(function (b) { return b.id !== 'vocalCentre'; });
+    key.basis.push({
+      id: 'vocalCentre', note: spellOf(key)[top], share: r2(w[top] / tot), shared: shared,
+      favors: favMode === null ? null : favMode === key.mode ? 'self' : 'rel'
     });
   }
 
@@ -2189,9 +2745,9 @@
     // 进度条旁边的说明可以按这几个分界换字：总览 → 三遍细听 → 拍子段落 → 旋律 → 配器 → 空间
     STAGES: { one: P_ONE, passes: P_C, grid: P_GRID, melody: P_MEL, timbre: P_TIM },
     _internals: { segment: segment, nameSections: nameSections, syncRoles: syncRoles, syncHats: syncHats, syncMelody: syncMelody,
-      recoverFloor: recoverFloor, patternOf: patternOf,
+      recoverFloor: recoverFloor, patternOf: patternOf, hatLayer: hatLayer, relativeTonic: relativeTonic, alignLoop: alignLoop, harmonicLoop: harmonicLoop, keyByChordFit: keyByChordFit, CHORDS: CHORDS, vocalParts: vocalParts,
       keyContext: keyContext,
-      trackBeats: trackBeats, describePattern: describePattern, recognizeChords: recognizeChords, progressionOf: progressionOf, harmonicLoop: harmonicLoop, swingOf: swingOf, estimateTempo: estimateTempo, tempoChange: tempoChange, beatOnset: beatOnset, passTransient: passTransient, hasKit: hasKit, percShareOf: percShareOf }
+      trackBeats: trackBeats, describePattern: describePattern, recognizeChords: recognizeChords, progressionOf: progressionOf, harmonicLoop: harmonicLoop, swingOf: swingOf, estimateTempo: estimateTempo, tempoChange: tempoChange, beatOnset: beatOnset, passTransient: passTransient, passChroma: passChroma, hasKit: hasKit, percShareOf: percShareOf }
   };
   root.TheOne = root.TheOne || {};
   root.TheOne.listen = api;

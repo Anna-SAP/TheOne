@@ -610,3 +610,34 @@ test('三首示例：都报 Pad，贝斯是合成器贝斯、没有滑音、跟�
     assert.equal(r.perc.perSection.length, ctx.sections.length);
   }
 });
+
+/** 808 式的低音：一小节一个超低频的音，起音之后拖着往下掉（decayDb：每秒掉多少 dB）；lows 是各小节的音高 */
+function decayingSub(nBars, lows, decayDb, hold) {
+  const out = new Float32Array(nBars * 2 * SR), k = decayDb / 8.686;
+  for (let b = 0; b < nBars; b++) {
+    const f = hz(lows[b % lows.length]), a = b * 2 * SR, len = Math.round((hold || 1.9) * SR);
+    for (let i = 0; i < len; i++) {
+      const t = i / SR;
+      out[a + i] += 0.5 * Math.min(1, t / 0.004) * Math.min(1, (len - i) / 200) * Math.exp(-k * t) * (Math.sin(2 * Math.PI * f * t) + 0.12 * Math.sin(4 * Math.PI * f * t));
+    }
+  }
+  return out;
+}
+
+test('808 式的低音：音区在超低频、每个音起音后拖着往下掉才叫 808；一直撑住的是超低频长音，音区高的是普通贝斯', async () => {
+  const n = 16, LOW = [32, 28, 35, 30];   // G♯1 E1 B1 F♯1
+  const r808 = await timbre.analyze(inputOf(decayingSub(n, LOW, 12)), gridCtx(n));
+  assert.equal(r808.bass.style, '808', JSON.stringify(r808.bass));
+  assert.equal(r808.bass.en, 'deep 808 bass');
+  assert.equal(r808.bass.zh, '低沉的 808 式贝斯');
+  assert.match(r808.bass.why, /808 式的低音/);
+  assert.ok(r808.bass.conf >= 0.45, String(r808.bass.conf));
+  // 同样的音区，一直撑住不掉：不叫 808
+  const held = await timbre.analyze(inputOf(decayingSub(n, LOW, 0.5)), gridCtx(n));
+  assert.notEqual(held.bass.style, '808', JSON.stringify(held.bass));
+  assert.ok(!/808/.test(held.bass.en), held.bass.en);
+  // 同样往下掉，但音区在 E2–B2（普通贝斯的音区）：不叫 808
+  const high = await timbre.analyze(inputOf(decayingSub(n, [44, 40, 47, 42], 12)), gridCtx(n));
+  assert.notEqual(high.bass.style, '808', JSON.stringify(high.bass));
+  assert.ok(!/808/.test(high.bass.en), high.bass.en);
+});

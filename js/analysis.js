@@ -341,7 +341,8 @@
     steps.forEach(function (s) { penta += chroma[(best.tonic + s) % 12]; });
     return {
       tonic: best.tonic, mode: best.mode,
-      name: NOTE[best.tonic] + (best.mode === 'major' ? ' 大调' : ' 小调'),
+      // 8 号音上的小调记成 G♯ 小调（5 个升号），不记成要 7 个降号的 A♭ 小调
+      name: (best.mode === 'minor' && best.tonic === 8 ? 'G♯' : NOTE[best.tonic]) + (best.mode === 'major' ? ' 大调' : ' 小调'),
       clarity: clamp(best.r, 0, 1),
       penta: sum ? penta / sum : 0
     };
