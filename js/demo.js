@@ -38,7 +38,8 @@
   };
 
   /**
-   * @param {{bpm:number, tonic:number, mode:'major'|'minor', sections:{kind:string,bars:number}[], seed?:number, drive?:number}} spec
+   * @param {{bpm:number, tonic:number, mode:'major'|'minor', sections:{kind:string,bars:number}[], seed?:number, drive?:number, kinds?:object}} spec
+   *   kinds：自带的段落配方（格式同上面的 KINDS），同名的盖过内置的。测试用它拼内置三首之外的编曲（比如半速的 trap 鼓型）
    * @returns {{channels: Float32Array[], sampleRate: number, map: {kind:string,start:number,end:number}[]}}
    */
   function renderSong(spec) {
@@ -92,7 +93,7 @@
 
     var map = [], t = 0;
     spec.sections.forEach(function (sec) {
-      var k = KINDS[sec.kind], g = k.gain;
+      var k = (spec.kinds && spec.kinds[sec.kind]) || KINDS[sec.kind], g = k.gain;
       map.push({ kind: sec.kind, start: t, end: t + sec.bars * bar });
       for (var b = 0; b < sec.bars; b++) {
         var bt = t + b * bar;
@@ -107,7 +108,11 @@
         if (k.bass) {
           var steps = 4 * (k.bassDiv / 2) || 1, sl = bar / steps;
           if (k.bassDiv === 1) { steps = 1; sl = bar; }
-          for (var s = 0; s < steps; s++) tone(bt + s * sl, sl * 0.8, hz(degree(root, 36)), g * k.bass * 0.4, [1, 0.6, 0.3], 0.5, 0.005, 0.04);
+          // 配方里可选的三样（内置示例都不用）：bassFold 把低音折进从这个 MIDI 音高起的一个八度（808 那样压在超低频里），
+          // bassHarm 是泛音强度，bassHold 是每个音占满它那一格的多少
+          var bm = degree(root, 36);
+          if (k.bassFold != null) bm = k.bassFold + (((bm - k.bassFold) % 12) + 12) % 12;
+          for (var s = 0; s < steps; s++) tone(bt + s * sl, sl * (k.bassHold || 0.8), hz(bm), g * k.bass * 0.4, k.bassHarm || [1, 0.6, 0.3], 0.5, 0.005, 0.04);
         }
         k.kick.forEach(function (bp) { kick(bt + bp * beat, g * 0.85); });
         k.snare.forEach(function (bp) {

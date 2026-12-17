@@ -424,7 +424,62 @@
     return function (role) { return (useEdm && edm[role]) || base[role] || base.other; };
   }
 
+  // ---------- 速度：顶部那一栏、候选速度表、分段 BPM 表（只有实测到漂移才有） ----------
+
+  function bpmText(x) { return (Math.round(x * 10) / 10).toFixed(1); }
+  function clockText(sec) { sec = Math.max(0, Math.round(sec || 0)); return Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0'); }
+  /**
+   * 顶部“速度”一栏：大字是数，小字说明它是哪一种——全曲固定 / 实测在变 / 中途换了 / 把握不大。
+   * 不再用“≈”一个符号同时表示“在变”和“读不准”
+   * @param {object} t listen 的 d.tempo
+   * @param {object|null} block 速度那一块解读（prompt.js 的 tempoBlock：kind、drift）
+   * @returns {{value:string, note:string}}
+   */
+  function tempoHead(t, block) {
+    if (!t || !t.bpm) return { value: '—', note: '没有稳定的拍子' };
+    var kind = block && block.kind ? block.kind : t.free ? 'unclear' : 'fixed', D = block && block.drift;
+    if (kind === 'drift' && D) {
+      var moving = D.shape === 'accelerando' || D.shape === 'ritardando';
+      return { value: moving ? Math.round(D.from) + '→' + Math.round(D.to) + ' BPM' : Math.round(D.lo) + '–' + Math.round(D.hi) + ' BPM', note: '实测在变：' + (D.shape === 'accelerando' ? '渐快' : D.shape === 'ritardando' ? '渐慢' : '来回浮动') };
+    }
+    if (kind === 'change' && t.changing && t.changing.length === 2) return { value: Math.round(t.changing[0]) + '→' + Math.round(t.changing[1]) + ' BPM', note: '中途换了速度' };
+    if (kind === 'unclear') return { value: '约 ' + Math.round(t.bpm) + ' BPM', note: '把握不大' };
+    // 同一张网格的另一种数法也写出来：记快的时候是“半速感 80”，记慢的时候是“也可数成 160（半速感）”
+    var half = !(t.other && t.other.bpm) ? '' : t.feel && t.feel.kind === 'half-time' ? '，半速感 ' + Math.round(t.other.bpm)
+      : t.other.reading === 'half-time' ? '，也可数成 ' + Math.round(t.other.bpm) + '（半速感）' : '';
+    return { value: Math.round(t.bpm) + ' BPM', note: '全曲固定' + half };
+  }
+  /** 候选速度表的数据：一行一个候选，分数都是 0–1；没有网格支撑的不能当选 */
+  function tempoTableModel(block) {
+    var C = (block && block.candidates) || [];
+    if (C.length < 2) return null;
+    var f2 = function (x) { return x == null || !isFinite(x) ? '—' : (Math.round(x * 100) / 100).toFixed(2); };
+    return C.map(function (c) {
+      return {
+        bpm: bpmText(c.bpm) + ' BPM', relation: c.relationZh || '', score: f2(c.score), grid: f2(c.grid), accent: f2(c.accent),
+        lanes: c.lanes ? f2(c.lanes.kick) + ' / ' + f2(c.lanes.snare) + ' / ' + f2(c.lanes.hat) : '—',
+        loop: c.loopBeats == null ? '—' : (Math.round(c.loopBeats * 10) / 10) + ' 拍（' + f2(c.loopFit) + '）',
+        ioi: c.ioiBeats == null ? '—' : (Math.round(c.ioiBeats * 100) / 100) + ' 拍（' + f2(c.ioiFit) + '）',
+        verdict: c.chosen ? '选定' : c.supported ? '有网格支撑' : '无网格支撑，不能当选', chosen: !!c.chosen, supported: !!c.supported
+      };
+    });
+  }
+  /** 分段 BPM 表的数据。只有实测到速度在变（block.drift）才有；固定速度的歌返回 null，界面上就不出现分段 BPM */
+  function driftTableModel(block) {
+    var D = block && block.kind === 'drift' ? block.drift : null;
+    if (!D || !D.sections || !D.sections.length) return null;
+    // 曲线的纵轴取读数自己的最低和最高（全曲范围是 5%–95% 分位，个别窗会超出去，按它画会把线切掉一截）
+    var pts = D.curve || [], cLo = Infinity, cHi = -Infinity;
+    pts.forEach(function (q) { if (q[1] < cLo) cLo = q[1]; if (q[1] > cHi) cHi = q[1]; });
+    return {
+      summary: '全曲范围 ' + bpmText(D.lo) + '–' + bpmText(D.hi) + ' BPM（各窗读数的 5%–95% 分位）；中位 ' + bpmText(D.median) + '、平均 ' + bpmText(D.mean) + '（只是摘要，不能单独代表这首歌）',
+      rows: D.sections.map(function (x) { return { label: x.label, span: clockText(x.t0) + '–' + clockText(x.t1), bpm: bpmText(x.bpm) + ' BPM', range: bpmText(x.lo) + '–' + bpmText(x.hi) }; }),
+      curve: pts.length >= 4 ? { points: pts, lo: cLo, hi: cHi, t0: pts[0][0], t1: pts[pts.length - 1][0] } : null
+    };
+  }
+
   var pure = {
+    tempoHead: tempoHead, tempoTableModel: tempoTableModel, driftTableModel: driftTableModel,
     posName: posName, relDb: relDb, octaveLabel: octaveLabel, drumSummary: drumSummary, drumLabel: drumLabel, looksAudio: looksAudio,
     chooseFile: chooseFile, plainClick: plainClick, sectionNamer: sectionNamer, ROLE_ZH: ROLE_ZH, ROLE_ZH_EDM: ROLE_ZH_EDM,
     noteName: noteName, arrCellText: arrCellText, arrangementModel: arrangementModel, arrangementCaption: arrangementCaption,
@@ -1122,6 +1177,52 @@
     return fig;
   }
 
+  /** 候选速度和各自的验证分 */
+  function tempoTable(block) {
+    var rows = tempoTableModel(block);
+    if (!rows) return null;
+    var cols = ['候选', '验证分', '对固定网格的对齐度', '强拍重音', '底鼓 / 军鼓 / 踩镲', '和弦循环', '有音高的音头间隔', '结论'];
+    return h('figure', { class: 's2p-tempo' }, [
+      h('figcaption', { text: '候选速度与验证分（都是 0–1）。和弦循环、音头间隔两栏是“按这个速度数是几拍（是不是整数拍）”。没有网格支撑的候选不能当选。' +
+        (block.kind === 'drift' ? '这首歌的速度在变，候选是按全曲的中位速度折算的。' : '') }),
+      h('div', { class: 'table-scroll' }, [h('table', { class: 'tags tempo-cands' }, [
+        h('thead', {}, [h('tr', {}, cols.map(function (c) { return h('th', { scope: 'col', text: c }); }))]),
+        h('tbody', {}, rows.map(function (r) {
+          return h('tr', { class: r.chosen ? 'is-chosen' : r.supported ? '' : 'is-unsupported' }, [
+            h('th', { scope: 'row', class: 'num', text: r.bpm }), h('td', { class: 'num', text: r.score }), h('td', { class: 'num', text: r.grid }), h('td', { class: 'num', text: r.accent }),
+            h('td', { class: 'num', text: r.lanes }), h('td', { class: 'num', text: r.loop }), h('td', { class: 'num', text: r.ioi }), h('td', { text: r.verdict + (r.relation && !r.chosen ? '：' + r.relation : '') })
+          ]);
+        }))
+      ])])
+    ]);
+  }
+
+  /** 实测到速度在变时：速度曲线和各段的中位 BPM、范围。固定速度的歌不画 */
+  function driftTable(block) {
+    var m = driftTableModel(block);
+    if (!m) return null;
+    var kids = [h('figcaption', { text: '实测的速度变化（不是律动感的变化）。' + m.summary + '。' })];
+    if (m.curve) {
+      var W = 600, H = 120, pad = 6, C = m.curve, span = Math.max(1e-6, C.t1 - C.t0), rng = Math.max(1e-6, C.hi - C.lo);
+      var pts = C.points.map(function (q) { return (pad + (W - 2 * pad) * (q[0] - C.t0) / span).toFixed(1) + ',' + (H - pad - (H - 2 * pad) * (q[1] - C.lo) / rng).toFixed(1); }).join(' ');
+      var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H); svg.setAttribute('preserveAspectRatio', 'none'); svg.setAttribute('class', 'tempo-curve');
+      svg.setAttribute('role', 'img'); svg.setAttribute('aria-label', '速度曲线：' + clockText(C.t0) + ' 到 ' + clockText(C.t1) + '，' + bpmText(C.lo) + ' 到 ' + bpmText(C.hi) + ' BPM');
+      var line = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
+      line.setAttribute('points', pts); line.setAttribute('fill', 'none'); line.setAttribute('vector-effect', 'non-scaling-stroke');
+      svg.appendChild(line);
+      kids.push(h('div', { class: 'tempo-curve-box' }, [
+        h('span', { class: 'tempo-curve-hi num', text: '最高读数 ' + bpmText(C.hi) + ' BPM' }), svg, h('span', { class: 'tempo-curve-lo num', text: '最低读数 ' + bpmText(C.lo) + ' BPM' }),
+        h('span', { class: 'tempo-curve-t0 num', text: clockText(C.t0) }), h('span', { class: 'tempo-curve-t1 num', text: clockText(C.t1) })
+      ]));
+    }
+    kids.push(h('div', { class: 'table-scroll' }, [h('table', { class: 'tags tempo-drift' }, [
+      h('thead', {}, [h('tr', {}, ['段落', '时间', '中位 BPM', '这一段的最低–最高'].map(function (c) { return h('th', { scope: 'col', text: c }); }))]),
+      h('tbody', {}, m.rows.map(function (r) { return h('tr', {}, [h('th', { scope: 'row', text: r.label }), h('td', { class: 'num', text: r.span }), h('td', { class: 'num', text: r.bpm }), h('td', { class: 'num', text: r.range })]); }))
+    ])]));
+    return h('figure', { class: 's2p-tempo' }, kids);
+  }
+
   function analysisBlock(b, i, extra) {
     return h('li', { class: 'reason' }, [
       h('span', { class: 'reason-no num', 'aria-hidden': 'true', text: String(i + 1) }),
@@ -1144,10 +1245,11 @@
     root.textContent = '';
 
     // 1. 一句话结论
+    var tempoB = w.blocks.filter(function (b) { return b && b.id === 'tempo'; })[0] || null, th = tempoHead(d.tempo, tempoB);
     var head = [
-      ['速度', d.tempo.bpm ? (d.tempo.free ? '≈' : '') + Math.round(d.tempo.bpm) + ' BPM' : '—'],
-      ['调', d.key.clarity >= 0.5 ? d.key.name : d.key.name + '?'],
-      ['曲风', w.genre.primary.en]
+      ['速度', th.value, th.note],
+      ['调', d.key.clarity >= 0.5 ? d.key.name : d.key.name + '?', d.key.clarity >= 0.5 && d.key.alt ? '备选 ' + d.key.alt.name : ''],
+      ['曲风', w.genre.primary.en, '']
     ];
     var play = h('button', { class: 'play', type: 'button', 'aria-pressed': 'false', text: '从头听' });
     play.addEventListener('click', function () { ui.togglePlay(track, 0, Infinity, play); });
@@ -1156,7 +1258,7 @@
       h('h2', { class: 'one-name', tabindex: '-1', text: track.name }),
       h('p', { class: 'one-tag', text: w.quick }),
       h('div', { class: 'one-row' }, head.map(function (x) {
-        return h('div', { class: 'one-fact' }, [h('span', { text: x[0] }), h('b', { text: x[1] })]);
+        return h('div', { class: 'one-fact' }, [h('span', { text: x[0] }), h('b', { text: x[1] }), x[2] ? h('small', { text: x[2] }) : null]);
       }).concat([play]))
     ])]));
 
@@ -1198,6 +1300,7 @@
     blocks.forEach(function (b, i) {
       var extra = [];
       if (b.id === 'form') extra.push(h('figure', { class: 's2p-chart' }, [h('figcaption', { text: '能量曲线：短时响度相对全曲平均（dB）。色带是段落，点一下听这一段。' }), chartHost]));
+      if (b.id === 'tempo') { extra.push(tempoTable(b)); extra.push(driftTable(b)); }
       if (b.id === 'drums' && b.grid) extra.push(drumGrid(b.grid, b.summary));
       if (b.id === 'arrangement' && b.grid) extra.push(arrangementChart(b.grid));
       if (b.id === 'melody' && b.range) extra.push(melodyChart(b.range));

@@ -308,3 +308,20 @@ test('全流程：人声轨几乎是空的（纯音乐）→ 判为没有人声�
   assert.equal(S2.vocal.present, false);
   assert.equal(S2.vocal.sung, 0);
 });
+
+test('全流程：人声轨里只有零零碎碎的短音（分离的残留）→ 加起来再多也不算有人声；有成句的才算', async () => {
+  // 管弦乐分离后的人声轨常是这样：十几个不到 1.5 秒的碎片，加起来超过 4 秒，但没有一句是成句的
+  const seconds = 60, aL = pad(seconds, 1), aR = pad(seconds, 1), bits = [];
+  for (let k = 0; k < 14; k++) bits.push({ t0: 3 + 4 * k, t1: 3 + 4 * k + 0.9, midi: 60 + (k % 5) });
+  const ctx = { duration: seconds, sections: [{ start: 0, end: 60, drums: 0 }], bars: [], pattern: null, meter: 4 };
+  const frag = sing(bits, seconds);
+  const S = await stems.analyze({ mix: [aL, aR], vocals: [frag, frag], frames: { mix: [100], voc: [6], amb: [3] }, tags: null }, ctx);
+  assert.equal(S.vocal.present, false, `碎片加起来 ${S.vocal.sung} 秒，但没有成句的`);
+  assert.equal(S.voice, null);
+  // 同样的总时长，连成三句：有人声
+  const lines = [0, 1, 2].map(k => ({ t0: 5 + 15 * k, t1: 5 + 15 * k + 4.2, midi: 62 + 2 * k }));
+  const sung = sing(lines, seconds);
+  const S2 = await stems.analyze({ mix: [aL, aR], vocals: [sung, sung], frames: { mix: [100], voc: [30], amb: [3] }, tags: null }, ctx);
+  assert.equal(S2.vocal.present, true);
+  assert.ok(S2.voice && S2.vocal.sung >= 10);
+});

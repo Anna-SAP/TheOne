@@ -168,7 +168,7 @@ test('中文文案：中英文之间有空格，全角标点两边没有空格',
   });
 });
 
-test('调性不清楚时，提示词里不写调；速度不稳时写成自由速度', async () => {
+test('调性不清楚时，提示词里不写调；速度读不准时写“约 N BPM”，不拿自由速度（rubato）去盖', async () => {
   const res = await heard(0);
   const vague = { f: res.f, d: Object.assign({}, res.d, { key: Object.assign({}, res.d.key, { clarity: 0.3 }) }) };
   const w = prompt.write(vague);
@@ -177,8 +177,15 @@ test('调性不清楚时，提示词里不写调；速度不稳时写成自由�
   assert.ok(!/\bdark\b/.test(w.prompts.suno.full), '调不清楚就不按大小调选情绪词');
 
   const loose = { f: res.f, d: Object.assign({}, res.d, { tempo: Object.assign({}, res.d.tempo, { free: true, reliable: false }) }) };
-  const t = prompt.write(loose).prompts.tempoTag;
-  assert.match(t.en, /^rubato around \d+ BPM$/);
+  const lw = prompt.write(loose), t = lw.prompts.tempoTag;
+  // 没有实测到速度在变：只是读不准。写成“约 N BPM”，各家提示词和一句话速览里都不出现 rubato / 自由速度
+  assert.match(t.en, /^around \d+ BPM$/);
+  assert.match(t.zh, /^约 \d+ BPM（把握不大）$/);
+  assert.ok(!/rubato|free tempo/i.test([lw.prompts.suno.full, lw.prompts.suno.short, lw.prompts.udio.en, lw.prompts.musicful.en, lw.prompts.brief.en].join('\n')), lw.prompts.suno.full);
+  assert.ok(!/自由速度|速度自由/.test(lw.quick + lw.prompts.suno.zh), lw.quick);
+  assert.equal(block(lw, 'tempo').kind, 'unclear');
+  assert.match(block(lw, 'tempo').lead, /^约 \d+ BPM，把握不大/);
+  assert.equal(block(lw, 'tempo').drift, null, '读不准的时候不给分段 BPM');
 });
 
 test('和弦进行的名字：只用核实过的叫法，轮换也认得出', () => {
@@ -1709,7 +1716,7 @@ test('制作人描述里鼓什么时候进来，按每段量到的鼓说：主�
   assert.ok(producer(plain).en.includes('The 8-bar intro (0:00–0:21) has no drums and no low end; the drums enter at 0:21 (verse 1).'), producer(plain).en);
   assert.ok(producer(plain).zh.includes('前奏（0:00–0:21，8 小节）没有鼓，也没有低频；鼓在 0:21（主歌 1）进来。'), producer(plain).zh);
   // 主歌的鼓型是完整的，副歌只是更密：不另说“鼓到副歌才满起来”
-  assert.doesNotMatch(producer(plain).en + plain.prompts.suno.full, /full strength|full drums hold back/);
+  assert.doesNotMatch(producer(plain).en + plain.prompts.suno.full, /full strength|full drums (with [^,]+ )?hold back/);
   // 两段主歌和间奏的鼓活跃度都不到 0.35：鼓到副歌才进来，前面 8 + 12 + 4 + 8 小节都没有鼓
   const w = prompt.write(variant(b, r => r.d.sections.forEach(s => { if (s.role !== 'chorus') s.drums = Math.min(s.drums, 0.2); })));
   const p = producer(w);
@@ -1723,5 +1730,10 @@ test('制作人描述里鼓什么时候进来，按每段量到的鼓说：主�
   assert.match(pa.en, /The drums reach full strength at 0:19 \(drop 1, drum activity 0\.99\); in every earlier section the drum activity stays at or below 0\.38/);
   const entry = a.findings.find(x => x.id === 'rhythm.entry');
   assert.deepEqual(entry.evidence.map(e => Math.round(e.t0)), [19, 4]);
-  assert.ok(a.prompts.suno.full.includes('full drums hold back until 0:19'), a.prompts.suno.full);
+  // 十六分踩镲也是 0:19 才进来的（主歌没有这一层）：和“鼓满起来”是同一个时间点，并成一个词，时间线上也只留一项
+  assert.ok(a.prompts.suno.full.includes('full drums with 16th-note hi-hats hold back until 0:19'), a.prompts.suno.full);
+  assert.ok(!/full drums hold back until/.test(a.prompts.suno.full), a.prompts.suno.full);
+  const hats = a.findings.find(x => x.id === 'rhythm.hats');
+  assert.match(hats.claimEn, /^The 16th-note hi-hats come in late: no steady hat layer until 0:19 \(bar 11\), although the drums start at 0:04;/);
+  assert.equal(pa.en.split('full drums with 16th-note hi-hats 0:19').length, 2, pa.en);
 });

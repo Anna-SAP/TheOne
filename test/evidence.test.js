@@ -556,11 +556,15 @@ test('测量值都有中文名：源码里写进结论的每一个测量键，�
   const missing = [...keys].filter(k => !evidence.MEASURES[k]);
   assert.deepEqual(missing, [], '这些测量值在界面上会露出内部的键名');
   for (const [k, def] of Object.entries(evidence.MEASURES)) {
-    assert.ok(CJK.test(def[0]) && ['db', 'pct', 'p', 's', 'clock', 'hz', 'n', 'times', 'frames', 'st', 'cents', 'perSec', 'lu', 'note', 'x'].includes(def[1]), k);
+    assert.ok(CJK.test(def[0]) && ['db', 'pct', 'p', 's', 'clock', 'hz', 'n', 'times', 'frames', 'st', 'cents', 'perSec', 'lu', 'note', 'bpm', 'ms', 'pctRaw', 'x'].includes(def[1]), k);
   }
   // 写法
   const list = evidence.measureList({ measures: { firstSec: 17.5, share: 0.58, sideVsMidDb: -11.2, lowMidi: 53, rateHz: 6.1, extentCents: 27, femaleProb: 0.314, byModel: 'female', sibilants: 12, hummingPeak: null } }, m => 'N' + m);
   assert.deepEqual(list.map(x => x.text), ['0:18', '58%', '−11.2 dB', 'N53', '6.1 Hz', '±27 音分', '0.31', '女声', '12 个']);
+  // 速度那几项：BPM 带一位小数，离格线的距离是毫秒，逐窗波动本身已经是百分数
+  const tempo = evidence.measureList({ measures: { bpm: 160.02, altBpm: 80, gridResidualMs: 5.6, windowCvPct: 0.05, hatEntrySec: 24.01, chorusCentre: 59, chorusHold: 0.54 } }, m => 'N' + m);
+  assert.deepEqual(tempo.map(x => x.text), ['160.0 BPM', '80.0 BPM', '6 毫秒', '0.05%', '0:24', 'N59', '54%']);
+  assert.deepEqual(tempo.map(x => x.label).slice(0, 4), ['速度', '同一张网格的另一种数法', '起音离格线（中位）', '逐窗速度的波动（变异系数）']);
 });
 
 test('单声道文件和清唱：不报伴奏的声像宽度；最低也到不了 E3 的“低音线”不当成贝斯', async () => {
@@ -614,4 +618,90 @@ test('句首大写不动和弦级数：小写的 i 是小三和弦，开头的 b
   }
   const d2 = evidence.describe({ findings: [prog('chords change every bar or two')], names: [], notes: [] }, null);
   assert.equal(d2.en, 'Harmony — Chords change every bar or two.');
+});
+
+// ---------- 分段人声、交付方式、副歌加宽 ----------
+
+test('分段人声：副歌和主歌各自的中心音、音域分开报；有了这一条，“副歌比主歌高几个半音”不再重复进提示词', async () => {
+  const w = prompt.write(await stemRes());
+  const f = byId(w, 'vocal.parts');
+  assert.match(f.claim, /^分段看：副歌的人声锁在 A5（占这部分音符时间的 50%；绝大多数音在 C5–A5）；主歌更低，锁在 E5（占这部分音符时间的 50%；绝大多数音在 A4–E5）。$/);
+  assert.equal(f.tag, 'chorus vocal held on A5, verse vocal held on E5');
+  assert.deepEqual([f.measures.chorusCentre, f.measures.verseCentre, f.measures.chorusSections, f.measures.verseSections], [81, 76, 3, 2]);
+  assert.ok(f.measures.chorusNoteSec > 30 && f.measures.verseNoteSec > 20, '每一部分量了多少秒的音符也记下来');
+  // 证据是一段一条，带时间
+  assert.ok(f.evidence.length >= 4 && f.evidence.every(e => e.t1 > e.t0 && /最常停在/.test(e.zh)), JSON.stringify(f.evidence));
+  assert.ok(w.prompts.suno.full.includes('chorus vocal held on A5, verse vocal held on E5'), w.prompts.suno.full);
+  // 同一件事不说两遍：整句还在依据表里，但不再出描述词
+  const reg = byId(w, 'vocal.register');
+  assert.match(reg.claim, /^副歌的音区比主歌高 4 个半音/);
+  assert.equal(reg.tag, '');
+  assert.ok(!/chorus .* semitones? (higher|above)/.test(w.prompts.suno.full), w.prompts.suno.full);
+});
+
+test('分段人声：两部分差不到 4 个半音、又都没有锁在一个音上，就只留整句，不出描述词', async () => {
+  // 每个音一样长（谁也不占一半）；副歌中间那个音降两个半音，两部分的中位只差 2 个半音
+  const res = await stemRes((S, r) => {
+    const chorus = t => r.d.sections.some(sc => sc.role === 'chorus' && t >= sc.start && t < sc.end);
+    S.voice.notes.forEach(n => { n.t1 = n.t0 + 0.8; if (chorus(n.t0) && Math.round(n.midi) === 76) n.midi = 74; });
+  });
+  const w = prompt.write(res), f = byId(w, 'vocal.parts');
+  assert.ok(f, '整句还在依据表里');
+  assert.ok(f.measures.chorusHold < 0.5 && f.measures.verseHold < 0.5, JSON.stringify(f.measures));
+  assert.ok(!/锁在/.test(f.claim), f.claim);
+  assert.equal(f.tag, '');
+  assert.ok(!/chorus vocal (held|around|most often)/.test(w.prompts.suno.full), w.prompts.suno.full);
+});
+
+test('人声的交付方式：声音类别模型在人声轨上听到的是说话多过唱歌、音高却大多是稳的，写成“旋律说唱式的半说半唱”；没有这份读数就不写', async () => {
+  assert.equal(byId(prompt.write(await stemRes()), 'vocal.delivery'), undefined, '没有类别模型的读数：不猜');
+  const cls = (speech, sing, rap) => S => {
+    S.classes = Object.assign({ mood: [], genre: [] }, S.classes, { vocal: [
+      { name: 'Speech', mean: speech, over: Math.round(11 * Math.min(1, speech * 3)), windows: 11 },
+      { name: 'Singing', mean: sing, over: 3, windows: 11 }, { name: 'Rapping', mean: rap, over: rap >= 0.1 ? 6 : 0, windows: 11 }] });
+  };
+  // 说话为主、音高稳：半说半唱
+  let w = prompt.write(await stemRes(cls(0.3, 0.08, 0.02))), f = byId(w, 'vocal.delivery');
+  assert.equal(f.tag, 'melodic rap vocals, half-sung half-spoken delivery');
+  assert.equal(f.source, 'model');
+  assert.ok(f.confidence <= 0.65 && f.level !== 'low', `${f.level} ${f.confidence}`);
+  assert.ok(f.measures.speechProb === 0.3 && f.measures.singProb === 0.08 && f.measures.pitchedShare >= 0.4, JSON.stringify(f.measures));
+  assert.ok(w.prompts.suno.full.includes('melodic rap vocals, half-sung half-spoken delivery'));
+  // 唱为主：不写交付方式
+  assert.equal(byId(prompt.write(await stemRes(cls(0.05, 0.4, 0))), 'vocal.delivery'), undefined);
+  // 说话的概率不到唱的 1.5 倍：还算唱
+  assert.equal(byId(prompt.write(await stemRes(cls(0.14, 0.12, 0))), 'vocal.delivery'), undefined);
+  // 窗太少（不到 4 个）：不下结论
+  assert.equal(byId(prompt.write(await stemRes(S => { cls(0.3, 0.08, 0)(S); S.classes.vocal.forEach(c => { c.windows = 3; c.over = Math.min(c.over, 3); }); })), 'vocal.delivery'), undefined);
+  // 模型直接听到说唱、稳住音高的时间又少：说唱
+  w = prompt.write(await stemRes(S => { cls(0.2, 0.05, 0.25)(S); S.voice.range.noteSec = 0.2 * S.vocal.sung; }));
+  assert.equal(byId(w, 'vocal.delivery').tag, 'rapped vocals');
+});
+
+test('副歌人声更宽：每一遍副歌都比任何一段主歌宽、平均宽 2 dB 以上才写，写成量到的对比加“像是叠唱或加宽”；有一段主歌更宽就不写', async () => {
+  const roleW = (ch, vs) => (S, res) => {
+    let c = 0, v = 0;
+    S.voice.width = Object.assign({}, S.voice.width, { overall: -9.5, bySection: res.d.sections.map(s => (s.role === 'chorus' ? ch[c++] : s.role === 'verse' ? vs[v++] : null)) });
+  };
+  let w = prompt.write(await stemRes(roleW([-7.5, -7.8, -7.6], [-10.2, -10.4]))), f = byId(w, 'vocal.layers');
+  assert.match(f.claim, /^人声整体的声像宽度普通（侧声道比中间低 10 dB），但每一遍副歌都比任何一段主歌宽（侧声道比中间低 7\.6 dB，主歌低 10\.3 dB；3 段副歌、2 段主歌）：副歌像是叠了几遍，或者加了加宽的效果。$/);
+  assert.equal(f.tag, 'wider, layered chorus vocals');
+  assert.deepEqual([f.measures.chorusSideDb, f.measures.verseSideDb, f.measures.chorusWiderDb, f.measures.chorusSections, f.measures.verseSections], [-7.6, -10.3, 2.7, 3, 2]);
+  assert.ok(f.confidence <= 0.7, '量得到的是宽度差，“叠唱”是解读：置信度封顶');
+  assert.ok(f.evidence.length >= 3 && f.evidence.every(e => /侧声道比中间低 \d+\.\d dB/.test(e.zh)), JSON.stringify(f.evidence));
+  assert.ok(w.prompts.suno.full.includes('wider, layered chorus vocals'));
+  // 有一段主歌和副歌一样宽：不是“每一遍副歌都更宽”
+  f = byId(prompt.write(await stemRes(roleW([-7.5, -7.8, -7.6], [-10.2, -7.4]))), 'vocal.layers');
+  assert.ok(!/每一遍副歌/.test(f.claim) && f.tag !== 'wider, layered chorus vocals', f.claim);
+  // 只宽 1 dB：在噪声里，不写
+  f = byId(prompt.write(await stemRes(roleW([-9.2, -9.3, -9.1], [-10.2, -10.4]))), 'vocal.layers');
+  assert.ok(!/每一遍副歌/.test(f.claim), f.claim);
+  // 副歌的伴奏本身也宽出 3 dB 以上：可能是伴奏漏进人声轨，再降一档并写明
+  const bleed = prompt.write(await stemRes((S, res) => {
+    roleW([-7.5, -7.8, -7.6], [-10.2, -10.4])(S, res);
+    res.d.sections.forEach((s, i) => { if (S.levels[i]) S.levels[i].accompWidth = s.role === 'chorus' ? -8 : -14; });
+  }));
+  const fb = byId(bleed, 'vocal.layers');
+  assert.ok(fb.confidence < f.confidence || fb.confidence <= 0.5, `${fb.confidence}`);
+  assert.ok(fb.caveats.some(c => /伴奏/.test(c)), JSON.stringify(fb.caveats));
 });

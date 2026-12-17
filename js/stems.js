@@ -395,8 +395,12 @@
       }
       mp[i] = s / HOP; sp[i] = sd / HOP;
     }
-    // 有没有人声：唱的时间不到 4 秒、也不到全曲的 3%，当作没有（纯音乐，或者只有零星的采样人声）
-    var present = V.activity.sung >= 4 && V.activity.share >= 0.03;
+    // 有没有人声：唱的时间不到 4 秒、也不到全曲的 3%，当作没有（纯音乐，或者只有零星的采样人声）。
+    // 还要成句：1.5 秒以上的乐句加起来不到 4 秒的也当作没有。纯器乐曲分离之后，人声轨里剩下的是一堆不到一秒半的碎片
+    //（实测一首管弦乐：14 段、最长 1.4 秒、合计 8.5 秒）；真有人唱的四首歌里，1.5 秒以上的乐句占唱的时间的 88% 以上
+    var phraseSec = 0;
+    (V.activity.phrases || []).forEach(function (ph) { if (ph.t1 - ph.t0 >= 1.5) phraseSec += ph.t1 - ph.t0; });
+    var present = V.activity.sung >= 4 && V.activity.share >= 0.03 && phraseSec >= 4;
     var levels = levelsOf(vp, ap, HOP, sections, V._track.active, V.fps, sp);
     var accompWidth = (function () { var a = meanBetween(ap, HOP, 0, duration), b = meanBetween(sp, HOP, 0, duration); return a > 1e-9 && b > 0 ? r1(db(b) - db(a)) : null; })();
     report(0.78);
