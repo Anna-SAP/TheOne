@@ -390,7 +390,8 @@
         var x0 = x(b.t), x1 = x(Math.min(f.duration, b.t + b.len));
         var hit = s('rect', { x: x0, y: m.t, width: Math.max(2, x1 - x0), height: ph, fill: 'transparent', class: 'hit', tabindex: 0, role: 'button',
           'aria-label': '播放 ' + r.name + ' ' + fmtTime(b.t) + ' 起的 ' + Math.round(b.len) + ' 秒' + (b.title ? '（' + b.title + '）' : '') });
-        var go = function () { togglePlay(opts.track || trackById(r.id), b.t, b.len, hit); };
+        // opts.play：调用方自己的播放（Song2Prompt 打开历史记录时，音频可能要先选回来）
+        var go = function () { (opts.play || togglePlay)(opts.track || trackById(r.id), b.t, b.len, hit); };
         hit.addEventListener('click', go);
         hit.addEventListener('keydown', function (ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); go(); } });
         svg.appendChild(hit);

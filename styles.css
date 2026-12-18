@@ -303,6 +303,31 @@ a.wordmark { color: inherit; text-decoration: none; }
 .s2p-step.is-off .q-bar > i { background: var(--ink-3); }
 .s2p-skip[hidden] { display: none; }
 
+/* ---------- Song2Prompt：历史记录（上传区下面；条目多了在框里上下滚） ---------- */
+.s2p-history { margin-top: 12px; border-top: 3px solid var(--ink); padding-top: 14px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.s2p-history[hidden] { display: none; }
+.history-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; }
+.history-head h2 { font-family: var(--font-voice); font-weight: 700; font-size: 1.125rem; }
+.history-count { font-size: 0.8125rem; color: var(--ink-3); }
+.history-sub { font-size: 0.8125rem; color: var(--ink-3); line-height: 1.6; }
+.history-msg { font-size: 0.875rem; color: var(--ink-2); }
+.history-msg[hidden] { display: none; }
+.history-list { display: flex; flex-direction: column; max-height: 27rem; overflow-y: auto; border-top: 1px solid var(--rule); }
+.history-list:empty { display: none; }
+.history-item { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 2px; border-bottom: 1px solid var(--rule); }
+.history-item.is-current { box-shadow: inset 3px 0 0 var(--accent); }
+.history-open { display: flex; flex-direction: column; gap: 1px; min-width: 0; padding: 9px 8px 9px 12px; border: 0; background: none; text-align: left; cursor: pointer; border-radius: 4px; }
+.history-open:not(:disabled):hover { background: var(--track); }
+.history-open:disabled { cursor: not-allowed; opacity: 0.55; }
+.history-name { font-weight: 600; overflow-wrap: anywhere; }
+.history-item.is-current .history-name { color: var(--accent-ink); }
+.history-meta { font-size: 0.8125rem; color: var(--ink-3); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; line-height: 1.5; }
+.history-act { border: 0; background: none; color: var(--ink-3); cursor: pointer; padding: 6px 8px; border-radius: 4px; font-size: 0.8125rem; white-space: nowrap; }
+.history-act:hover { color: var(--ink); background: var(--track); }
+.history-tools .btn { padding: 7px 14px; font-size: 0.875rem; }
+.s2p-notice.is-record { border-left-color: var(--mark); }
+.s2p-record-audio { color: var(--ink-2); }
+
 /* ---------- Song2Prompt：分轨说明与逐项证据 ---------- */
 .s2p-notice { margin-bottom: 28px; padding: 14px 16px; border: 1px solid var(--rule); border-left: 4px solid var(--ink); border-radius: 6px; background: var(--surface); font-size: 0.9375rem; line-height: 1.7; }
 .s2p-notice.is-degraded, .s2p-notice.is-weak { border-left-color: var(--accent); }
