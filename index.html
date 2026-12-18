@@ -80,6 +80,23 @@
           <div id="s2p-demos" class="actions">
             <span class="actions-label">手边没有歌？听一首合成示例：</span>
           </div>
+
+          <section id="s2p-history" class="s2p-history" aria-labelledby="s2p-history-title" hidden>
+            <div class="history-head">
+              <h2 id="s2p-history-title">历史记录</h2>
+              <span id="s2p-history-count" class="history-count num"></span>
+            </div>
+            <p class="history-sub">听完的每一首都自动存在这台设备的这个浏览器里，不上传，也不存音频。点歌名回到当时的结果页，不用重新分析；人声和补充细节也是你上次选的。</p>
+            <p id="s2p-history-msg" class="history-msg" hidden></p>
+            <ol id="s2p-history-list" class="history-list" aria-labelledby="s2p-history-title"></ol>
+            <div class="actions history-tools">
+              <button id="s2p-history-export" class="btn btn-ghost" type="button" disabled>导出全部为 JSON</button>
+              <button id="s2p-history-import" class="btn btn-ghost" type="button">导入 JSON</button>
+              <button id="s2p-history-clear" class="btn btn-ghost" type="button" disabled>清空</button>
+              <input id="s2p-history-file" type="file" accept=".json,application/json" hidden>
+            </div>
+            <p id="s2p-history-note" class="queue-note" role="status" aria-live="polite"></p>
+          </section>
         </div>
 
         <aside class="criteria" aria-labelledby="s2p-criteria-title">
@@ -119,6 +136,7 @@
 <script src="js/evidence.js"></script>
 <script src="js/prompt.js"></script>
 <script src="js/app.js"></script>
+<script src="js/history.js"></script>
 <script src="js/s2p.js"></script>
 </body>
 </html>

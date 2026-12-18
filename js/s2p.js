@@ -263,6 +263,73 @@
     return vocal === 'male' || vocal === 'female' || vocal === 'duet' ? current || {} : null;
   }
 
+  var VOCAL_CHOICES = [['', '不写人声'], ['female', '女声'], ['male', '男声'], ['duet', '男女对唱'], ['instrumental', '纯音乐']];
+
+  /**
+   * 历史记录里存的人声选择 → 现在的状态。只认当前词表里有的主唱和补充细节（prompt.VOICE_DETAILS），
+   * 不认得的（旧版本的选项、手改过的文件）一律丢掉；和点选时一样，只有主唱是女声 / 男声 / 对唱才有补充细节
+   */
+  function restoreChoices(c, fields) {
+    c = c && typeof c === 'object' ? c : {};
+    var vocal = VOCAL_CHOICES.some(function (x) { return x[0] && x[0] === c.vocal; }) ? c.vocal : '';
+    var details = voiceDetailsFor(vocal, null);
+    var given = c.voiceDetails && typeof c.voiceDetails === 'object' ? c.voiceDetails : {};
+    if (details) (fields || []).forEach(function (f) {
+      var v = given[f.id];
+      if (typeof v === 'string' && (f.choices || []).some(function (x) { return x.id === v; })) details[f.id] = v;
+    });
+    return { vocal: vocal, voiceDetails: details };
+  }
+
+  /** 历史记录列表上那一行的摘要：和结果页顶上那一栏同样的速度、调、曲风写法 */
+  function summaryOf(res, w) {
+    var d = (res && res.d) || {}, k = d.key, f = (res && res.f) || {};
+    var tempoB = ((w && w.blocks) || []).filter(function (b) { return b && b.id === 'tempo'; })[0] || null;
+    return {
+      tempo: tempoHead(d.tempo, tempoB).value,
+      key: k && k.name ? (k.clarity >= 0.5 ? k.name : k.name + '?') : '',
+      genre: w && w.genre && w.genre.primary ? w.genre.primary.en : '',
+      duration: finite(f.duration) ? Math.round(f.duration * 10) / 10 : null,
+      stems: !!(res && res.separation && res.separation.ok)
+    };
+  }
+
+  /** 列表上的一行小字：什么时候听的 · 多长 · 速度 · 调 · 曲风 · 分没分轨 · 你选的人声 */
+  function historyMeta(e, stampOf) {
+    var s = (e && e.summary) || {}, c = (e && e.choices) || {}, parts = [];
+    if (stampOf && finite(e.savedAt)) parts.push(stampOf(e.savedAt));
+    if (finite(s.duration)) parts.push(clock(s.duration));
+    [s.tempo, s.key, s.genre].forEach(function (x) { if (x && x !== '—') parts.push(x); });
+    parts.push(e && e.source && e.source.kind === 'demo' ? '示例' : s.stems ? '分轨' : '整曲分析');
+    var vocal = VOCAL_CHOICES.filter(function (x) { return x[0] && x[0] === c.vocal; })[0];
+    if (vocal) {
+      var n = c.voiceDetails && typeof c.voiceDetails === 'object' ? Object.keys(c.voiceDetails).length : 0;
+      parts.push(vocal[1] + (n ? '，补充 ' + n + ' 项' : ''));
+    }
+    return parts.join(' · ');
+  }
+
+  /** 导出 JSON 里每首的提示词：按当时的人声选择写出来的那几张卡（和结果页上复制的是同一份字） */
+  function exportPrompts(w) {
+    var P = (w && w.prompts) || {}, pick = function (o, keys) {
+      if (!o) return null;
+      var out = {};
+      keys.forEach(function (k) { if (o[k] != null) out[k] = o[k]; });
+      return out;
+    };
+    return {
+      genre: w && w.genre && w.genre.primary ? w.genre.primary.en : '',
+      summary: (w && w.quick) || '',
+      producer: pick(P.producer, ['en', 'zh']),
+      suno: pick(P.suno, ['full', 'short', 'zh', 'shortZh', 'exclude']),
+      elevate: P.elevate && P.elevate.en ? pick(P.elevate, ['en', 'zh']) : null,
+      brief: P.brief && P.brief.en ? pick(P.brief, ['en', 'zh']) : null,
+      udio: pick(P.udio, ['en', 'zh']),
+      musicful: pick(P.musicful, ['en', 'zh']),
+      lyrics: pick(P.lyrics, ['rich', 'bare'])
+    };
+  }
+
   /**
    * 进度条旁边的一句。分界不在这里抄一份数，而是读 listen.js 导出的 STAGES（deepListen 自己的 P_ONE、P_C、P_GRID、P_MEL、P_TIM）：
    * 那边改了分界，这里跟着走。每一段到 STAGES 里同名的分界为止；空间那一步一直到 deepListen 报 1，报了 1 就是在写描述词
@@ -485,6 +552,7 @@
     noteName: noteName, arrCellText: arrCellText, arrangementModel: arrangementModel, arrangementCaption: arrangementCaption,
     melodyModel: melodyModel, melodyLabel: melodyLabel, markPhrases: markPhrases, splitStyle: splitStyle, elevateDiff: elevateDiff, stageText: stageText, GROUP_ZH: GROUP_ZH, LAYERS: LAYERS,
     chartDensity: chartDensity, cardPlan: cardPlan, voiceDetailsFor: voiceDetailsFor,
+    VOCAL_CHOICES: VOCAL_CHOICES, restoreChoices: restoreChoices, summaryOf: summaryOf, historyMeta: historyMeta, exportPrompts: exportPrompts,
     sepStageText: sepStageText, sepRatio: sepRatio, separationNotice: separationNotice, findingGroups: findingGroups, evidenceSpan: evidenceSpan, evidencePlay: evidencePlay
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = pure;
@@ -492,18 +560,23 @@
 
   var T = window.TheOne;
   var ui = T.ui, listen = T.listen, prompt = T.prompt, demo = T.demo;
+  var H = T.history || null;
   var h = ui.h, fmtTime = ui.fmtTime;
 
   var $ = function (id) { return document.getElementById(id); };
   var el = {
     one: $('view-one'), s2p: $('view-s2p'), note: $('mast-note'),
     upload: $('s2p-upload'), result: $('s2p-result'), drop: $('s2p-drop'), input: $('s2p-input'),
-    file: $('s2p-file'), status: $('s2p-note'), demos: $('s2p-demos'), criteria: $('s2p-criteria')
+    file: $('s2p-file'), status: $('s2p-note'), demos: $('s2p-demos'), criteria: $('s2p-criteria'),
+    hist: $('s2p-history'), histList: $('s2p-history-list'), histCount: $('s2p-history-count'), histMsg: $('s2p-history-msg'),
+    histNote: $('s2p-history-note'), histExport: $('s2p-history-export'), histImport: $('s2p-history-import'),
+    histFile: $('s2p-history-file'), histClear: $('s2p-history-clear')
   };
   var NOTES = { one: '爆款试听室 · 只选一首', s2p: '扒带室 · 一首歌，一串提示词' };
   var TITLES = { one: 'THE ONE 爆款试听室', s2p: 'Song2Prompt · THE ONE' };
 
-  var state = { busy: false, seq: 0, track: null, res: null, vocal: '', voiceDetails: null, hosts: null, briefOpen: false };
+  // track.record：这一首在历史记录里的 id（存进去以后才有）；track.saved：从历史记录打开时那一条的小记录
+  var state = { busy: false, seq: 0, track: null, res: null, vocal: '', voiceDetails: null, hosts: null, briefOpen: false, entries: null, histOk: !!H };
 
   // ---------- 两个模块之间切换（#song2prompt） ----------
 
@@ -551,6 +624,7 @@
     el.drop.classList.toggle('is-busy', on);
     el.input.disabled = on;
     Array.prototype.forEach.call(el.demos.querySelectorAll('button'), function (b) { b.disabled = on; });
+    historyControls();
   }
 
   function fileRow(name, stage, progress) {
@@ -701,7 +775,7 @@
       state.res = res;
       el.file.hidden = true;
       setStatus(extraNote + (res.separation.ok ? '听完了，人声和伴奏已分开分析。' : track.spec ? '听完了。' : '听完了。这一首没有分轨（' + res.separation.message + '），用的是整曲分析。') + '解读和提示词在下面。');
-      render();
+      remember(track, res, render());
     } catch (err) {
       if (token.job) token.job.cancel();
       if (err === CANCELLED || token.cancelled) {
@@ -770,8 +844,6 @@
   }
 
   // ---------- 结果页 ----------
-
-  var VOCAL_CHOICES = [['', '不写人声'], ['female', '女声'], ['male', '男声'], ['duet', '男女对唱'], ['instrumental', '纯音乐']];
 
   function voice(text) { return h('p', { class: 'voice', text: text }); }
 
@@ -951,7 +1023,7 @@
           var span = evidenceSpan(e, dur);
           var btn = h('button', { class: 'ev-play', type: 'button', 'aria-pressed': 'false', 'aria-label': '试听 ' + span + (e.zh ? '：' + e.zh : ''), text: span });
           var seg = evidencePlay(e);
-          btn.addEventListener('click', function () { ui.togglePlay(track, seg.start, seg.len, btn); });
+          btn.addEventListener('click', function () { listenTo(track, seg.start, seg.len, btn); });
           return h('li', {}, [btn, e.zh ? h('span', { text: e.zh }) : null]);
         });
         var meas = (r.measureList || []).map(function (m) { return h('li', {}, [h('span', { class: 'find-k', text: m.label }), ' ', h('b', { class: 'num', text: m.text })]); });
@@ -976,25 +1048,33 @@
   }
 
   /** 选项和输出共用 prompt 的词表。没有确认的项目留空。 */
+  /** 补充人声细节：从历史记录打开时，下拉框回到存着的选择；选过东西的话一打开就是展开的 */
   function voicePanel() {
-    var summary = h('summary', { text: '补充人声细节（可选）' });
+    var summary = h('summary');
+    var label = function () {
+      var count = Object.keys(state.voiceDetails || {}).length;
+      summary.textContent = '补充人声细节（' + (count ? '已选 ' + count + ' 项' : '可选') + '）';
+      return count;
+    };
     var fields = prompt.VOICE_DETAILS.map(function (field) {
       var select = h('select', { name: field.id }, [h('option', { value: '', text: '不指定' })].concat(
         field.choices.map(function (c) { return h('option', { value: c.id, text: c.zh }); })
       ));
+      if (state.voiceDetails && state.voiceDetails[field.id]) select.value = state.voiceDetails[field.id];
       select.addEventListener('change', function () {
         if (select.value) state.voiceDetails[field.id] = select.value;
         else delete state.voiceDetails[field.id];
-        var count = Object.keys(state.voiceDetails).length;
-        summary.textContent = '补充人声细节（' + (count ? '已选 ' + count + ' 项' : '可选') + '）';
-        renderPrompts();
+        label();
+        saveChoices(renderPrompts());
       });
       return h('label', {}, [h('span', { text: field.label }), select]);
     });
-    return h('details', { class: 'voice-details' }, [
+    var box = h('details', { class: 'voice-details' }, [
       summary, h('p', { text: '只选你能确认的细节。下方依据表会标明哪些词来自你的选择。' }),
       h('div', { class: 'voice-fields' }, fields)
     ]);
+    if (label()) box.open = true;
+    return box;
   }
 
   function vocalPicker(hint, auto) {
@@ -1017,7 +1097,7 @@
             panel.remove();
             panel = null;
           }
-          renderPrompts();
+          saveChoices(renderPrompts());
         }
       });
     });
@@ -1025,6 +1105,11 @@
     box.setAttribute('aria-describedby', 's2p-vocal-hint');
     box.appendChild(h('p', { id: 's2p-vocal-hint', class: 'vocal-hint',
       text: (auto ? '' : '按主唱选择。同一人叠唱或加和声时，仍选单人主唱。') + (hint || '') }));
+    // 从历史记录打开、当时选了主唱：补充细节的面板一开始就在
+    if (state.voiceDetails && prompt.VOICE_DETAILS && prompt.VOICE_DETAILS.length) {
+      panel = voicePanel();
+      box.appendChild(panel);
+    }
     return box;
   }
 
@@ -1238,9 +1323,8 @@
   }
 
   function render() {
-    var res = state.res, track = state.track, f = res.f, d = res.d;
+    var res = state.res, track = state.track, d = res.d;
     var w = writePrompts();
-    var roleName = sectionNamer(w.blocks, prompt.ROLE_ZH, prompt.ROLE_ZH_EDM);
     var root = el.result;
     root.textContent = '';
 
@@ -1252,7 +1336,7 @@
       ['曲风', w.genre.primary.en, '']
     ];
     var play = h('button', { class: 'play', type: 'button', 'aria-pressed': 'false', text: '从头听' });
-    play.addEventListener('click', function () { ui.togglePlay(track, 0, Infinity, play); });
+    play.addEventListener('click', function () { listenTo(track, 0, Infinity, play); });
     root.appendChild(h('div', { class: 'one' }, [h('div', { class: 'wrap' }, [
       h('span', { class: 'one-eyebrow', text: 'SONG2PROMPT' }),
       h('h2', { class: 'one-name', tabindex: '-1', text: track.name }),
@@ -1264,6 +1348,7 @@
 
     var body = h('div', { class: 'wrap' });
     root.appendChild(body);
+    if (track.saved) body.appendChild(recordBox(track));
     body.appendChild(noticeBox(w, res, track));
 
     // 2. 提示词
@@ -1294,20 +1379,8 @@
       tagHost
     ]));
 
-    // 5. 解读
-    var blocks = w.blocks, list = h('ol', { class: 'reasons' });
-    var chartHost = h('div');
-    blocks.forEach(function (b, i) {
-      var extra = [];
-      if (b.id === 'form') extra.push(h('figure', { class: 's2p-chart' }, [h('figcaption', { text: '能量曲线：短时响度相对全曲平均（dB）。色带是段落，点一下听这一段。' }), chartHost]));
-      if (b.id === 'tempo') { extra.push(tempoTable(b)); extra.push(driftTable(b)); }
-      if (b.id === 'drums' && b.grid) extra.push(drumGrid(b.grid, b.summary));
-      if (b.id === 'arrangement' && b.grid) extra.push(arrangementChart(b.grid));
-      if (b.id === 'melody' && b.range) extra.push(melodyChart(b.range));
-      if (b.id === 'harmony' && b.progressions && b.progressions.length) extra.push(h('div', { class: 'chord-strips' }, b.progressions.map(function (pr) { return chordStrip(pr, roleName); })));
-      if (b.id === 'sound' && b.octave) extra.push(h('figure', { class: 's2p-octave' }, [h('figcaption', { text: '倍频程能量，相对最强的一带（dB）' }), octaveChart(b.octave)]));
-      list.appendChild(analysisBlock(b, i, extra));
-    });
+    // 5. 解读（块和图在 renderBlocks 里画：换人声时和卡片一起重画）
+    var list = h('ol', { class: 'reasons' });
     body.appendChild(h('section', { class: 'block' }, [
       h('div', { class: 'block-head' }, [h('h2', { text: '我听到了什么' }), h('p', { text: '下面每一句都落在这首歌自己的数字和时间点上。' })]),
       list
@@ -1321,22 +1394,46 @@
     ]));
 
     root.hidden = false;
-    state.hosts = { prompt: promptHost, tag: tagHost, tagNote: tagNote, find: findHost };
+    state.hosts = { prompt: promptHost, tag: tagHost, tagNote: tagNote, find: findHost, blocks: list };
     renderPrompts(w);
 
-    var sections = d.sections.map(function (sc) {
-      var name = roleName(sc.role);
-      return { t: sc.start, len: Math.max(0.5, sc.end - sc.start), label: name, title: name, cls: sc.role === 'chorus' || sc.role === 'loop' ? 'is-main' : 'is-alt' };
-    });
-    ui.energyChart(chartHost, { id: track.id, name: track.name, f: f }, { height: window.innerWidth < 600 ? 200 : 240, accent: true, bands: sections, track: track });
     // 发起分析的按钮在听的时候被禁用，焦点掉到了 body：挪到结果的标题上，读屏从这儿接着念
     var lost = document.activeElement;
     var moveFocus = !lost || lost === document.body || el.upload.contains(lost);
     root.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' });
     if (moveFocus) root.querySelector('.one-name').focus({ preventScroll: true });
+    return w;
   }
 
-  /** 只重写卡片和依据表，保留人声控件的焦点与折叠状态 */
+  /**
+   * “我听到了什么”：一块一块的解读和图。人声选择会改其中几块（分轨与把握的结论条数、人声、听不出的东西），
+   * 所以换人声时和卡片、结论表一起重画，页面上不会一处是旧选择、一处是新选择
+   */
+  function renderBlocks(list, w) {
+    var res = state.res, track = state.track, f = res.f, d = res.d;
+    var roleName = sectionNamer(w.blocks, prompt.ROLE_ZH, prompt.ROLE_ZH_EDM);
+    var chartHost = h('div');
+    list.textContent = '';
+    w.blocks.forEach(function (b, i) {
+      var extra = [];
+      if (b.id === 'form') extra.push(h('figure', { class: 's2p-chart' }, [h('figcaption', { text: '能量曲线：短时响度相对全曲平均（dB）。色带是段落，点一下听这一段。' }), chartHost]));
+      if (b.id === 'tempo') { extra.push(tempoTable(b)); extra.push(driftTable(b)); }
+      if (b.id === 'drums' && b.grid) extra.push(drumGrid(b.grid, b.summary));
+      if (b.id === 'arrangement' && b.grid) extra.push(arrangementChart(b.grid));
+      if (b.id === 'melody' && b.range) extra.push(melodyChart(b.range));
+      if (b.id === 'harmony' && b.progressions && b.progressions.length) extra.push(h('div', { class: 'chord-strips' }, b.progressions.map(function (pr) { return chordStrip(pr, roleName); })));
+      if (b.id === 'sound' && b.octave) extra.push(h('figure', { class: 's2p-octave' }, [h('figcaption', { text: '倍频程能量，相对最强的一带（dB）' }), octaveChart(b.octave)]));
+      list.appendChild(analysisBlock(b, i, extra));
+    });
+    var sections = d.sections.map(function (sc) {
+      var name = roleName(sc.role);
+      return { t: sc.start, len: Math.max(0.5, sc.end - sc.start), label: name, title: name, cls: sc.role === 'chorus' || sc.role === 'loop' ? 'is-main' : 'is-alt' };
+    });
+    // 能量图要量宽度：列表已经在页面上、结果页已经显示出来以后才画
+    ui.energyChart(chartHost, { id: track.id, name: track.name, f: f }, { height: window.innerWidth < 600 ? 200 : 240, accent: true, bands: sections, track: track, play: listenTo });
+  }
+
+  /** 重写卡片、结论表、依据表和解读块，保留人声控件的焦点与折叠状态 */
   function renderPrompts(w) {
     if (!state.res || !state.hosts) return;
     if (!w) { w = writePrompts(); announce('提示词和依据表已更新'); }
@@ -1351,9 +1448,11 @@
     }
     tagHost.textContent = '';
     tagHost.appendChild(tagTable(w));
+    if (state.hosts.blocks) renderBlocks(state.hosts.blocks, w);
     tagNote.textContent = '下表列出 Suno Style 的描述词和依据。' +
       (w.tags.some(function (t) { return t.user; }) ? '斜体行来自你的手动选择。' : '') +
       (w.tags.some(function (t) { return t.group === 'elevate'; }) ? '类别写着「升华版」的几行只在升华版里：不是原曲的样子，是照着原曲量到的数往前推一步的建议。' : '');
+    return w;
   }
 
   function reset() {
@@ -1363,8 +1462,303 @@
     el.result.textContent = '';
     el.file.hidden = true;
     setStatus('');
+    renderHistory();
     el.upload.scrollIntoView({ block: 'start' });
     el.input.focus({ preventScroll: true });  // “换一首再来”随结果一起没了，焦点交给选文件
+  }
+
+  // ---------- 历史记录（存取在 history.js，这里是列表、打开、导出导入和试听） ----------
+
+  function choicesNow() {
+    return { vocal: state.vocal || '', voiceDetails: state.voiceDetails ? Object.assign({}, state.voiceDetails) : null };
+  }
+  function sourceOf(track) {
+    if (track.spec) return { kind: 'demo', name: track.spec.name };
+    var f = track.file || {};
+    return H.cleanSource({ kind: 'file', name: f.name || track.name, size: f.size, type: f.type, lastModified: f.lastModified });
+  }
+  function errText(err) {
+    if (err && err.name === 'QuotaExceededError') return '浏览器给这个网站的存储空间不够了，删掉几条旧记录再试';
+    return (err && err.message) || String(err || '原因不明');
+  }
+  function histNote(text, isError) {
+    if (!el.histNote) return;
+    el.histNote.textContent = text || '';
+    el.histNote.classList.toggle('is-error', !!isError);
+  }
+
+  /** 听完一首就存一条。满了先移出最早的一首，并在历史记录下面说清楚移出了哪一首 */
+  function remember(track, res, w) {
+    if (!H || !state.histOk || !w) return;
+    var now = Date.now();
+    var entry = { id: H.newId(now), savedAt: now, updatedAt: now, name: track.name, source: sourceOf(track), summary: summaryOf(res, w), choices: choicesNow() };
+    try { entry.bytes = H.toJSON(res).length; } catch (e) { /* 只是估个大小，估不了就不写 */ }
+    track.record = entry.id;
+    H.add(entry, res).then(function (out) {
+      var gone = out.evicted || [];
+      histNote('已存进历史记录：' + entry.name + '。' + (!gone.length ? '' : '历史记录最多 ' + H.LIMIT + ' 首，移出了最早的' +
+        gone.map(function (g) { return '「' + g.name + '」（' + H.stamp(g.savedAt) + '）'; }).join('、') + '。'));
+      H.persist();
+      refreshHistory();
+    }, function (err) {
+      if (track.record === entry.id) track.record = null;
+      histNote('「' + entry.name + '」没能存进历史记录：' + errText(err) + '。', true);
+      refreshHistory();
+    });
+  }
+
+  /** 改了人声或补充细节：写回这一首的记录，下次打开还是这样 */
+  function saveChoices(w) {
+    var track = state.track, id = track && track.record;
+    if (!H || !id) return;
+    var patch = { choices: choicesNow() };
+    if (w) patch.summary = summaryOf(state.res, w);
+    H.update(id, patch).then(function () { refreshHistory(); }, function (err) {
+      histNote('人声选择没能存进历史记录：' + errText(err) + '。', true);
+    });
+  }
+
+  function openRecord(id) {
+    if (state.busy || !H) return;
+    histNote('正在打开…');
+    H.load(id).then(function (got) {
+      if (state.busy) { histNote(''); return; }  // 等读的时候又开始听一首新的了
+      if (!got.entry || !got.res) { histNote('这一条已经不在了（可能在别的标签页里删掉了）。', true); refreshHistory(); return; }
+      showRecord(got.entry, got.res);
+    }, function (err) { histNote('没能打开这一条：' + errText(err) + '。', true); });
+  }
+
+  /** 把存着的 res 和人声选择放回 state，走和听完时同一个 render：页面就是当时那一页 */
+  function showRecord(e, res) {
+    var prev = { track: state.track, res: state.res, vocal: state.vocal, voiceDetails: state.voiceDetails, briefOpen: state.briefOpen };
+    var c = restoreChoices(e.choices, prompt.VOICE_DETAILS);
+    var spec = e.source && e.source.kind === 'demo' ? demo.DEMOS.filter(function (d) { return d.name === e.source.name; })[0] : null;
+    ui.stopPlayback();
+    state.track = { id: 'h' + (++state.seq), name: e.name, record: e.id, saved: e, spec: spec || undefined, file: null };
+    state.res = res; state.vocal = c.vocal; state.voiceDetails = c.voiceDetails; state.briefOpen = false;
+    el.file.hidden = true;
+    try {
+      render();
+    } catch (err) {
+      // 打不开（多半是旧版本存的数据，现在的代码读不了）：退回原来那一页
+      state.track = prev.track; state.res = prev.res; state.vocal = prev.vocal; state.voiceDetails = prev.voiceDetails; state.briefOpen = prev.briefOpen;
+      state.hosts = null;
+      el.result.textContent = '';
+      el.result.hidden = true;
+      if (prev.res) { try { render(); } catch (e2) { state.track = null; state.res = null; } }
+      histNote('「' + e.name + '」打不开：' + errText(err) + '。可能是旧版本存的数据；可以先导出 JSON 留着。', true);
+      renderHistory();
+      return;
+    }
+    setStatus('打开了历史记录里的「' + e.name + '」：' + H.stamp(e.savedAt) + ' 听的结果，没有重新分析。');
+    histNote('');
+    renderHistory();
+  }
+
+  function sizeText(bytes) { return bytes < 1e6 ? Math.max(1, Math.round(bytes / 1e3)) + ' KB' : (bytes / 1e6).toFixed(1) + ' MB'; }
+
+  function refreshHistory(focusAt) {
+    if (!H || !state.histOk) { renderHistory(); return; }
+    H.list().then(function (entries) {
+      state.entries = entries;
+      renderHistory(focusAt);
+    }, function (err) {
+      state.histOk = false;
+      state.histError = errText(err);
+      renderHistory();
+    });
+  }
+
+  function renderHistory(focusAt) {
+    if (!el.hist) return;
+    el.hist.hidden = false;
+    var list = state.entries || [], cur = state.track && state.track.record;
+    el.histList.textContent = '';
+    if (!H || !state.histOk) {
+      el.histCount.textContent = '';
+      el.histMsg.hidden = false;
+      el.histMsg.textContent = '这个浏览器现在不能在本机存历史记录（' + (state.histError || '没有 IndexedDB') + '）。' +
+        '常见于无痕 / 隐私模式、关掉了网站数据，或者直接从本地磁盘打开页面。分析照常能用，只是不会留下记录。';
+      historyControls();
+      return;
+    }
+    var bytes = list.reduce(function (n, e) { return n + (finite(e.bytes) ? e.bytes : 0); }, 0);
+    el.histCount.textContent = list.length + ' / ' + H.LIMIT + ' 首' + (bytes ? ' · 约 ' + sizeText(bytes) : '');
+    var msg = !state.entries ? '' : !list.length ? '还没有记录。听完一首会自动存在这里，下次打开页面还在。'
+      : list.length >= H.LIMIT - 9 ? '快满了：存满 ' + H.LIMIT + ' 首以后，每存一首新的就移出最早的一首。想全部留着，先导出 JSON。' : '';
+    el.histMsg.hidden = !msg;
+    el.histMsg.textContent = msg;
+    list.forEach(function (e) {
+      var here = e.id === cur;
+      el.histList.appendChild(h('li', { class: 'history-item' + (here ? ' is-current' : '') }, [
+        h('button', { class: 'history-open', type: 'button', 'aria-current': here ? 'true' : null, onclick: function () { openRecord(e.id); } }, [
+          h('span', { class: 'history-name', text: e.name }),
+          h('span', { class: 'history-meta', text: historyMeta(e, H.stamp) })
+        ]),
+        h('button', { class: 'history-act', type: 'button', text: '导出', 'aria-label': '导出 JSON：' + e.name, onclick: function () { exportRecords(e.id); } }),
+        h('button', { class: 'history-act', type: 'button', text: '删除', 'aria-label': '删除：' + e.name, onclick: function () { removeRecord(e, list.indexOf(e)); } })
+      ]));
+    });
+    historyControls();
+    // 删掉一条以后，焦点落到原来那个位置上的下一条（删光了就交给“导入”）
+    if (focusAt != null) {
+      var opens = el.histList.querySelectorAll('.history-open');
+      (opens[Math.min(focusAt, opens.length - 1)] || el.histImport).focus();
+    }
+  }
+
+  function historyControls() {
+    if (!el.hist) return;
+    var ok = !!H && state.histOk, n = (state.entries || []).length;
+    el.histExport.disabled = !ok || !n || !!state.exporting;
+    el.histImport.disabled = !ok || state.busy;
+    el.histClear.disabled = !ok || !n || state.busy;
+    Array.prototype.forEach.call(el.histList.querySelectorAll('.history-open'), function (b) { b.disabled = state.busy; });
+  }
+
+  function removeRecord(e, at) {
+    if (!window.confirm('从历史记录里删掉「' + e.name + '」（' + H.stamp(e.savedAt) + ' 听的）？删掉以后找不回来。')) return;
+    H.remove(e.id).then(function () {
+      if (state.track && state.track.record === e.id) state.track.record = null;
+      histNote('删掉了「' + e.name + '」。');
+      refreshHistory(at);
+    }, function (err) { histNote('没能删掉：' + errText(err) + '。', true); });
+  }
+
+  /** 导出 JSON：一首（id）或全部（不给 id）。每首带上按存着的人声选择写出来的提示词，和完整的分析结果 */
+  function exportRecords(id) {
+    if (state.exporting || !H) return;
+    state.exporting = true;
+    historyControls();
+    histNote(id ? '正在导出…' : '正在导出全部 ' + (state.entries || []).length + ' 条…');
+    (id ? H.load(id).then(function (got) { return [got]; }) : H.all()).then(function (items) {
+      items = items.filter(function (it) { return it && it.entry && it.res; });
+      if (!items.length) throw new Error('没有能导出的记录');
+      var out = items.map(function (it) {
+        var c = restoreChoices(it.entry.choices, prompt.VOICE_DETAILS), o = { entry: it.entry, res: it.res };
+        try { o.prompts = exportPrompts(prompt.write(it.res, { vocal: c.vocal || undefined, voiceDetails: c.voiceDetails || undefined })); }
+        catch (err) { o.promptsError = errText(err); }
+        return o;
+      });
+      var now = Date.now(), text = H.toJSON(H.exportDoc(out, now));
+      download(text, H.exportName(now, id ? items[0].entry.name : null));
+      histNote('导出了 ' + items.length + ' 条（' + sizeText(text.length) + '）。');
+    }).catch(function (err) {
+      histNote('没能导出：' + errText(err) + '。', true);
+    }).then(function () {
+      state.exporting = false;
+      historyControls();
+    });
+  }
+
+  function download(text, name) {
+    var url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+    var a = h('a', { href: url, download: name, hidden: '' });
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
+  }
+
+  /** 导入导出过的 JSON：同一条（同一个 id）不重复放；放满 99 首为止，不挤掉已有的记录 */
+  function importFile(file) {
+    if (file.size > 400 * 1024 * 1024) { histNote(file.name + ' 太大了，不像导出的历史记录。', true); return; }
+    histNote('正在读 ' + file.name + '…');
+    file.text().then(function (text) {
+      var got = H.readExport(text);
+      if (got.error) throw new Error(got.error);
+      if (!got.records.length) throw new Error('里面没有能还原的记录' + (got.bad ? '（' + got.bad + ' 条缺少分析结果）' : ''));
+      return H.addMany(got.records).then(function (r) {
+        var parts = ['导入了 ' + r.added + ' 条'];
+        if (r.dup) parts.push(r.dup + ' 条已经在历史记录里，跳过了');
+        if (r.over) parts.push('历史记录最多 ' + H.LIMIT + ' 首，另有 ' + r.over + ' 条放不下，没有导入');
+        if (got.bad) parts.push(got.bad + ' 条缺少分析结果，跳过了');
+        histNote(parts.join('；') + '。');
+        refreshHistory();
+      });
+    }).catch(function (err) { histNote('没能导入：' + errText(err) + '。', true); });
+  }
+
+  if (el.hist) {
+    el.histExport.addEventListener('click', function () { exportRecords(null); });
+    el.histImport.addEventListener('click', function () { el.histFile.click(); });
+    el.histFile.addEventListener('change', function () {
+      var f = el.histFile.files && el.histFile.files[0];
+      el.histFile.value = '';
+      if (f) importFile(f);
+    });
+    el.histClear.addEventListener('click', function () {
+      var n = (state.entries || []).length;
+      if (!n || !window.confirm('清空全部 ' + n + ' 条历史记录？清空以后找不回来；想留一份，先点「导出全部为 JSON」。')) return;
+      H.clear().then(function () {
+        if (state.track) state.track.record = null;
+        histNote('历史记录清空了。');
+        refreshHistory(0);
+      }, function (err) { histNote('没能清空：' + errText(err) + '。', true); });
+    });
+  }
+
+  // ---------- 试听：从历史记录打开的一页没有存音频 ----------
+
+  /**
+   * 所有试听按钮都走这里。示例曲目现场重新合成；从历史记录打开、还没选回音频的，先请你选回原文件，选好就接着放这一段
+   */
+  function listenTo(track, start, len, btn) {
+    if (track && !track.file && !track.pcm && track.spec) track.pcm = demo.renderSong(track.spec);
+    if (track && track.saved && !track.file && !track.pcm && track.audio) {
+      state.pendingPlay = function () { ui.togglePlay(track, start, len, btn); };
+      announce('这条历史记录没有存音频：选回原来的文件就能试听');
+      track.audio.input.click();
+      return;
+    }
+    ui.togglePlay(track, start, len, btn);
+  }
+
+  /** 从历史记录打开时，结果页最上面那条：什么时候听的、没有重新分析、音频怎么接回来 */
+  function recordBox(track) {
+    var e = track.saved, line = h('p', { class: 's2p-record-audio' });
+    var kids = [h('p', { class: 's2p-notice-title', text: '历史记录：' + H.stamp(e.savedAt) + ' 听的结果，从本机直接读回来，没有重新分析' }), line];
+    if (track.spec || (e.source && e.source.kind === 'demo')) {
+      line.textContent = track.spec ? '示例曲目的音频没有存，试听时现场重新合成。' : '这首示例在这一版里找不到了，没法试听。';
+    } else {
+      var input = h('input', { type: 'file', accept: el.input.getAttribute('accept') || 'audio/*', hidden: '' });
+      var btn = h('button', { class: 'btn btn-ghost', type: 'button', text: '选回原来的音频' });
+      btn.addEventListener('click', function () { state.pendingPlay = null; input.click(); });
+      input.addEventListener('change', function () {
+        var f = input.files && input.files[0];
+        input.value = '';
+        if (f) attachAudio(track, f);
+      });
+      track.audio = { line: line, btn: btn, input: input };
+      audioLine(track);
+      kids.push(btn, input);
+    }
+    return h('div', { class: 's2p-notice is-record', role: 'note' }, kids);
+  }
+
+  function audioLine(track) {
+    var src = track.saved.source || {}, a = track.audio, f = track.file;
+    var was = src.name ? '「' + src.name + '」' + (finite(src.size) ? '（' + sizeText(src.size) + '）' : '') : '';
+    if (!f) {
+      a.line.textContent = '音频没有存进历史记录。想试听，选回原来的文件' + was + '：只用来播放，不会重新分析。直接点试听按钮也会请你选。';
+      a.btn.textContent = '选回原来的音频';
+      return;
+    }
+    var same = (!src.name || f.name === src.name) && (!finite(src.size) || f.size === src.size);
+    a.line.textContent = '已接上「' + f.name + '」，可以试听了。' + (same ? '' : '注意：它和当时分析的文件' + was + '不一样，试听的时间点可能对不上。');
+    a.btn.textContent = '换一个文件';
+  }
+
+  function attachAudio(track, file) {
+    if (!looksAudio(file)) { track.audio.line.textContent = file.name + ' 不是音频文件。'; return; }
+    ui.stopPlayback();
+    track.file = file;
+    track.id = 'h' + (++state.seq);  // 播放器按 id 缓存解码好的音频：换了文件就换一个 id
+    audioLine(track);
+    announce(track.audio.line.textContent);
+    var then = state.pendingPlay;
+    state.pendingPlay = null;
+    if (then) then();
   }
 
   // 给自动化验证用的只读出口：当前这首歌的分离结果摘要和写出来的全部内容
@@ -1373,5 +1767,6 @@
     busy: function () { return state.busy; }
   };
 
+  refreshHistory();
   show(currentView());
 })();
