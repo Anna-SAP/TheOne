@@ -19,6 +19,7 @@
 
   var producer = (root.TheOne && root.TheOne.producer) || (typeof require === 'function' && require('./producer.js'));
   var evidence = (root.TheOne && root.TheOne.evidence) || (typeof require === 'function' && require('./evidence.js'));
+  var vocalprofile = (root.TheOne && root.TheOne.vocalprofile) || (typeof require === 'function' && require('./vocalprofile.js'));
 
   // ---------- 小工具 ----------
 
@@ -1784,9 +1785,26 @@
     list.forEach(function (x) { total[x.tag] = (total[x.tag] || 0) + 1; });
     list.forEach(function (x) { seen[x.tag] = (seen[x.tag] || 0) + 1; x.n = total[x.tag] > 1 ? seen[x.tag] : 0; x.label = x.tag + (x.n ? ' ' + x.n : ''); });
     var bare = list.map(function (x) { return '[' + x.tag + ']'; });
-    var rich = list.map(function (x) { return '[' + x.label + (x.desc ? ': ' + x.desc : '') + ']'; });
-    bare.push('[End]'); rich.push('[End]');
-    return { list: list, bare: bare.join('\n'), rich: rich.join('\n'), loop: loop, free: free };
+    bare.push('[End]');
+    return { list: list, bare: bare.join('\n'), rich: richLyrics(list), loop: loop, free: free };
+  }
+  /** 带段落说明的歌词框：[Verse 1: 人声提示, 这一段量到的说明] */
+  function richLyrics(list) {
+    return list.map(function (x) {
+      var d = [x.vocal, x.desc].filter(Boolean).join(', ');
+      return '[' + x.label + (d ? ': ' + d : '') + ']';
+    }).concat(['[End]']).join('\n');
+  }
+  /** 人声画像里分得出段落的选择（段落差异、和声出现的段落）写进歌词框对应段落的标签；纯器乐的结构（一个循环 / 自由段落）不写 */
+  function applyVocalHints(struct, H) {
+    if (!struct || struct.loop || struct.free) return;
+    var part = { verse: 'verse', pre: 'pre', build: 'pre', chorus: 'chorus', bridge: 'bridge', outro: 'outro' }, any = false;
+    struct.list.forEach(function (x) {
+      var h = H[part[x.role]];
+      if (!h) return;
+      x.vocal = h.en; x.vocalZh = h.zh; any = true;
+    });
+    if (any) struct.rich = richLyrics(struct.list);
   }
 
   // ---------- 拼提示词 ----------
@@ -2230,6 +2248,54 @@
       return (sa < 0 ? 99 : sa) - (sb < 0 ? 99 : sb) || a.i - b.i;
     }).map(function (o) { return o.x; });
   }
+  // ---------- 人声画像的条目在 Style 里怎么排、怎么取舍 ----------
+
+  /** 人声那一格里的先后：男声 / 女声 → 画像的核心特质（语言、声部、唱法、质地、气声、发声、情绪）→ 画像的其余各项 → 别的人声结论 */
+  function vocalOrder(items) {
+    var rank = function (x) { return x.profile ? (x.profile.core ? 1 + x.profile.rank / 100 : 2) : x.user || x.fid === 'vocal.type' || x.fid === 'vocal.none' ? 0 : 3; };
+    var at = [], vs = [];
+    items.forEach(function (x, i) { if (x.slot === 'vocal') { at.push(i); vs.push({ x: x, i: i }); } });
+    vs.sort(function (a, b) { return rank(a.x) - rank(b.x) || a.i - b.i; });
+    var out = items.slice();
+    at.forEach(function (pos, k) { out[pos] = vs[k].x; });
+    return out;
+  }
+  /** 画像的条目按这个平台的字符预算取舍（核心特质先留，其余按优先级；见 vocalprofile.js 的 BUDGET）。别的条目不动 */
+  function profileBudget(items, limit) {
+    var ps = items.filter(function (x) { return x.profile; });
+    if (!ps.length) return items;
+    var keep = vocalprofile.pick(ps.map(function (x) { return { en: x.en, pri: x.pri, core: x.profile.core, user: x.profile.user, ref: x }; }), limit).map(function (o) { return o.ref; });
+    return items.filter(function (x) { return !x.profile || keep.indexOf(x) >= 0; });
+  }
+  /**
+   * 核心特质要落在 Style 的前 limit 个字符里（Suno 读得最重的是开头）。
+   * 前面的词太长、把它们挤到后面时：把排在它们前面的词（主曲风、BPM、调不动）按优先级从低到高挪到人声那一格后面，直到装得下；
+   * 都挪完还装不下，就从排在最后的那条核心特质起不再强求。本来就装得下的，顺序一个字不动
+   */
+  function hoistCore(items, limit) {
+    var core = function (x) { return x.slot === 'vocal' && x.profile && x.profile.core; };
+    if (!items.some(core)) return items;
+    var out = items.slice(), moved = [], late = [];
+    for (var guard = 0; guard < 120; guard++) {
+      var last = -1;
+      out.forEach(function (x, i) { if (core(x) && late.indexOf(x) < 0) last = i; });
+      if (last < 0 || out.slice(0, last + 1).map(function (x) { return x.en; }).join(', ').length <= limit) break;
+      var worst = -1;
+      for (var i = 1; i < last; i++) {
+        var x = out[i];
+        if (x.slot === 'vocal' || x.isTempo || x.isKey) continue;
+        if (worst < 0 || (x.pri || 0) <= (out[worst].pri || 0)) worst = i;
+      }
+      if (worst >= 0) moved.push(out.splice(worst, 1)[0]);
+      else late.push(out[last]);
+    }
+    if (!moved.length) return out;
+    moved.sort(function (a, b) { return items.indexOf(a) - items.indexOf(b); });
+    var end = -1;
+    out.forEach(function (x, i) { if (x.slot === 'vocal') end = i; });
+    return out.slice(0, end + 1).concat(moved, out.slice(end + 1));
+  }
+
   /** 超过上限就拿掉优先级最低的一整条（同分拿后面的），从不在词中间截断 */
   function fit(items, limit) {
     var keep = items.slice();
@@ -2407,26 +2473,28 @@
     // 就不能再按“整曲上没听出”把这些词当成矛盾拿掉
     items.forEach(function (it) {
       if (!it.fid) return;
-      if (/^vocal\./.test(it.fid)) ctx.melody = true;
+      if (/^(vocal|profile)\./.test(it.fid)) ctx.melody = true;
       if (it.fid === 'inst.piano' && ctx.layers.indexOf('piano') < 0) ctx.layers.push('piano');
       if (it.fid === 'inst.synthesizer' && /\bpad\b/.test(it.en) && ctx.layers.indexOf('pad') < 0) ctx.layers.push('pad');
       if (it.fid === 'inst.guitar' && /distorted/.test(it.en) && ctx.layers.indexOf('distorted_guitar') < 0) ctx.layers.push('distorted_guitar');
     });
     var vocal = opts.vocal && VOCALS[opts.vocal] ? VOCALS[opts.vocal] : null;
-    var style = fit(resolve(orderItems(items), ctx), 1000);
-    var short = fit(style.filter(function (x) { return x.short; }), 200);
+    // 人声画像的条目：先排好先后，再按各平台的预算取舍；核心特质要落在完整版的前 200 个字符里
+    var B = vocalprofile.BUDGET;
+    var style = hoistCore(fit(profileBudget(vocalOrder(resolve(orderItems(items), ctx)), B.sunoFull), 1000), 200);
+    var short = fit(profileBudget(style.filter(function (x) { return x.short; }), B.sunoShort), 200);
     var en = function (x) { return x.en; }, zhOf = function (x) { return x.zh; };
     var tTag = items.filter(function (x) { return x.isTempo; })[0] || null, kTag = items.filter(function (x) { return x.isKey; })[0] || null;
 
     // 升华版：改动的几条优先级最高，和它们打架的原词让位
     var changes = elevateChanges(F, G, struct), elevate = null;
     if (changes.length) {
-      var up = fit(resolve(orderItems(style.concat(changes)), ctx), 1000);
+      var up = hoistCore(fit(resolve(orderItems(style.concat(changes)), ctx), 1000), 200);
       changes = changes.filter(function (c) { return up.indexOf(c) >= 0; });
       if (changes.length) elevate = { en: up.map(en).join(', '), zh: up.map(zhOf).join('，'), changes: changes.map(function (c) { return { en: c.en, zh: c.zh, why: c.why }; }), items: up };
     }
 
-    var udio = udioText(F, G, struct, style, vocal, opts);
+    var udio = udioText(F, G, struct, profileBudget(style, B.udio), vocal, opts);
     var dur = time(F.f.duration);
     var by = function (slot) { return style.filter(function (x) { return x.slot === slot; }); };
     var moods = by('mood'), m1 = moods[0] || null;
@@ -2436,8 +2504,9 @@
     var ln = F.mel && F.line && F.line.kind === 'inst' ? leadNoun(F) : null;
     var lead = ln && ln.layer && style.some(function (x) { return x.lead; }) ? [{ en: ln.en, zh: ln.zh }] : [];
     var inst = lead.concat(by('instrument').filter(function (x) { return !x.lead; })).slice(0, 3).concat(style.filter(function (x) { return x.slot === 'drums' && x.short; }).slice(0, 2), by('mix').slice(0, 2));
-    // 人声：你选的那一个，后面跟人声轨上量到的头两条（没选人声时只有量到的）
-    var vrs = opts.vocal === 'instrumental' ? [] : by('vocal').filter(function (x) { return !x.user && x.short; }).slice(0, 2);
+    // 人声：你选的那一个，后面跟人声画像（按 Musicful 的预算取，核心特质在前）和人声轨上量到的头两条
+    var vsl = opts.vocal === 'instrumental' ? [] : profileBudget(by('vocal'), B.musicful);
+    var measured = 0, vrs = vsl.filter(function (x) { return x.profile || (!x.user && x.short && measured++ < 2); });
     var mf = [cap((m1 ? m1.en + ' ' : '') + primary.en)].concat(tTag ? [tTag.en] : [], inst.map(en), vocal ? [vocal.en] : [], vrs.map(en), [dur]);
     var mfZh = [(m1 ? m1.zh.replace(/的$/, '') + '的' : '') + primary.zh.replace(/（.*$/, '')].concat(tTag ? [tTag.zh] : [], inst.map(zhOf), vocal ? [vocal.zh] : [], vrs.map(zhOf), ['时长 ' + dur]);
 
@@ -2457,7 +2526,7 @@
     var keep = style.slice(), out = udioWrite(F, G, struct, keep, vocal, opts);
     for (var guard = 0; out.en.length > 1100 && guard < 60; guard++) {
       var worst = -1;
-      keep.forEach(function (x, i) { if (x.slot === 'genre' || x.isTempo || x.isKey || x.user) return; if (worst < 0 || (x.pri || 0) <= (keep[worst].pri || 0)) worst = i; });
+      keep.forEach(function (x, i) { if (x.slot === 'genre' || x.isTempo || x.isKey || (x.user && !x.profile)) return; if (worst < 0 || (x.pri || 0) <= (keep[worst].pri || 0)) worst = i; });
       if (worst < 0) break;
       keep.splice(worst, 1);
       out = udioWrite(F, G, struct, keep, vocal, opts);
@@ -2489,7 +2558,7 @@
     list(by('tempo').concat(by('drums')).filter(function (x) { return !x.isTempo && x !== meter && !said.test(x.en); }), 'Rhythm details: ', '律动细节：');
     list(by('harmony').filter(function (x) { return !x.isKey; }), 'Harmony: ', '和声：');
     // 人声：用户选的那一个，后面跟量到的音域和唱法（Style 里人声那一格的其余几条）
-    var sung = by('vocal').filter(function (x) { return !x.user || x.voiceField; });
+    var sung = by('vocal').filter(function (x) { return !x.user || x.profile; });
     if (vocal) {
       if (opts.vocal === 'instrumental') { en.push('No vocals.'); zh.push('不要人声。'); }
       else { en.push(cap(vocal.en) + (sung.length ? ', ' + sung.map(function (x) { return x.en; }).join(', ') : '') + '.'); zh.push(vocal.zh + (sung.length ? '，' + sung.map(function (x) { return x.zh; }).join('，') : '') + '。'); }
@@ -3035,7 +3104,8 @@
     push('groove', briefGroove(F, res, primary));
     push('harmony', plus(briefHarmony(F, res, primary), EP.harmony));
     var m = EP.melody ? { en: '', zh: '' } : briefMelody(F, vocal, opts, primary, struct) || { en: '', zh: '' };
-    var custom = style.filter(function (x) { return x.voiceField; });
+    // 分轨模式下画像的各项已经在上面那几句结论里了（带着来源）；整曲模式下只有你选的，在这里交代
+    var custom = EP.melody ? [] : style.filter(function (x) { return x.profile; });
     var read = style.filter(function (x) { return x.detail && x.group === 'melody'; });
     if (custom.length) {
       m.en += ' Confirmed by listener: ' + custom.map(function (x) { return x.en; }).join(', ') + '.';
@@ -3904,7 +3974,9 @@
 
   /**
    * @param {{f:object, d:object}} res listen.deepListen 的结果
-   * @param {{vocal?: 'female'|'male'|'duet'|'instrumental', voiceDetails?: Object<string,string>}} [opts] 人声由用户确认。可选字段及取值见 VOICE_DETAILS。
+   * @param {{vocal?: 'female'|'male'|'duet'|'instrumental', voiceProfile?: Object}} [opts] 人声由用户确认。
+   *   voiceProfile：你在人声画像里的选择 {项目 id: 取值}，项目和取值见 VOICE_PROFILE（vocalprofile.js 的 SCHEMA）；没动过的项目按自动测量。
+   *   旧版的 voiceDetails（五个单选）仍然认，会换算成画像里的对应项。
    */
   function write(res, opts) {
     // 音名、和弦名、调名在这一首歌里只用一套拼法（按调号选升号或降号），写完还原
@@ -3953,8 +4025,10 @@
       res: res, F: F, items: items, groove: grooveSentence(F, primary), opts: opts, keyEn: F.d.key ? ascii(keyEn(F.d.key)) : 'the key',
       note: function (m) { return noteName(m); }, noteZh: function (m) { return noteName(m, 1); },
       roleEn: function (role) { return roleEn(role, primary); }, roleZh: function (role) { return rz(F, role); },
-      names: gridNames(F, struct), spell: SPELL.slice(), flat: SPELL === FLAT, core: coreClaims(F)
+      names: gridNames(F, struct), spell: SPELL.slice(), flat: SPELL === FLAT, core: coreClaims(F), voiceTypeOf: voiceType
     });
+    // 歌词框的段落标签：画像里分得出段落的选择（主歌 / 副歌的唱法、力度、叠唱，和声出现的段落）写到对应的段上
+    if (E.profile) applyVocalHints(struct, vocalprofile.lyricHints(E.profile));
     var prompts = buildPrompts(F, G, evidence.itemsOf(E), struct, opts);
     var style = prompts._style;
     delete prompts._style;
@@ -3962,7 +4036,7 @@
     prompts.producer.zh = zhSpace(prompts.producer.zh);
     prompts.brief = buildBrief(F, G, struct, style, res, opts, vocal, E);
     // 依据表就是 Style 本身（按 Style 的顺序），升华版自己加的几条排在最后
-    var clean = function (t) { var o = { en: t.en, zh: t.zh, why: t.why, group: t.group }; if (t.user) o.user = true; if (t.lead) o.lead = true; if (t.fid) o.fid = t.fid; return o; };
+    var clean = function (t) { var o = { en: t.en, zh: t.zh, why: t.why, group: t.group }; if (t.user) o.user = true; if (t.lead) o.lead = true; if (t.fid) o.fid = t.fid; if (t.profile) { o.profile = t.profile.field; o.core = !!t.profile.core; } return o; };
     var tags = style.map(clean);
     if (prompts.elevate) {
       prompts.elevate.items.forEach(function (t) { if (t.group === 'elevate') tags.push(clean(t)); });
@@ -3983,6 +4057,15 @@
     }
     struct.list.forEach(function (x) { if (x.descZh) x.descZh = zhSpace(x.descZh); });
     blocks.forEach(spaceBlock);
+    // 人声画像：界面照这份数据画（类目、每一项的取值、来源、置信度、数值说明、矛盾提示）；没生效（没选人声、也没有人声轨）是 null
+    var profile = E.profile ? vocalprofile.view(E.profile, function (m) { return noteName(m, 1); }) : null;
+    if (profile) {
+      profile.categories.forEach(function (c) { c.fields.forEach(function (f) { f.status = zhSpace(f.status); }); });
+      profile.warnings.forEach(function (x) { x.zh = zhSpace(x.zh); });
+      profile.rows.forEach(function (r) { r.zh = zhSpace(r.zh); r.detail = zhSpace(r.detail); });
+      profile.inStyle = style.filter(function (t) { return t.profile; }).map(function (t) { return t.profile.field; });
+      profile.preset = vocalprofile.toPreset(profile.suggestedName, E.profile);
+    }
     var dr = blocks.filter(function (b) { return b.id === 'drums'; })[0];
     if (dr && dr.summary) dr.summary = zhSpace(dr.summary);
     return {
@@ -3994,6 +4077,7 @@
       blocks: blocks,
       quick: zhSpace(quickTake(F, G, res, struct)),
       vocalHint: evidence.vocalHint(E) || vocalHint(F),
+      profile: profile,
       // 结构化的证据数据：依据表、置信度标注都读它。mode = 'stems'（分轨成功）或 'mix'（整曲，降级）
       findings: evidence.rows(E).map(function (r) { r.claim = zhSpace(r.claim); r.tagZh = zhSpace(r.tagZh); r.detail = zhSpace(r.detail); r.caveats = r.caveats.map(zhSpace); r.evidence.forEach(function (e) { e.zh = zhSpace(e.zh); }); return r; }),
       evidence: { mode: E.mode, notes: E.notes.map(zhSpace), notesEn: E.notesEn.slice(), quality: E.quality, inStyle: style.filter(function (t) { return t.fid; }).map(function (t) { return t.fid; }) }
@@ -4001,7 +4085,7 @@
   }
 
   var api = {
-    VOICE_DETAILS: producer.VOICE_DETAILS, write: write, conflicts: conflicts, VOCALS: VOCALS, ROLE_ZH: ROLE_ZH, ROLE_ZH_EDM: ROLE_ZH_EDM,
+    VOICE_PROFILE: vocalprofile.SCHEMA, write: write, conflicts: conflicts, VOCALS: VOCALS, ROLE_ZH: ROLE_ZH, ROLE_ZH_EDM: ROLE_ZH_EDM,
     _internals: { features: features, scoreGenres: scoreGenres, progression: progression, nameProgression: nameProgression, parseChord: parseChord, degree: degree, roman: roman, posName: posName, conflicts: conflicts, fit: fit, noteName: noteName, vocalHint: vocalHint, moodTags: moodTags }
   };
   root.TheOne = root.TheOne || {};

@@ -1649,7 +1649,7 @@ test('方波音色、旋律重现、风格类比各有门槛；混合主线不�
   const plain = prompt.write(r);
   assert.doesNotMatch(plain.prompts.producer.en, /vocals|Mandarin|rap verses|singing/i);
   const v = prompt.write(r, { vocal: 'male', voiceDetails: { language: 'mandarinEnglish', delivery: 'singAndRap', layers: 'unison' } });
-  assert.match(v.prompts.producer.en, /Mandarin and English.*rap verses.*unison/);
+  assert.match(v.prompts.producer.en, /Mandarin and English.*rhythmic rap.*unison/);
   assert.equal(v.tags.filter(t => t.user).length, 4);
   const inst = prompt.write(r, { vocal: 'instrumental' });
   assert.doesNotMatch(inst.prompts.producer.en, /vocal|speech|chant|singing/i);

@@ -461,32 +461,38 @@ test('制作人描述独占首行，旧结果缺少双语描述时仍以 Suno �
   }
 });
 
-test('人声细节默认不选，从主唱切到纯音乐或不写人声后清空', () => {
-  const details = s2p.voiceDetailsFor('male');
-  assert.deepEqual(details, {});
-  details.language = 'mandarin';
-  for (const vocal of ['female', 'male', 'duet']) {
-    assert.deepEqual(s2p.voiceDetailsFor(vocal, details), { language: 'mandarin' });
-  }
-  for (const vocal of ['instrumental', '', undefined, 'unknown']) {
-    const cleared = s2p.voiceDetailsFor(vocal, details);
-    assert.equal(cleared, null);
-    assert.deepEqual(s2p.voiceDetailsFor('male', cleared), {});
-  }
+test('人声画像的小工具：四个音高并成“音域”一条，主歌 / 副歌的三项各并成一条；动过几项数得对', () => {
+  assert.equal(s2p.profileEntryId('highNote'), 'range');
+  assert.equal(s2p.profileEntryId('coreLow'), 'range');
+  assert.equal(s2p.profileEntryId('chorus.delivery'), 'chorus');
+  assert.equal(s2p.profileEntryId('verse.power'), 'verse');
+  assert.equal(s2p.profileEntryId('texture'), 'texture');
+  assert.equal(s2p.profileCount({ vocal: 'male' }), 0);
+  assert.equal(s2p.profileCount({ voiceProfile: { texture: ['warm'], vibrato: '', nope: 'x' } }), 2);
+  assert.equal(s2p.profileCount({ voiceDetails: { language: 'english', tone: 'nasal' } }), 3);
 });
 
-test('人声校对菜单的选项唯一，每个选项都能对应一条人工确认的描述词', async () => {
+test('人声画像的词表：项目和选项唯一，每个选项都能对应一条你选的描述词（英文短语从词表来）', async () => {
   const [{ res }] = await runs();
-  const fields = prompt.VOICE_DETAILS;
-  assert.ok(fields.length > 0);
-  assert.equal(new Set(fields.map(f => f.id)).size, fields.length);
-  for (const field of fields) {
-    assert.ok(field.id && field.label && field.choices.length);
-    assert.equal(new Set(field.choices.map(c => c.id)).size, field.choices.length);
-    for (const choice of field.choices) {
-      assert.ok(choice.id && choice.zh && choice.en);
-      const { tags } = prompt.write(res, { vocal: 'male', voiceDetails: { [field.id]: choice.id } });
-      assert.ok(tags.some(t => t.user && t.zh.includes(choice.zh) && t.en.includes(choice.en)), field.label + '/' + choice.zh);
+  const cats = prompt.VOICE_PROFILE;
+  assert.equal(cats.length, 12);
+  const ids = cats.flatMap(c => c.fields.map(f => f.id));
+  assert.equal(new Set(ids).size, ids.length);
+  for (const cat of cats) {
+    for (const field of cat.fields) {
+      if (field.type === 'note') continue;
+      assert.ok(field.id && field.label && field.en && field.choices.length >= 2, field.id);
+      assert.equal(new Set(field.choices.map(c => c.id)).size, field.choices.length, field.id);
+      for (const choice of field.choices) {
+        assert.ok(choice.id && choice.zh && choice.en && !/[一-龥]/.test(choice.en), field.id + '/' + choice.id);
+        const voiceProfile = { [field.id]: field.type === 'multi' ? [choice.id] : choice.id };
+        if (cat.rapOnly) voiceProfile.delivery = ['rap'];   // 说唱专项：有说唱才生效
+        // 声部跟着男声 / 女声走：女高 / 女中 / 女低只在女声下可选
+        const vocal = field.id === 'voiceType' && ['soprano', 'mezzo', 'alto'].includes(choice.id) ? 'female' : 'male';
+        const { tags } = prompt.write(res, { vocal, voiceProfile });
+        const zh = field.compose ? choice.zh : choice.zhTag;
+        assert.ok(tags.some(t => t.user && t.profile === s2p.profileEntryId(field.id) && t.en.includes(choice.word) && t.zh.replace(/ /g, '').includes(zh.replace(/ /g, '')) && t.why.includes('你选')), field.label + '/' + choice.zh);
+      }
     }
   }
 });
