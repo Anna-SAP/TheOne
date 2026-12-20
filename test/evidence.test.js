@@ -865,3 +865,50 @@ test('人声画像：段落差异只在和全曲不同时写；矛盾组合只�
   const other = prompt.write(structuredClone((await fixture()).resMix), { vocal: p.vocal || 'female', voiceProfile: vprofile.applyPreset(p) });
   assert.ok(other.prompts.suno.full.includes('light vibrato on held notes') && /healing|soothing|comforting/.test(other.prompts.suno.full), other.prompts.suno.full);
 });
+
+test('来源规则：自动预填是测量建议，来源是人声轨、不冒充用户选择；确认或改过以后才算用户选择；套用预设的每一项都标用户选择', async () => {
+  const res = await stemRes();
+  let w = prompt.write(res, {});
+  const auto = w.findings.filter(f => f.area === 'profile');
+  assert.ok(auto.length >= 5 && auto.every(f => f.source !== 'user' && f.origin === 'auto'), JSON.stringify(auto.map(f => [f.id, f.source])));
+  assert.ok(!w.tags.some(t => t.profile && t.user), '没动过画像：Style 里没有标成“你选的”的词');
+  assert.ok(!/your choices/.test(w.prompts.producer.en) && !/你选的/.test(w.prompts.producer.zh));
+  // 置信度低的预填（只按音区推的声部）：留在表里，不进任何输出
+  const vt = byId(w, 'profile.voiceType');
+  assert.ok(vt && vt.level === 'low' && vt.source === 'vocal-stem' && !vt.tag && !/soprano/.test(allPrompts(w)));
+  // 点「确认」（把同一个值作为你的选择传进来）：来源变成用户选择，写进提示词
+  w = prompt.write(res, { voiceProfile: { voiceType: 'soprano' } });
+  assert.deepEqual([byId(w, 'profile.voiceType').source, byId(w, 'profile.voiceType').origin, byId(w, 'profile.voiceType').level], ['user', 'confirmed', 'high']);
+  assert.ok(w.prompts.suno.full.includes('soprano voice'));
+  assert.ok(w.findings.filter(f => f.area === 'profile' && f.id !== 'profile.voiceType').every(f => f.source !== 'user'), '别的项目还是自动测量');
+  // 套用预设：预设里的每一项都是用户选择
+  const preset = vprofile.cleanPreset({ name: '温暖清澈女高音', vocal: 'female', traits: { voiceType: 'soprano', texture: ['warm', 'clear'], vibrato: 'clear', emotion: ['healing'] } });
+  w = prompt.write(res, { vocal: preset.vocal, voiceProfile: vprofile.applyPreset(preset) });
+  for (const id of Object.keys(preset.traits)) assert.equal(byId(w, 'profile.' + id).source, 'user', id);
+  assert.ok(w.prompts.suno.full.length <= 1000);
+  // 音域不在预设里：还是这首歌自己量的
+  assert.deepEqual([byId(w, 'profile.range').source, byId(w, 'profile.range').tag], ['vocal-stem', 'vocal range A4-A5']);
+});
+
+test('歌词框标签也由画像驱动：主歌 / 副歌单独设的唱法和叠唱、和声出现的段落写到对应段落的标签里；只有标签的那一版和没选时不变', async () => {
+  const res = await stemRes(), plain = prompt.write(res, {});
+  const w = prompt.write(res, { voiceProfile: { 'verse.delivery': ['whisper'], 'chorus.delivery': ['belt'], 'chorus.stack': ['multi'], harmonySections: ['bridge'], texture: ['warm'], emotion: ['intimate'] } });
+  const lines = w.prompts.lyrics.rich.split('\n'), base = plain.prompts.lyrics.rich.split('\n');
+  assert.equal(lines.length, base.length);
+  lines.forEach((line, i) => {
+    const hint = /^\[Verse/.test(line) ? 'whispered' : /^\[(Drop|Chorus)/.test(line) ? 'belted, stacked harmonies' : /^\[Bridge/.test(line) ? 'layered vocals' : '';
+    // 人声提示排在这一段量到的说明前面，后面的说明一个字不动
+    assert.equal(line, hint ? base[i].replace(/^(\[[^:\]]+)(: )?/, (m, tag, sep) => tag + ': ' + hint + (sep ? ', ' : '')) : base[i], line);
+  });
+  assert.ok(lines.filter(l => /whispered/.test(l)).length >= 2 && lines.filter(l => /belted/.test(l)).length >= 2);
+  // 分不出段落的选择（质地、情绪）不进歌词框
+  assert.ok(!/warm|intimate/.test(w.prompts.lyrics.rich));
+  assert.equal(w.prompts.lyrics.bare, plain.prompts.lyrics.bare);
+  // 画像不生效（整曲模式没选人声、纯音乐）：歌词框一个字不变
+  const { resMix } = await fixture();
+  const vp = { 'verse.delivery': ['whisper'], harmonySections: ['chorus'] };
+  assert.equal(prompt.write(structuredClone(resMix), { voiceProfile: vp }).prompts.lyrics.rich, prompt.write(structuredClone(resMix), {}).prompts.lyrics.rich);
+  assert.equal(prompt.write(res, { vocal: 'instrumental', voiceProfile: vp }).prompts.lyrics.rich, prompt.write(res, { vocal: 'instrumental' }).prompts.lyrics.rich);
+  // 输出还是原来那几样，没有多出新的卡片
+  assert.deepEqual(Object.keys(w.prompts).sort(), Object.keys(plain.prompts).sort());
+});

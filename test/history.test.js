@@ -198,12 +198,14 @@ test('人声选择放回页面：只认当前词表里的主唱和画像取值�
   assert.deepEqual(s2p.restoreChoices(undefined), { vocal: '', voiceProfile: {} });
   assert.deepEqual(s2p.restoreChoices({ vocal: 'robot', voiceProfile: { language: 'english' } }), { vocal: '', voiceProfile: { language: 'english' } });
   assert.deepEqual(s2p.restoreChoices({ vocal: 'duet', voiceProfile: null }), { vocal: 'duet', voiceProfile: {} });
+  // 纯音乐不带画像：和界面上选「纯音乐」时清空是同一条规则
+  assert.deepEqual(s2p.restoreChoices({ vocal: 'instrumental', voiceProfile: { language: 'english' }, voiceDetails: { tone: 'warm' } }), { vocal: 'instrumental', voiceProfile: {} });
   // 不认得的项目和取值丢掉；多选只留认得的；音高要在人声能唱到的范围里；空串（“这一项不写”）留着
   assert.deepEqual(s2p.restoreChoices({ vocal: 'male', voiceProfile: { language: 'english', delivery: ['yodel', 'rap'], mood: 'happy', texture: 'warm', vibrato: 'huge', breathiness: '', highNote: 72, lowNote: 5, 'chorus.power': 'strong' } }),
     { vocal: 'male', voiceProfile: { highNote: 72, breathiness: '', language: 'english', delivery: ['rap'], 'chorus.power': 'strong' } });
   // 旧版记录：五个单选 → 画像里的对应项（只有没有新画像时才换算）
   assert.deepEqual(s2p.restoreChoices({ vocal: 'male', voiceDetails: { language: 'english', delivery: 'singAndRap', tone: 'nasal', layers: 'harmony', adlibs: 'sung', mood: 'x' } }),
-    { vocal: 'male', voiceProfile: { resonance: ['nasal'], texture: ['bright'], language: 'english', delivery: ['sung', 'rap'], stack: ['multi'], adlibs: ['hum'] } });
+    { vocal: 'male', voiceProfile: { resonance: ['nasal'], texture: ['bright'], language: 'english', delivery: ['sung', 'rap'], stack: ['multi'], adlibs: ['sung'] } });
   assert.deepEqual(s2p.restoreChoices({ vocal: 'male', voiceDetails: { language: 'english' }, voiceProfile: { language: 'korean' } }).voiceProfile, { language: 'korean' });
   // 每一项的每个取值都放得回去
   for (const f of vp.FIELDS) {

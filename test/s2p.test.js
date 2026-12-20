@@ -487,7 +487,9 @@ test('人声画像的词表：项目和选项唯一，每个选项都能对应�
         assert.ok(choice.id && choice.zh && choice.en && !/[一-龥]/.test(choice.en), field.id + '/' + choice.id);
         const voiceProfile = { [field.id]: field.type === 'multi' ? [choice.id] : choice.id };
         if (cat.rapOnly) voiceProfile.delivery = ['rap'];   // 说唱专项：有说唱才生效
-        const { tags } = prompt.write(res, { vocal: 'male', voiceProfile });
+        // 声部跟着男声 / 女声走：女高 / 女中 / 女低只在女声下可选
+        const vocal = field.id === 'voiceType' && ['soprano', 'mezzo', 'alto'].includes(choice.id) ? 'female' : 'male';
+        const { tags } = prompt.write(res, { vocal, voiceProfile });
         const zh = field.compose ? choice.zh : choice.zhTag;
         assert.ok(tags.some(t => t.user && t.profile === s2p.profileEntryId(field.id) && t.en.includes(choice.word) && t.zh.replace(/ /g, '').includes(zh.replace(/ /g, '')) && t.why.includes('你选')), field.label + '/' + choice.zh);
       }

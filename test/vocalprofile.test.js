@@ -59,7 +59,7 @@ test('你的选择：只认词表里的项目和取值；空串 / 空数组是�
 
 test('旧版的五个单选换算成画像：语言照搬，音色拆成质地 / 气声 / 共鸣，唱法和叠唱变多选', () => {
   assert.deepEqual(vp.migrate({ language: 'mandarin', delivery: 'singAndRap', tone: 'nasal', layers: 'harmony', adlibs: 'sung' }),
-    { resonance: ['nasal'], texture: ['bright'], language: 'mandarin', delivery: ['sung', 'rap'], stack: ['multi'], adlibs: ['hum'] });
+    { resonance: ['nasal'], texture: ['bright'], language: 'mandarin', delivery: ['sung', 'rap'], stack: ['multi'], adlibs: ['sung'] });
   assert.deepEqual(vp.migrate({ tone: 'breathy', delivery: 'melodicRap', layers: 'doubled', adlibs: 'english' }), { breathiness: 'medium', delivery: ['melodicRap'], stack: ['doubled'], adlibs: ['english'] });
   assert.deepEqual(vp.migrate({ tone: 'grainy' }), { texture: ['bright', 'grainy'] });
   assert.deepEqual(vp.migrate({ tone: 'unknown', language: '<input>', nope: 'x', delivery: 5 }), {});
@@ -155,8 +155,8 @@ test('矛盾的组合只提示、不拦：同一段里耳语加强声要提示�
   assert.match(warn({ width: 'centered', stack: ['doubled'] })[0], /居中单轨，却选了叠法/);
   assert.match(warn({ emotion: ['cool', 'passionate'] })[0], /克制冷静和热情奔放/);
   // 声部和男女、声部和音域对不上
-  assert.match(warn({ voiceType: 'tenor' }, { vocal: 'female' })[0], /声部选了男高音，人声却是女声（你选的）/);
-  assert.match(warn({ voiceType: 'tenor' }, { gender: 'female' })[0], /（自动判断）/);
+  assert.deepEqual(warn({ voiceType: 'tenor' }, { vocal: 'female' }), [], '和男声 / 女声对不上的声部不生效，也就没有矛盾可提');
+  assert.deepEqual(warn({ voiceType: 'tenor' }, { gender: 'female' }), []);
   assert.match(warn({ voiceType: 'bass', lowNote: 60, highNote: 84 }, { noteZh: String })[0], /超出了男低音通常的/);
   assert.match(warn({ lowNote: 72, highNote: 60 })[0], /最低音不低于最高音/);
   // 你改掉了一条置信度高的测量：说一声（照你选的写）
@@ -255,4 +255,84 @@ test('界面的数据：每一项带控件类型、取值、来源和一行说�
   assert.deepEqual([row('range').origin, row('range').en], ['auto', 'vocal range 69-81']);
   assert.deepEqual([row('breathiness').written, row('breathiness').plain, row('breathiness').en], [false, true, '']);
   assert.equal(row('texture').core, true);
+});
+
+// 旧版“补充人声细节”的词表（原样抄在这里）：升级以后一项都不能丢
+const OLD_VOICE_DETAILS = {
+  language: ['mandarin', 'mandarinEnglish', 'cantonese', 'english', 'japanese', 'korean', 'spanish'],
+  delivery: ['sung', 'rap', 'melodicRap', 'belt', 'soft', 'singAndRap'],
+  tone: ['bright', 'grainy', 'warm', 'breathy', 'nasal', 'husky'],
+  layers: ['doubled', 'harmony', 'response', 'unison'],
+  adlibs: ['spoken', 'english', 'sung']
+};
+
+test('旧版五项一项不丢：每个旧选项都换算成画像里的取值并写得出短语；语言保留，带两种语言交替的选项；认不得的旧取值丢掉', () => {
+  for (const [field, ids] of Object.entries(OLD_VOICE_DETAILS)) {
+    for (const id of ids) {
+      const u = vp.migrate({ [field]: id });
+      assert.ok(Object.keys(u).length >= 1, `${field}/${id} 换算后是空的`);
+      const R = vp.resolve({}, u, { vocal: 'female' });
+      assert.ok(R.entries.some(e => e.user && e.written && e.phrase && e.phrase.en), `${field}/${id} 没有写出短语`);
+    }
+  }
+  // 语言：旧的七个选项原样在，另有交替 / 混合的选项
+  const lang = vp.BY_ID.language;
+  for (const id of OLD_VOICE_DETAILS.language) assert.ok(lang.choices.some(c => c.id === id), id);
+  const mixed = lang.choices.filter(c => / and /.test(c.en));
+  assert.ok(mixed.length >= 3 && mixed.some(c => c.id === 'mandarinEnglish'), JSON.stringify(mixed.map(c => c.id)));
+  assert.equal(vp.resolve({}, { language: 'cantoneseEnglish' }, { vocal: 'male' }).entries.find(e => e.id === 'language').phrase.en, 'Cantonese and English lyrics');
+  assert.equal(lang.core, 0, '语言是核心特质里的第一项');
+  // 旧版的“旋律演唱穿插说唱”：变成旋律演唱 + 节奏说唱两个标签，短语并成一句
+  assert.deepEqual(vp.migrate({ delivery: 'singAndRap' }), { delivery: ['sung', 'rap'] });
+  assert.equal(vp.phraseOf(vp.BY_ID.delivery, ['sung', 'rap', 'belt']).en, 'singing interspersed with rhythmic rap verses, powerful belting');
+  assert.deepEqual(vp.migrate({ adlibs: 'sung' }), { adlibs: ['sung'] });
+  // 旧记录里的值都是字符串；认不得的项目、认不得的取值、不是字符串的值都丢掉，别的照常换算
+  assert.deepEqual(vp.migrate({ language: 'klingon', delivery: 'rap', tone: 42, layers: ['doubled'], mood: 'happy', adlibs: '' }), { delivery: ['rap'] });
+  assert.deepEqual(vp.migrate('english'), {});
+  assert.deepEqual(vp.migrate(null), {});
+});
+
+test('声部跟着男声 / 女声走：单人主唱只给同一性别的声部，对不上的选择当作没选、不写进提示词；对唱两边都可选，和声声部可以单独设', () => {
+  const types = vocal => vp.view(vp.resolve({}, {}, { vocal })).categories[0].fields[0].choices.map(c => c.id);
+  assert.deepEqual(types('female'), ['soprano', 'mezzo', 'alto', 'child', 'choir']);
+  assert.deepEqual(types('male'), ['tenor', 'baritone', 'bass', 'child', 'choir']);
+  assert.equal(types('duet').length, 8);
+  // 没选男女、自动判断是女声：同样只给女声的声部
+  assert.deepEqual(vp.view(vp.resolve({}, {}, { vocal: '', gender: 'female' })).categories[0].fields[0].choices.map(c => c.id), ['soprano', 'mezzo', 'alto', 'child', 'choir']);
+  // 先选了男高音，再把主唱改成女声：这个选择不生效，也不出“声部和性别对不上”的矛盾
+  let R = vp.resolve({}, { voiceType: 'tenor' }, { vocal: 'female' });
+  assert.equal(R.fields.voiceType.value, null);
+  assert.ok(!R.entries.some(e => e.id === 'voiceType'));
+  assert.ok(!R.warnings.some(w => w.fields.includes('voiceType')));
+  // 改回男声：选择还在
+  R = vp.resolve({}, { voiceType: 'tenor' }, { vocal: 'male' });
+  assert.equal(R.entries.find(e => e.id === 'voiceType').phrase.en, 'tenor voice');
+  assert.ok(!/\b(fe)?male\b/.test(R.entries.find(e => e.id === 'voiceType').phrase.en), '声部的短语里不重复男声 / 女声');
+  // 对唱：声部和和声声部各设各的
+  R = vp.resolve({}, { voiceType: 'tenor', harmonyGender: 'female' }, { vocal: 'duet' });
+  assert.equal(R.entries.find(e => e.id === 'voiceType').phrase.en, 'tenor voice');
+  assert.equal(R.entries.find(e => e.id === 'harmonyGender').phrase.en, 'female backing vocals');
+});
+
+test('歌词框的段落标签：只写分得出段落的选择——主歌 / 副歌和全曲不同的唱法、力度、叠唱，以及和声出现的段落；每段不超过 40 个字符', () => {
+  assert.deepEqual(vp.lyricHints(vp.resolve({}, { delivery: ['sung'], texture: ['warm'], emotion: ['intimate'] }, { vocal: 'female' })), {});
+  let H = vp.lyricHints(vp.resolve({}, { delivery: ['sung'], 'verse.delivery': ['whisper'], 'verse.power': 'soft', 'chorus.delivery': ['belt'], 'chorus.stack': ['multi'], harmonySections: ['chorus', 'bridge'] }, { vocal: 'female' }));
+  assert.deepEqual(H.verse, { en: 'whispered, gentle', zh: '耳语、轻柔' });
+  assert.deepEqual(H.chorus, { en: 'belted, stacked harmonies', zh: '强声、多声部和声' }, '副歌已经单独设了叠唱，不再重复写“layered vocals”');
+  assert.deepEqual(H.bridge, { en: 'layered vocals', zh: '叠唱 / 和声' });
+  // 和全曲一样的不写
+  assert.deepEqual(vp.lyricHints(vp.resolve({}, { delivery: ['whisper'], 'verse.delivery': ['whisper'] }, { vocal: 'female' })), {});
+  // 装不下的整项不要
+  H = vp.lyricHints(vp.resolve({}, { 'chorus.delivery': ['sung', 'rap', 'melodicRap', 'belt', 'soft', 'whisper', 'scream', 'cry'] }, { vocal: 'male' }));
+  assert.ok(H.chorus.en.length <= 40 && !/,\s*$/.test(H.chorus.en), H.chorus.en);
+  // 自动量到“副歌更宽”（置信度够）：副歌写 layered vocals；置信度低的不写
+  const auto = level => ({ harmonySections: { parts: [{ value: 'chorus', confidence: level === 'low' ? 0.4 : 0.6, level, text: 'x', source: 'vocal-stem', evidence: [], measures: {}, from: [] }] } });
+  assert.deepEqual(vp.lyricHints(vp.resolve(auto('medium'), {}, { vocal: 'female', measured: true })), { chorus: { en: 'layered vocals', zh: '叠唱 / 和声' } });
+  assert.deepEqual(vp.lyricHints(vp.resolve(auto('low'), {}, { vocal: 'female', measured: true })), {});
+});
+
+test('界面的数据标出核心特质：语言、声部、唱法、质地、气声、发声、情绪按这个先后，其余项目没有这个标记', () => {
+  const V = vp.view(vp.resolve({}, {}, { vocal: 'female' }));
+  const core = V.categories.flatMap(c => c.fields).filter(f => f.core != null).sort((a, b) => a.core - b.core).map(f => f.id);
+  assert.deepEqual(core, ['language', 'voiceType', 'delivery', 'texture', 'breathiness', 'register', 'emotion']);
 });

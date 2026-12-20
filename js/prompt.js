@@ -1785,9 +1785,26 @@
     list.forEach(function (x) { total[x.tag] = (total[x.tag] || 0) + 1; });
     list.forEach(function (x) { seen[x.tag] = (seen[x.tag] || 0) + 1; x.n = total[x.tag] > 1 ? seen[x.tag] : 0; x.label = x.tag + (x.n ? ' ' + x.n : ''); });
     var bare = list.map(function (x) { return '[' + x.tag + ']'; });
-    var rich = list.map(function (x) { return '[' + x.label + (x.desc ? ': ' + x.desc : '') + ']'; });
-    bare.push('[End]'); rich.push('[End]');
-    return { list: list, bare: bare.join('\n'), rich: rich.join('\n'), loop: loop, free: free };
+    bare.push('[End]');
+    return { list: list, bare: bare.join('\n'), rich: richLyrics(list), loop: loop, free: free };
+  }
+  /** 带段落说明的歌词框：[Verse 1: 人声提示, 这一段量到的说明] */
+  function richLyrics(list) {
+    return list.map(function (x) {
+      var d = [x.vocal, x.desc].filter(Boolean).join(', ');
+      return '[' + x.label + (d ? ': ' + d : '') + ']';
+    }).concat(['[End]']).join('\n');
+  }
+  /** 人声画像里分得出段落的选择（段落差异、和声出现的段落）写进歌词框对应段落的标签；纯器乐的结构（一个循环 / 自由段落）不写 */
+  function applyVocalHints(struct, H) {
+    if (!struct || struct.loop || struct.free) return;
+    var part = { verse: 'verse', pre: 'pre', build: 'pre', chorus: 'chorus', bridge: 'bridge', outro: 'outro' }, any = false;
+    struct.list.forEach(function (x) {
+      var h = H[part[x.role]];
+      if (!h) return;
+      x.vocal = h.en; x.vocalZh = h.zh; any = true;
+    });
+    if (any) struct.rich = richLyrics(struct.list);
   }
 
   // ---------- 拼提示词 ----------
@@ -4010,6 +4027,8 @@
       roleEn: function (role) { return roleEn(role, primary); }, roleZh: function (role) { return rz(F, role); },
       names: gridNames(F, struct), spell: SPELL.slice(), flat: SPELL === FLAT, core: coreClaims(F), voiceTypeOf: voiceType
     });
+    // 歌词框的段落标签：画像里分得出段落的选择（主歌 / 副歌的唱法、力度、叠唱，和声出现的段落）写到对应的段上
+    if (E.profile) applyVocalHints(struct, vocalprofile.lyricHints(E.profile));
     var prompts = buildPrompts(F, G, evidence.itemsOf(E), struct, opts);
     var style = prompts._style;
     delete prompts._style;

@@ -276,6 +276,8 @@
     var vocal = VOCAL_CHOICES.some(function (x) { return x[0] && x[0] === c.vocal; }) ? c.vocal : '';
     var profile = VP.clean(c.voiceProfile);
     if (VP.isEmpty(profile) && c.voiceDetails) profile = VP.migrate(c.voiceDetails);
+    // 纯音乐不带画像（和界面上选「纯音乐」时清空是同一条规则）
+    if (vocal === 'instrumental') profile = {};
     return { vocal: vocal, voiceProfile: profile };
   }
   /** 画像里你动过几项 */
@@ -1170,10 +1172,7 @@
     var written = P.rows.filter(function (r) { return r.written; }).length;
 
     // 标题行：预填了几项、你改了几项、写进提示词几条
-    var tools = [
-      btn('全部展开', 'all-open', function () { P.categories.forEach(function (c) { pui.cats[c.id] = true; }); rerender(); }),
-      btn('全部收起', 'all-close', function () { P.categories.forEach(function (c) { pui.cats[c.id] = false; }); rerender(); })
-    ];
+    var tools = [];
     if (P.counts.user) tools.push(btn('全部还原为自动测量', 'all-reset', function () { state.voiceProfile = {}; saveChoices(renderPrompts()); }));
     box.appendChild(h('div', { class: 'profile-head' }, [
       h('h3', { text: '人声画像' }),
@@ -1246,18 +1245,45 @@
       ]);
     }
     /** 类目那一行的摘要：现在的取值，一眼看完不用展开 */
-    function catSummary(c) {
+    function catSummary(c, fields) {
       var parts = [];
       if (c.id === 'voice') {
         var g = function (id) { return byField[id].value; }, nm = function (id) { return noteName[g(id)]; };
-        if (g('voiceType') != null) parts.push(valueText(byField.voiceType));
         if (g('lowNote') != null && g('highNote') != null) parts.push(nm('lowNote') + '–' + nm('highNote'));
         if (g('coreLow') != null && g('coreHigh') != null) parts.push('核心 ' + nm('coreLow') + '–' + nm('coreHigh'));
-      } else c.fields.forEach(function (f) { if (hasValue(f)) parts.push(f.summary); });
+      } else fields.forEach(function (f) { if (hasValue(f)) parts.push(f.summary); });
       return parts.join(' · ');
     }
 
-    P.categories.forEach(function (c) {
+    // 核心特质：常显，不折叠。它们排在提示词人声那一格的最前面，优先落进 Suno 前 200 字符
+    var coreFields = [];
+    P.categories.forEach(function (c) { c.fields.forEach(function (f) { if (f.core != null) coreFields.push(f); }); });
+    coreFields.sort(function (a, b) { return a.core - b.core; });
+    var nCore = coreFields.filter(hasValue).length;
+    box.appendChild(h('section', { class: 'profile-core', 'aria-labelledby': 'profile-core-title' }, [
+      h('div', { class: 'profile-sec-head' }, [
+        h('h4', { id: 'profile-core-title', text: '核心特质' }),
+        h('span', { class: 'profile-cat-n num', text: '已选 ' + nCore + ' / ' + coreFields.length }),
+        h('span', { class: 'profile-sec-note', text: '排在提示词人声部分的最前面，优先写进 Suno 前 200 个字符' })
+      ]),
+      h('div', { class: 'pf-grid' }, coreFields.map(fieldRow))
+    ]));
+
+    // 更多细节：按类目折叠，每一类带已选计数
+    var adv = P.categories.map(function (c) { return { c: c, fields: c.fields.filter(function (f) { return f.core == null; }) }; }).filter(function (x) { return x.fields.length; });
+    var nAdv = 0;
+    adv.forEach(function (x) { nAdv += x.fields.filter(hasValue).length; });
+    box.appendChild(h('div', { class: 'profile-sec-head is-adv' }, [
+      h('h4', { text: '更多细节' }),
+      h('span', { class: 'profile-cat-n num', text: '已选 ' + nAdv + ' 项' }),
+      h('div', { class: 'profile-tools' }, [
+        btn('全部展开', 'all-open', function () { adv.forEach(function (x) { pui.cats[x.c.id] = true; }); rerender(); }),
+        btn('全部收起', 'all-close', function () { adv.forEach(function (x) { pui.cats[x.c.id] = false; }); rerender(); })
+      ])
+    ]));
+
+    adv.forEach(function (x) {
+      var c = { id: x.c.id, label: x.c.label, hint: x.c.hint, fields: x.fields };
       var kids = [h('p', { class: 'profile-cat-hint', text: c.hint })];
       if (c.id === 'sections') {
         // 主歌、副歌：默认继承全曲设置，要单独设才展开
@@ -1278,14 +1304,14 @@
             ])
           ].concat(open ? [h('div', { class: 'pf-grid' }, fs.map(fieldRow))] : [])));
         });
-      } else kids.push(h('div', { class: 'pf-grid' + (c.id === 'voice' ? ' is-voice' : '') }, c.fields.map(fieldRow)));
-      var nAuto = c.fields.filter(function (f) { return f.origin === 'auto'; }).length, nUser = c.fields.filter(function (f) { return f.origin !== 'auto' && f.origin !== 'none'; }).length;
-      var sum = catSummary(c);
+      } else kids.push(h('div', { class: 'pf-grid' }, c.fields.map(fieldRow)));
+      var nSet = c.fields.filter(hasValue).length, nAuto = c.fields.filter(function (f) { return f.origin === 'auto' && hasValue(f); }).length;
+      var sum = catSummary(c, c.fields);
       var det = h('details', { class: 'profile-cat' + (c.fields.some(function (f) { return warned[f.id]; }) ? ' is-warned' : '') }, [
         h('summary', { 'data-k': 'cat:' + c.id }, [
           h('span', { class: 'profile-cat-name', text: c.label }),
           h('span', { class: 'profile-cat-val' + (sum ? '' : ' is-empty'), text: sum || '未指定' }),
-          nAuto || nUser ? h('span', { class: 'profile-cat-n num', text: (nAuto ? '自动 ' + nAuto : '') + (nAuto && nUser ? ' · ' : '') + (nUser ? '你选 ' + nUser : '') }) : null
+          h('span', { class: 'profile-cat-n num' + (nSet ? '' : ' is-empty'), text: '已选 ' + nSet + (nAuto ? '（自动 ' + nAuto + '）' : '') })
         ])
       ].concat(kids));
       det.open = !!pui.cats[c.id];
@@ -1309,10 +1335,12 @@
         class: 'chip', type: 'button', 'aria-pressed': String(state.vocal === c[0]), text: auto && c[0] === '' ? '按自动判断' : c[1],
         onclick: function () {
           if (state.vocal === c[0]) return;
-          // 画像里选过的东西留着：换回有人声的选项时还在（不生效的时候 prompt.write 不会用它）
           state.vocal = c[0];
           sync();
-          saveChoices(renderPrompts());
+          var w = renderPrompts();
+          // 退出人声模式（纯音乐，或者没有人声轨时的“不写人声”）：清空画像，和换歌一样，免得下次带回旧描述
+          if (!w.profile && !VP.isEmpty(state.voiceProfile)) { state.voiceProfile = {}; state.pui = { cats: {}, parts: {} }; }
+          saveChoices(w);
         }
       });
     });

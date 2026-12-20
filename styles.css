@@ -423,7 +423,12 @@ table.tempo-cands, table.tempo-drift { min-width: 640px; }
 .profile-cat.is-warned .profile-cat-name::after { content: " !"; color: var(--danger); }
 .profile-cat-hint { color: var(--ink-3); font-size: 0.8125rem; margin: 0 0 12px; }
 .pf-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px 32px; padding-bottom: 18px; }
-.pf-grid.is-voice > .pf:first-child { grid-column: 1 / -1; }
+.profile-core { margin-top: 14px; padding: 14px 16px 0; border: 1px solid var(--rule); background: var(--surface); }
+.profile-sec-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin-bottom: 12px; }
+.profile-sec-head h4 { font-size: 0.9375rem; margin: 0; }
+.profile-sec-head.is-adv { margin: 20px 0 4px; }
+.profile-sec-note { color: var(--ink-3); font-size: 0.75rem; }
+.profile-cat-n.is-empty { opacity: 0.6; }
 .pf { min-width: 0; }
 .pf-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-bottom: 7px; }
 .pf-label { font-weight: 600; font-size: 0.875rem; }

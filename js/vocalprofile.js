@@ -87,7 +87,11 @@
       field('language', '演唱语言', 'Language', 'single', [
         ['mandarin', '普通话', 'Mandarin lyrics', '普通话演唱'], ['mandarinEnglish', '普通话与英语', 'Mandarin and English lyrics', '普通话与英语演唱'],
         ['cantonese', '粤语', 'Cantonese lyrics', '粤语演唱'], ['english', '英语', 'English lyrics', '英语演唱'],
-        ['japanese', '日语', 'Japanese lyrics', '日语演唱'], ['korean', '韩语', 'Korean lyrics', '韩语演唱'], ['spanish', '西班牙语', 'Spanish lyrics', '西班牙语演唱']
+        ['japanese', '日语', 'Japanese lyrics', '日语演唱'], ['korean', '韩语', 'Korean lyrics', '韩语演唱'], ['spanish', '西班牙语', 'Spanish lyrics', '西班牙语演唱'],
+        // 两种语言交替 / 混着唱
+        ['cantoneseMandarin', '粤语与普通话', 'Cantonese and Mandarin lyrics', '粤语与普通话演唱'], ['cantoneseEnglish', '粤语与英语', 'Cantonese and English lyrics', '粤语与英语演唱'],
+        ['japaneseEnglish', '日语与英语', 'Japanese and English lyrics', '日语与英语演唱'], ['koreanEnglish', '韩语与英语', 'Korean and English lyrics', '韩语与英语演唱'],
+        ['spanishEnglish', '西班牙语与英语', 'Spanish and English lyrics', '西班牙语与英语演唱']
       ], { pri: 86, core: 0 }),
       field('diction', '咬字清晰度', 'Diction', 'level', [
         ['soft', '含糊松弛', 'soft, relaxed enunciation', '咬字松弛'], ['natural', '自然', 'natural diction', '咬字自然'], ['crisp', '清晰利落', 'crisp, clear enunciation', '咬字清晰利落']
@@ -148,7 +152,7 @@
       field('adlibs', '插句', 'Ad-libs', 'multi', [
         ['spoken', '口语插句', 'spoken ad-libs'], ['hum', '旋律哼唱', 'hummed, wordless melodic ad-libs'], ['hype', '喊麦 / hype', 'hype shouts', '喊麦'],
         ['sfx', '拟声词', 'onomatopoeic vocal sounds'], ['laugh', '笑声 / 叹息', 'laughs and sighs', '笑声和叹息'],
-        ['rap', 'rap ad-lib（yeah / uh）', 'rap ad-libs (yeah, uh)', 'rap 式插句'], ['english', '英语插句', 'English ad-libs']
+        ['rap', 'rap ad-lib（yeah / uh）', 'rap ad-libs (yeah, uh)', 'rap 式插句'], ['english', '英语插句', 'English ad-libs'], ['sung', '旋律式插句', 'sung ad-libs']
       ], { pri: 60, measurable: true })
     ] },
     { id: 'production', label: '制作与空间', hint: '混响尾巴是量的；麦克风距离、音高修正、压缩和延迟量不准，由你来选。', fields: [
@@ -247,7 +251,7 @@
         nasal: { texture: ['bright'], resonance: ['nasal'] }, husky: { texture: ['husky'] } }[v] || {};
     },
     layers: function (v) { return { stack: [{ harmony: 'multi' }[v] || v] }; },
-    adlibs: function (v) { return { adlibs: [{ sung: 'hum' }[v] || v] }; }
+    adlibs: function (v) { return { adlibs: [v] }; }
   };
   /** 旧版的 voiceDetails（{language, delivery, tone, layers, adlibs}）→ 现在的选择 */
   function migrate(old) {
@@ -258,7 +262,10 @@
       var add = LEGACY[k](old[k]);
       Object.keys(add).forEach(function (id) { u[id] = Array.isArray(add[id]) && Array.isArray(u[id]) ? u[id].concat(add[id]) : add[id]; });
     });
-    return clean(u);
+    u = clean(u);
+    // 旧取值认不得（换算出来是空的）就整项丢掉：空数组 / 空串在画像里是“这一项不写”，旧记录里没有这个意思
+    Object.keys(u).forEach(function (k) { if (u[k] === '' || (Array.isArray(u[k]) && !u[k].length)) delete u[k]; });
+    return u;
   }
   /** 选择是不是空的（一项都没动过） */
   function isEmpty(u) { return !u || !Object.keys(u).length; }
@@ -446,8 +453,14 @@
   function resolve(A, user, ctx) {
     A = A || {}; user = clean(user); ctx = ctx || {};
     var fields = {};
+    // 声部和上面选的男声 / 女声不打架：单人主唱时只认同一性别的声部（童声、合唱不分），对不上的选择当作没选；对唱两边都可以
+    var vg = voiceGender(ctx.vocal, ctx.gender);
     FIELDS.forEach(function (f) {
       var a = A[f.id] || null, has = hasOwn(user, f.id), u = has ? user[f.id] : undefined;
+      if (f.id === 'voiceType' && vg) {
+        if (has && GENDER_OF[u] && GENDER_OF[u] !== vg) { has = false; u = undefined; }
+        if (a && GENDER_OF[a.value] && GENDER_OF[a.value] !== vg) a = null;
+      }
       var r = { id: f.id, cat: f.cat, auto: a, user: u, origin: 'none', value: f.type === 'multi' ? [] : null, parts: [], written: false, overrides: false };
       if (f.type === 'multi') {
         var av = a ? a.parts.map(function (p) { return p.value; }) : [];
@@ -473,11 +486,18 @@
     // 说唱专项只在有说唱时生效：自动检测到，或者你在全曲 / 主歌 / 副歌的唱法里选了说唱
     var rapIn = function (id) { var v = fields[id].value; return v.indexOf('rap') >= 0 || v.indexOf('melodicRap') >= 0; };
     var rap = rapIn('delivery') || rapIn('verse.delivery') || rapIn('chorus.delivery');
-    var R = { fields: fields, rap: rap, vocal: ctx.vocal || '', gender: ctx.gender || null, user: user, measured: !!ctx.measured };
+    var R = { fields: fields, rap: rap, vocal: ctx.vocal || '', gender: ctx.gender || null, voiceGender: vg, user: user, measured: !!ctx.measured };
     R.entries = entriesOf(R, ctx);
     R.warnings = warningsOf(R, ctx);
     return R;
   }
+
+  /** 单人主唱的性别（你选的优先，其次自动判断）；对唱、判断不出来是 null */
+  function voiceGender(vocal, gender) {
+    return vocal === 'male' || vocal === 'female' ? vocal : vocal === 'duet' ? null : gender === 'male' || gender === 'female' ? gender : null;
+  }
+  /** 这个性别下可选的声部 */
+  function voiceTypes(vg) { return BY_ID.voiceType.choices.filter(function (c) { return !vg || !GENDER_OF[c.id] || GENDER_OF[c.id] === vg; }); }
 
   // ---------- 5. 画像 → 英文短语（词表映射） ----------
 
@@ -490,6 +510,14 @@
     if (f.compose === 'resonance') return { en: andList(words) + ' resonance', zh: cs.map(function (x) { return x.zh; }).join('、') + '共鸣' };
     if (f.compose === 'character') return { en: words.join(', ') + ' vocal character', zh: cs.map(function (x) { return x.zh; }).join('、') + '的演唱气质' };
     if (f.compose === 'sections') return { en: 'layered vocals in the ' + andList(words), zh: cs.map(function (x) { return x.zh; }).join('、') + '有叠唱或和声' };
+    // 旋律演唱和节奏说唱一起选：就是旧版的“旋律演唱穿插说唱”，并成一句
+    if (f.id === 'delivery' || f.base === 'delivery') {
+      var ids2 = cs.map(function (x) { return x.id; });
+      if (ids2.indexOf('sung') >= 0 && ids2.indexOf('rap') >= 0) {
+        var rest = cs.filter(function (x) { return x.id !== 'sung' && x.id !== 'rap'; });
+        return { en: ['singing interspersed with rhythmic rap verses'].concat(rest.map(function (x) { return x.en; })).join(', '), zh: ['旋律演唱穿插节奏说唱'].concat(rest.map(function (x) { return x.zhTag; })).join('、') };
+      }
+    }
     return { en: cs.map(function (x) { return x.en; }).join(', '), zh: zhs.join('、') };
   }
   function valueZh(f, v) {
@@ -614,6 +642,44 @@
     return items.filter(function (_, i) { return keep.indexOf(i) >= 0; });
   }
 
+  // 歌词框的段落标签里用的短词（方括号里地方小，用最短的说法）
+  var LYRIC_WORD = {
+    delivery: { sung: ['sung', '唱'], rap: ['rap', '说唱'], melodicRap: ['melodic rap', '旋律说唱'], belt: ['belted', '强声'], soft: ['soft singing', '轻声'], whisper: ['whispered', '耳语'], scream: ['screamed', '嘶吼'], cry: ['tearful', '哭腔'] },
+    power: { soft: ['gentle', '轻柔'], medium: ['medium intensity', '中等力度'], strong: ['powerful', '强劲'] },
+    stack: { doubled: ['doubled vocal', '叠唱'], octave: ['octave doubles', '八度叠唱'], thirds: ['third harmonies', '三度和声'], multi: ['stacked harmonies', '多声部和声'], response: ['call and response', '应答'], unison: ['gang vocals', '齐唱'] }
+  };
+  var LYRIC_CHARS = 40;
+  /**
+   * 歌词框段落标签里的人声提示：{ verse, pre, chorus, bridge, outro: {en, zh} }，没有内容的段不出。
+   * 只写分得出段落的两样：主歌 / 副歌和全曲不同的唱法、力度、叠唱（段落差异），以及“和声出现的段落”。
+   * 每段最多约 40 个字符，装不下的整项不要
+   */
+  function lyricHints(R) {
+    var out = {};
+    function add(part, en, zh) { (out[part] = out[part] || []).push([en, zh]); }
+    PARTS.forEach(function (p) {
+      ['delivery', 'power', 'stack'].forEach(function (k) {
+        var f = BY_ID[p[0] + '.' + k], r = R.fields[f.id], base = R.fields[k];
+        var ids = f.type === 'multi' ? r.value : r.value != null ? [r.value] : [];
+        if (!ids.length || (f.type === 'multi' ? sameSet(r.value, base.value) : r.value === base.value)) return;
+        ids.forEach(function (id) { var w = LYRIC_WORD[k][id]; if (w) add(p[0], w[0], w[1]); });
+      });
+    });
+    // 和声出现的段落：这一段没有单独设叠唱时，写一个“layered vocals”
+    var hs = R.fields.harmonySections;
+    hs.parts.filter(function (x) { return x.written; }).forEach(function (x) {
+      var has = (out[x.value] || []).some(function (w) { return /vocal|harmon|response/.test(w[0]); });
+      if (!has) add(x.value, 'layered vocals', '叠唱 / 和声');
+    });
+    var H = {};
+    Object.keys(out).forEach(function (part) {
+      var keep = [], used = 0;
+      out[part].forEach(function (w) { if (used + w[0].length + 2 <= LYRIC_CHARS + 2) { used += w[0].length + 2; keep.push(w); } });
+      if (keep.length) H[part] = { en: keep.map(function (w) { return w[0]; }).join(', '), zh: keep.map(function (w) { return w[1]; }).join('、') };
+    });
+    return H;
+  }
+
   // ---------- 6. 矛盾提示（只提示，不拦） ----------
 
   var CLASH = [
@@ -648,8 +714,8 @@
     if (v('width') === 'centered' && v('stack').length) warn(['width', 'stack'], '叠唱宽度是居中单轨，却选了叠法（' + valueZh(BY_ID.stack, v('stack')) + '）。');
     if (v('delay') === 'none' && v('reverb') === 'dry' && has('texture', 'airy')) warn(['texture', 'reverb'], '空灵的音色通常靠混响或延迟撑出来，这里两样都是干的。');
     // 声部和男女、声部和量到的音域
-    var vt = v('voiceType'), g = GENDER_OF[vt], vocal = R.vocal === 'male' || R.vocal === 'female' ? R.vocal : R.gender;
-    if (g && vocal && g !== vocal) warn(['voiceType'], '声部选了' + valueZh(BY_ID.voiceType, vt) + '，人声却是' + (vocal === 'male' ? '男声' : '女声') + (R.vocal === vocal ? '（你选的）' : '（自动判断）') + '。');
+    // 声部和男声 / 女声对不上的选择在 resolve 里就不生效了，这里只看声部和音域
+    var vt = v('voiceType');
     var lo = v('lowNote'), hi = v('highNote'), sp = TYPE_SPAN[vt];
     if (sp && lo != null && hi != null && (lo < sp[0] - 2 || hi > sp[1] + 2)) {
       warn(['voiceType', 'lowNote', 'highNote'], '音域 ' + noteZh(lo) + '–' + noteZh(hi) + ' 超出了' + valueZh(BY_ID.voiceType, vt) + '通常的 ' + noteZh(sp[0]) + '–' + noteZh(sp[1]) + '。');
@@ -735,7 +801,8 @@
         id: c.id, label: c.label, hint: c.hint, fields: c.fields.map(function (f) {
           var r = R.fields[f.id], a = r.auto, o = {
             id: f.id, label: f.label, type: f.type, control: f.type === 'note' ? 'note' : f.control || (f.type === 'level' ? 'steps' : 'chips'), part: f.part || null, base: f.base || null,
-            choices: f.choices ? f.choices.map(function (x) { return { id: x.id, zh: x.zh }; }) : null, value: r.value, origin: r.origin, written: r.written, measurable: !!f.measurable, auto: null
+            choices: f.choices ? (f.id === 'voiceType' ? voiceTypes(R.voiceGender) : f.choices).map(function (x) { return { id: x.id, zh: x.zh }; }) : null,
+            value: r.value, origin: r.origin, written: r.written, measurable: !!f.measurable, auto: null, core: f.core != null ? f.core : null
           };
           if (f.type === 'multi') {
             if (a) o.auto = a.parts.map(function (p) { return { value: p.value, zh: choiceOf(f, p.value).zh, confidence: p.confidence, level: p.level, levelZh: LEVEL_ZH[p.level], plain: !!p.plain, text: p.text, sourceZh: SOURCE_ZH[p.source] }; });
@@ -753,7 +820,7 @@
     var notes = [];
     for (var m = NOTE_MIN; m <= NOTE_MAX; m++) notes.push({ midi: m, name: nm(m) });
     return {
-      categories: cats, counts: counts, rap: R.rap, notes: notes, warnings: R.warnings.map(function (w) { return { fields: w.fields, zh: w.zh }; }),
+      categories: cats, counts: counts, rap: R.rap, duet: R.vocal === 'duet', notes: notes, warnings: R.warnings.map(function (w) { return { fields: w.fields, zh: w.zh }; }),
       rows: R.entries.map(function (e) {
         return { id: e.id, cat: e.catLabel, label: e.label, value: e.valueZh, en: e.phrase ? e.phrase.en : '', zh: e.phrase ? e.phrase.zh : '', origin: e.origin, user: e.user, written: e.written, plain: e.plain, core: e.isCore,
           confidence: e.confidence, level: levelOf(e.confidence), detail: e.detail };
@@ -777,7 +844,7 @@
 
   var api = {
     SCHEMA: SCHEMA, FIELDS: FIELDS, BY_ID: BY_ID, NOTE_FIELDS: NOTE_FIELDS, NOTE_MIN: NOTE_MIN, NOTE_MAX: NOTE_MAX, BUDGET: BUDGET, CORE_CHARS: CORE_CHARS,
-    clean: clean, migrate: migrate, isEmpty: isEmpty, auto: auto, resolve: resolve, pick: pick, phraseOf: phraseOf, view: view,
+    clean: clean, migrate: migrate, isEmpty: isEmpty, auto: auto, resolve: resolve, pick: pick, phraseOf: phraseOf, view: view, lyricHints: lyricHints, voiceGender: voiceGender,
     toPreset: toPreset, cleanPreset: cleanPreset, addPreset: addPreset, valueZh: function (id, v) { return BY_ID[id] ? valueZh(BY_ID[id], v) : ''; }, applyPreset: applyPreset, suggestName: suggestName, presetSummary: presetSummary, levelOf: levelOf
   };
   T.vocalprofile = api;
