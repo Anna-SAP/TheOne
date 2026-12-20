@@ -258,28 +258,30 @@
     return plan.concat([{ id: 'udio', wide: true }, { id: 'musicful', wide: true }, { id: 'lyricsRich', wide: false }, { id: 'lyricsBare', wide: false }]);
   }
 
-  // 同一首歌可以改选主唱。退出人声模式时清空人工校对，避免下次打开时带回旧描述。
-  function voiceDetailsFor(vocal, current) {
-    return vocal === 'male' || vocal === 'female' || vocal === 'duet' ? current || {} : null;
-  }
+  // 人声画像的词表和校验在 vocalprofile.js；Node 里测的时候直接 require
+  var VP = (function () {
+    var root = typeof self !== 'undefined' ? self : globalThis;
+    return (root.TheOne && root.TheOne.vocalprofile) || (typeof require === 'function' ? require('./vocalprofile.js') : null);
+  })();
 
   var VOCAL_CHOICES = [['', '不写人声'], ['female', '女声'], ['male', '男声'], ['duet', '男女对唱'], ['instrumental', '纯音乐']];
 
   /**
-   * 历史记录里存的人声选择 → 现在的状态。只认当前词表里有的主唱和补充细节（prompt.VOICE_DETAILS），
-   * 不认得的（旧版本的选项、手改过的文件）一律丢掉；和点选时一样，只有主唱是女声 / 男声 / 对唱才有补充细节
+   * 历史记录里存的人声选择 → 现在的状态。只认当前词表里有的主唱和画像取值，
+   * 不认得的（旧版本的选项、手改过的文件）一律丢掉。旧版记录里的“补充人声细节”（五个单选）换算成画像里的对应项。
+   * 画像的选择跟着这首歌存着；它生不生效（要选了女声 / 男声 / 对唱，或者分出了人声轨）由 prompt.write 判断
    */
-  function restoreChoices(c, fields) {
+  function restoreChoices(c) {
     c = c && typeof c === 'object' ? c : {};
     var vocal = VOCAL_CHOICES.some(function (x) { return x[0] && x[0] === c.vocal; }) ? c.vocal : '';
-    var details = voiceDetailsFor(vocal, null);
-    var given = c.voiceDetails && typeof c.voiceDetails === 'object' ? c.voiceDetails : {};
-    if (details) (fields || []).forEach(function (f) {
-      var v = given[f.id];
-      if (typeof v === 'string' && (f.choices || []).some(function (x) { return x.id === v; })) details[f.id] = v;
-    });
-    return { vocal: vocal, voiceDetails: details };
+    var profile = VP.clean(c.voiceProfile);
+    if (VP.isEmpty(profile) && c.voiceDetails) profile = VP.migrate(c.voiceDetails);
+    return { vocal: vocal, voiceProfile: profile };
   }
+  /** 画像里你动过几项 */
+  function profileCount(c) { return Object.keys(restoreChoices(c).voiceProfile).length; }
+  /** 画像的一项在提示词里归到哪一条：四个音高并成“音域”一条，主歌 / 副歌的三项各并成一条 */
+  function profileEntryId(id) { return VP.NOTE_FIELDS.indexOf(id) >= 0 ? 'range' : /^(verse|chorus)\./.test(id) ? id.split('.')[0] : id; }
 
   /** 历史记录列表上那一行的摘要：和结果页顶上那一栏同样的速度、调、曲风写法 */
   function summaryOf(res, w) {
@@ -303,9 +305,9 @@
     parts.push(e && e.source && e.source.kind === 'demo' ? '示例' : s.stems ? '分轨' : '整曲分析');
     var vocal = VOCAL_CHOICES.filter(function (x) { return x[0] && x[0] === c.vocal; })[0];
     if (vocal) {
-      var n = c.voiceDetails && typeof c.voiceDetails === 'object' ? Object.keys(c.voiceDetails).length : 0;
-      parts.push(vocal[1] + (n ? '，补充 ' + n + ' 项' : ''));
-    }
+      var n = profileCount(c);
+      parts.push(vocal[1] + (n ? '，画像改了 ' + n + ' 项' : ''));
+    } else if (profileCount(c)) parts.push('人声画像改了 ' + profileCount(c) + ' 项');
     return parts.join(' · ');
   }
 
@@ -437,6 +439,7 @@
 
   // 依据表的“类别”一栏：prompt.js 里每个 group 都要有中文名
   var GROUP_ZH = {
+    profile: '人声画像',
     genre: '曲风', tempo: '速度', key: '调', mood: '情绪', rhythm: '鼓与律动', sound: '音色与制作', form: '结构与和声', vocal: '人声',
     melody: '旋律', instrument: '配器', space: '空间与效果', arrange: '编曲', elevate: '升华版',
     // 分轨之后多出来的几类（evidence.js 里没有单独指定类别的结论，类别就是它所在的分区）
@@ -551,7 +554,7 @@
     chooseFile: chooseFile, plainClick: plainClick, sectionNamer: sectionNamer, ROLE_ZH: ROLE_ZH, ROLE_ZH_EDM: ROLE_ZH_EDM,
     noteName: noteName, arrCellText: arrCellText, arrangementModel: arrangementModel, arrangementCaption: arrangementCaption,
     melodyModel: melodyModel, melodyLabel: melodyLabel, markPhrases: markPhrases, splitStyle: splitStyle, elevateDiff: elevateDiff, stageText: stageText, GROUP_ZH: GROUP_ZH, LAYERS: LAYERS,
-    chartDensity: chartDensity, cardPlan: cardPlan, voiceDetailsFor: voiceDetailsFor,
+    chartDensity: chartDensity, cardPlan: cardPlan, profileCount: profileCount, profileEntryId: profileEntryId,
     VOCAL_CHOICES: VOCAL_CHOICES, restoreChoices: restoreChoices, summaryOf: summaryOf, historyMeta: historyMeta, exportPrompts: exportPrompts,
     sepStageText: sepStageText, sepRatio: sepRatio, separationNotice: separationNotice, findingGroups: findingGroups, evidenceSpan: evidenceSpan, evidencePlay: evidencePlay
   };
@@ -576,7 +579,7 @@
   var TITLES = { one: 'THE ONE 爆款试听室', s2p: 'Song2Prompt · THE ONE' };
 
   // track.record：这一首在历史记录里的 id（存进去以后才有）；track.saved：从历史记录打开时那一条的小记录
-  var state = { busy: false, seq: 0, track: null, res: null, vocal: '', voiceDetails: null, hosts: null, briefOpen: false, entries: null, histOk: !!H };
+  var state = { busy: false, seq: 0, track: null, res: null, vocal: '', voiceProfile: {}, pui: { cats: {}, parts: {} }, hosts: null, briefOpen: false, entries: null, histOk: !!H };
 
   // ---------- 两个模块之间切换（#song2prompt） ----------
 
@@ -691,7 +694,8 @@
     extraNote = extraNote || '';
     setBusy(true);
     state.vocal = '';  // 人声是给这一首选的，换歌就清空
-    state.voiceDetails = null;
+    state.voiceProfile = {};  // 画像也是给这一首选的；想带到下一首，存成预设
+    state.pui = { cats: {}, parts: {} };
     state.briefOpen = false;
     ui.stopPlayback();
     el.result.hidden = true;
@@ -1027,8 +1031,10 @@
           return h('li', {}, [btn, e.zh ? h('span', { text: e.zh }) : null]);
         });
         var meas = (r.measureList || []).map(function (m) { return h('li', {}, [h('span', { class: 'find-k', text: m.label }), ' ', h('b', { class: 'num', text: m.text })]); });
-        var conf = [h('b', { class: 'find-level', text: r.levelZh + ' ' + r.confidence.toFixed(2) }), h('span', { text: r.sourceZh || '' })];
-        if (r.level === 'low' || r.muted) conf.push(h('span', { class: 'find-out', text: '不进提示词' }));
+        // 人声画像的各项：来源写成“自动测量 / 用户选择”，自动测量的数值在测量值那一栏
+        var from = !r.profile ? r.sourceZh || '' : r.origin === 'user' ? '用户选择' : r.origin === 'confirmed' ? '用户选择（和自动测量一致）' : '自动测量 · ' + (r.sourceZh || '');
+        var conf = [h('b', { class: 'find-level', text: r.levelZh + ' ' + r.confidence.toFixed(2) }), h('span', { text: from })];
+        if (r.level === 'low' || r.muted || (r.profile && !r.inPrompts)) conf.push(h('span', { class: 'find-out', text: '不进提示词' }));
         return h('tr', { class: 'is-' + r.level + (r.user ? ' is-user' : '') }, [
           h('th', { scope: 'row', class: 'find-topic', text: r.topic }),
           h('td', { class: 'find-claim' }, [h('p', { text: r.claim })].concat((r.caveats || []).map(function (c) { return h('p', { class: 'find-caveat', text: '注意：' + c }); }))),
@@ -1047,33 +1053,249 @@
     return box;
   }
 
-  /** 选项和输出共用 prompt 的词表。没有确认的项目留空。 */
-  /** 补充人声细节：从历史记录打开时，下拉框回到存着的选择；选过东西的话一打开就是展开的 */
-  function voicePanel() {
-    var summary = h('summary');
-    var label = function () {
-      var count = Object.keys(state.voiceDetails || {}).length;
-      summary.textContent = '补充人声细节（' + (count ? '已选 ' + count + ' 项' : '可选') + '）';
-      return count;
-    };
-    var fields = prompt.VOICE_DETAILS.map(function (field) {
-      var select = h('select', { name: field.id }, [h('option', { value: '', text: '不指定' })].concat(
-        field.choices.map(function (c) { return h('option', { value: c.id, text: c.zh }); })
-      ));
-      if (state.voiceDetails && state.voiceDetails[field.id]) select.value = state.voiceDetails[field.id];
-      select.addEventListener('change', function () {
-        if (select.value) state.voiceDetails[field.id] = select.value;
-        else delete state.voiceDetails[field.id];
-        label();
-        saveChoices(renderPrompts());
+  // ---------- 人声画像 ----------
+
+  // 预设存在这台设备的浏览器里（localStorage），只有类目取值，没有音频、音高和测量值
+  var PRESET_KEY = 'theone.s2p.voicePresets', PRESET_LIMIT = 24;
+  function loadPresets() {
+    try {
+      var a = JSON.parse(window.localStorage.getItem(PRESET_KEY) || '[]');
+      return (Array.isArray(a) ? a : []).map(VP.cleanPreset).filter(Boolean).slice(0, PRESET_LIMIT);
+    } catch (e) { return []; }
+  }
+  function storePresets(list) {
+    try { window.localStorage.setItem(PRESET_KEY, JSON.stringify(list)); return true; } catch (e) { return false; }
+  }
+
+  /** 改画像里的一项：v 是 undefined 表示回到自动测量（没有测量就是留空），'' / [] 表示这一项不写 */
+  function setField(id, v) {
+    var p = Object.assign({}, state.voiceProfile || {});
+    if (v === undefined) delete p[id]; else p[id] = v;
+    state.voiceProfile = VP.clean(p);
+    saveChoices(renderPrompts());
+  }
+
+  /** 重画画像面板：焦点回到同一个控件上（它没了就回到同一项的第一个控件），折叠状态记在 state.pui 里 */
+  function renderProfile(w) {
+    var host = state.hosts && state.hosts.profile;
+    if (!host) return;
+    var a = document.activeElement, key = a && host.contains(a) ? a.getAttribute('data-k') : null;
+    host.textContent = '';
+    host.appendChild(profilePanel(w));
+    if (!key) return;
+    var again = null;
+    host.querySelectorAll('[data-k]').forEach(function (n) { if (!again && n.getAttribute('data-k') === key) again = n; });
+    if (!again) host.querySelectorAll('[data-f]').forEach(function (n) { if (!again && n.getAttribute('data-f') === key.split(':')[0]) again = n.querySelector('[data-k]'); });
+    if (again) again.focus({ preventScroll: true });
+  }
+
+  var ORIGIN_BADGE = { auto: '自动测量', user: '你选的', confirmed: '你确认了', cleared: '你清空了' };
+  var PRESET_NOTE = '预设只存特质的选项（比如「温暖、清澈、男高音、轻颤音」），不存音高、测量值和任何音频数据：它描述的是一类声音，不是谁的声纹，也做不了声音克隆。存在这台设备的浏览器里；套用到另一首歌时，音域仍按那首歌自己的测量。';
+
+  function profilePanel(w) {
+    var P = w.profile, pui = state.pui, presets = loadPresets();
+    var box = h('section', { class: 'profile', 'aria-label': '人声画像' });
+    var rerender = function () { renderProfile(w); };
+    var btn = function (text, key, fn) { return h('button', { class: 'pf-act', type: 'button', 'data-k': key, text: text, onclick: fn }); };
+    var say = function (text) { pui.msg = text; announce(text); };
+
+    function presetBar() {
+      var kids = [h('span', { class: 'preset-label', text: '预设' })];
+      presets.forEach(function (p, i) {
+        kids.push(h('span', { class: 'preset' }, [
+          h('button', { class: 'chip', type: 'button', 'data-k': 'preset:' + i, title: VP.presetSummary(p), 'aria-label': '套用预设「' + p.name + '」：' + VP.presetSummary(p), text: p.name, onclick: function () {
+            state.voiceProfile = VP.applyPreset(p);
+            // 这首歌还没选人声、也没有人声轨：预设里记着男声 / 女声就一起选上，不然画像不生效
+            if (!P && p.vocal) { state.vocal = p.vocal; if (state.syncVocal) state.syncVocal(); }
+            say('已套用预设「' + p.name + '」。' + (!P && !p.vocal ? '这个预设没有记男声还是女声：先在上面选人声，画像才生效。' : '音域仍按这首歌自己的测量。'));
+            saveChoices(renderPrompts());
+          } }),
+          h('button', { class: 'preset-del', type: 'button', 'data-k': 'preset-del:' + i, 'aria-label': '删除预设「' + p.name + '」', text: '×', onclick: function () {
+            if (!window.confirm('删掉预设「' + p.name + '」？')) return;
+            var rest = loadPresets().filter(function (x) { return x.name !== p.name; });
+            say(storePresets(rest) ? '已删掉预设「' + p.name + '」。' : '没能删掉：浏览器不让这个网站改存着的东西。');
+            rerender();
+          } })
+        ]));
       });
-      return h('label', {}, [h('span', { text: field.label }), select]);
+      if (!presets.length) kids.push(h('span', { class: 'preset-none', text: P ? '还没有存过。把现在这份画像起个名字存下来，下一首歌一点就套用。' : '还没有存过。' }));
+      var bar = h('div', { class: 'preset-bar' }, [h('div', { class: 'preset-list', role: 'group', 'aria-label': '人声画像预设' }, kids)]);
+      if (P) {
+        var input = h('input', { type: 'text', class: 'preset-name', maxlength: '30', 'aria-label': '预设的名字', placeholder: '给这把声音起个名字', value: pui.name != null ? pui.name : P.suggestedName, 'data-k': 'preset-name' });
+        input.addEventListener('input', function () { pui.name = input.value; });
+        var save = function () {
+          var p = P.preset ? VP.cleanPreset({ name: input.value, vocal: P.preset.vocal, traits: P.preset.traits }) : null;
+          if (!P.preset) say('画像里还没有可以存的特质：先选几项，或者等自动测量填上。');
+          else if (!p) say('先给预设起个名字。');
+          else {
+            var out = VP.addPreset(loadPresets(), p, PRESET_LIMIT);
+            say(storePresets(out.list) ? (out.replaced ? '已更新预设「' : '已存为预设「') + p.name + '」：' + Object.keys(p.traits).length + ' 项特质（' + VP.presetSummary(p) + (Object.keys(p.traits).length > 6 ? ' …' : '') + '）。'
+              : '没能存下来：浏览器不让这个网站存东西（可能开着无痕模式）。');
+          }
+          rerender();
+        };
+        input.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); save(); } });
+        bar.appendChild(h('div', { class: 'preset-save' }, [input, h('button', { class: 'btn btn-ghost', type: 'button', 'data-k': 'preset-save', text: '存为预设', onclick: save })]));
+      }
+      bar.appendChild(h('p', { class: 'preset-note', text: PRESET_NOTE }));
+      return bar;
+    }
+    function message() {
+      var m = pui.msg ? h('p', { class: 'profile-msg', text: pui.msg }) : null;
+      pui.msg = '';
+      return m;
+    }
+
+    if (!P) {
+      // 画像没生效：纯音乐什么都不出；没选人声（也没有人声轨）时说明怎么让它出现，存过预设的可以直接套用
+      if (state.vocal === 'instrumental') return box;
+      box.classList.add('is-off');
+      box.appendChild(h('p', { class: 'profile-off', text: '选了女声 / 男声 / 男女对唱以后，这里会出现人声画像：声部与音区、音色质地、唱法与技巧、叠唱与和声、制作与空间……你选的每一项都写进下面的提示词。' }));
+      if (presets.length) box.appendChild(presetBar());
+      var m0 = message();
+      if (m0) box.appendChild(m0);
+      return box;
+    }
+
+    var noteName = {}, byField = {}, inStyle = {};
+    P.notes.forEach(function (n) { noteName[n.midi] = n.name; });
+    P.categories.forEach(function (c) { c.fields.forEach(function (f) { byField[f.id] = f; }); });
+    (P.inStyle || []).forEach(function (id) { inStyle[id] = true; });
+    var hasValue = function (f) { return f.type === 'multi' ? f.value.length > 0 : f.value != null; };
+    var zhOf = function (f, id) { var c = (f.choices || []).filter(function (x) { return x.id === id; })[0]; return c ? c.zh : ''; };
+    var valueText = function (f) {
+      if (f.type === 'note') return f.value == null ? '' : noteName[f.value] || '';
+      return f.type === 'multi' ? f.value.map(function (id) { return zhOf(f, id); }).join('、') : f.value == null ? '' : zhOf(f, f.value);
+    };
+    var written = P.rows.filter(function (r) { return r.written; }).length;
+
+    // 标题行：预填了几项、你改了几项、写进提示词几条
+    var tools = [
+      btn('全部展开', 'all-open', function () { P.categories.forEach(function (c) { pui.cats[c.id] = true; }); rerender(); }),
+      btn('全部收起', 'all-close', function () { P.categories.forEach(function (c) { pui.cats[c.id] = false; }); rerender(); })
+    ];
+    if (P.counts.user) tools.push(btn('全部还原为自动测量', 'all-reset', function () { state.voiceProfile = {}; saveChoices(renderPrompts()); }));
+    box.appendChild(h('div', { class: 'profile-head' }, [
+      h('h3', { text: '人声画像' }),
+      h('p', { class: 'profile-sum num', text: '自动测量预填 ' + P.counts.auto + ' 项 · 你改了 ' + P.counts.user + ' 项 · 写进提示词 ' + written + ' 条' }),
+      h('div', { class: 'profile-tools' }, tools)
+    ]));
+    box.appendChild(h('p', { class: 'profile-hint', text: (P.counts.auto
+      ? '量得到的（音域、颤音、气声、叠唱宽度、混响尾巴……）已经预填，带着置信度和数值；量不准的（情绪、口音、麦克风距离……）留空，不猜。带 ● 的选项是自动测量的值。'
+      : '这一首没有量到可以预填的人声读数（没有分出人声轨，或者人声轨上的读数不够可靠），所以每一项都留空，不猜。') +
+      '你选的以你为准，下面的提示词马上跟着改；每一项的来源也写在「逐项结论与证据」里。' }));
+
+    // 矛盾提示：只提示，照你选的写
+    if (P.warnings.length) {
+      box.appendChild(h('div', { class: 'profile-warn', role: 'status' }, [
+        h('p', { class: 'profile-warn-title', text: '有 ' + P.warnings.length + ' 处可能互相矛盾。只是提示，不拦：提示词照你选的写。' }),
+        h('ul', {}, P.warnings.map(function (x) { return h('li', { text: x.zh }); }))
+      ]));
+    }
+    var warned = {};
+    P.warnings.forEach(function (x) { x.fields.forEach(function (id) { warned[id] = true; }); });
+
+    function chip(f, c, on, fn) {
+      var measured = f.auto && (Array.isArray(f.auto) ? f.auto.some(function (p) { return p.value === c.id; }) : f.auto.value === c.id);
+      return h('button', { class: 'chip' + (measured ? ' is-measured' : ''), type: 'button', 'aria-pressed': String(on), 'data-k': f.id + ':' + c.id, 'aria-label': measured ? c.zh + '（自动测量的值）' : null, text: c.zh, onclick: fn });
+    }
+    function fieldRow(f) {
+      var k = f.id, lid = 'pf-' + k.replace('.', '-'), ctl;
+      if (f.control === 'note') {
+        ctl = h('select', { 'data-k': k, 'aria-labelledby': lid }, [h('option', { value: '', text: '不指定' })].concat(P.notes.map(function (n) { return h('option', { value: String(n.midi), text: n.name }); })));
+        ctl.value = f.value == null ? '' : String(f.value);
+        ctl.addEventListener('change', function () { setField(k, ctl.value === '' ? (f.auto ? '' : undefined) : +ctl.value); });
+      } else if (f.type === 'multi') {
+        ctl = h('div', { class: 'pf-chips' }, f.choices.map(function (c) {
+          var on = f.value.indexOf(c.id) >= 0;
+          return chip(f, c, on, function () {
+            var next = on ? f.value.filter(function (x) { return x !== c.id; }) : f.value.concat([c.id]);
+            setField(k, next.length || f.auto ? next : undefined);
+          });
+        }));
+      } else {
+        var chips = f.choices.map(function (c) { return chip(f, c, f.value === c.id, function () { setField(k, f.value === c.id ? (f.auto ? '' : undefined) : c.id); }); });
+        if (f.control === 'slider') {
+          // 连续量：滑杆拖到哪一档就是哪一档；下面的刻度也能直接点
+          var idx = f.choices.map(function (c) { return c.id; }).indexOf(f.value);
+          var range = h('input', { type: 'range', class: 'pf-range' + (idx < 0 ? ' is-unset' : ''), min: '0', max: String(f.choices.length - 1), step: '1', value: String(Math.max(0, idx)),
+            'aria-labelledby': lid, 'aria-valuetext': idx < 0 ? '未指定' : f.choices[idx].zh, 'data-k': k });
+          range.addEventListener('input', function () { range.setAttribute('aria-valuetext', f.choices[+range.value].zh); range.classList.remove('is-unset'); });
+          range.addEventListener('change', function () { setField(k, f.choices[+range.value].id); });
+          ctl = h('div', { class: 'pf-slider' }, [range, h('div', { class: 'pf-ticks' }, chips)]);
+        } else ctl = h('div', { class: f.control === 'steps' ? 'pf-seg' : 'pf-chips' }, chips);
+      }
+      // 来源、置信度、数值；自动测量但没写进提示词的可以确认，写了的可以拿掉，你动过的可以还原
+      var status = f.status;
+      if (f.part && f.origin === 'none') status = '继承全曲设置' + (hasValue(byField[f.base]) ? '（' + valueText(byField[f.base]) + '）' : '（全曲这一项也没指定）');
+      else if (f.type !== 'note' && !f.part && hasValue(f) && f.written && !inStyle[profileEntryId(k)]) status += ' · 写进了制作人描述；Suno 完整版按字符预算（或矛盾检查）没排进';
+      var unwritten = f.origin === 'auto' && (f.type === 'multi' ? f.auto.some(function (p) { return p.plain || p.level === 'low'; }) : !f.written);
+      var acts = [];
+      if (unwritten) acts.push(btn('确认，写进提示词', k + ':confirm', function () { setField(k, f.type === 'multi' ? f.value.slice() : f.value); }));
+      if (f.origin === 'auto' && f.written) acts.push(btn('这一项不写', k + ':clear', function () { setField(k, f.type === 'multi' ? [] : ''); }));
+      if (f.origin === 'user' || f.origin === 'confirmed' || f.origin === 'cleared') acts.push(btn(f.auto ? '还原为自动测量' : '清除', k + ':reset', function () { setField(k, undefined); }));
+      return h('div', { class: 'pf is-' + f.origin + (warned[k] ? ' is-warned' : ''), role: 'group', 'aria-labelledby': lid, 'data-f': k }, [
+        h('div', { class: 'pf-head' }, [
+          h('span', { class: 'pf-label', id: lid, text: f.label }),
+          f.origin !== 'none' ? h('span', { class: 'pf-badge is-' + f.origin, text: ORIGIN_BADGE[f.origin] + (f.origin === 'auto' && !f.written ? ' · 未写入' : '') }) : null,
+          warned[k] ? h('span', { class: 'pf-badge is-warn', text: '见上面的提示' }) : null
+        ]),
+        ctl,
+        h('p', { class: 'pf-status', text: status }),
+        acts.length ? h('div', { class: 'pf-acts' }, acts) : null
+      ]);
+    }
+    /** 类目那一行的摘要：现在的取值，一眼看完不用展开 */
+    function catSummary(c) {
+      var parts = [];
+      if (c.id === 'voice') {
+        var g = function (id) { return byField[id].value; }, nm = function (id) { return noteName[g(id)]; };
+        if (g('voiceType') != null) parts.push(valueText(byField.voiceType));
+        if (g('lowNote') != null && g('highNote') != null) parts.push(nm('lowNote') + '–' + nm('highNote'));
+        if (g('coreLow') != null && g('coreHigh') != null) parts.push('核心 ' + nm('coreLow') + '–' + nm('coreHigh'));
+      } else c.fields.forEach(function (f) { if (hasValue(f)) parts.push(f.summary); });
+      return parts.join(' · ');
+    }
+
+    P.categories.forEach(function (c) {
+      var kids = [h('p', { class: 'profile-cat-hint', text: c.hint })];
+      if (c.id === 'sections') {
+        // 主歌、副歌：默认继承全曲设置，要单独设才展开
+        [['verse', '主歌'], ['chorus', '副歌']].forEach(function (pt) {
+          var fs = c.fields.filter(function (f) { return f.part === pt[0]; }), any = fs.some(function (f) { return f.origin !== 'none'; }), open = any || !!pui.parts[pt[0]];
+          kids.push(h('div', { class: 'pf-part' + (open ? ' is-open' : '') }, [
+            h('div', { class: 'pf-part-head' }, [
+              h('b', { text: pt[1] }),
+              h('span', { text: open ? '单独设置：和全曲相同的不重复写' : '继承全曲设置' }),
+              btn(open ? '恢复继承全曲' : pt[1] + '单独设置', 'part:' + pt[0], function () {
+                pui.parts[pt[0]] = !open;
+                if (!open || !any) return rerender();
+                var p = Object.assign({}, state.voiceProfile);
+                fs.forEach(function (f) { delete p[f.id]; });
+                state.voiceProfile = VP.clean(p);
+                saveChoices(renderPrompts());
+              })
+            ])
+          ].concat(open ? [h('div', { class: 'pf-grid' }, fs.map(fieldRow))] : [])));
+        });
+      } else kids.push(h('div', { class: 'pf-grid' + (c.id === 'voice' ? ' is-voice' : '') }, c.fields.map(fieldRow)));
+      var nAuto = c.fields.filter(function (f) { return f.origin === 'auto'; }).length, nUser = c.fields.filter(function (f) { return f.origin !== 'auto' && f.origin !== 'none'; }).length;
+      var sum = catSummary(c);
+      var det = h('details', { class: 'profile-cat' + (c.fields.some(function (f) { return warned[f.id]; }) ? ' is-warned' : '') }, [
+        h('summary', { 'data-k': 'cat:' + c.id }, [
+          h('span', { class: 'profile-cat-name', text: c.label }),
+          h('span', { class: 'profile-cat-val' + (sum ? '' : ' is-empty'), text: sum || '未指定' }),
+          nAuto || nUser ? h('span', { class: 'profile-cat-n num', text: (nAuto ? '自动 ' + nAuto : '') + (nAuto && nUser ? ' · ' : '') + (nUser ? '你选 ' + nUser : '') }) : null
+        ])
+      ].concat(kids));
+      det.open = !!pui.cats[c.id];
+      det.addEventListener('toggle', function () { pui.cats[c.id] = det.open; });
+      box.appendChild(det);
     });
-    var box = h('details', { class: 'voice-details' }, [
-      summary, h('p', { text: '只选你能确认的细节。下方依据表会标明哪些词来自你的选择。' }),
-      h('div', { class: 'voice-fields' }, fields)
-    ]);
-    if (label()) box.open = true;
+
+    box.appendChild(presetBar());
+    var m1 = message();
+    if (m1) box.appendChild(m1);
     return box;
   }
 
@@ -1081,35 +1303,24 @@
     var box = h('div', { class: 'vocal-pick', role: 'group', 'aria-label': '人声' });
     // 分了轨：男声 / 女声是自动判断的，第一个选项就是“按自动判断”；没分轨：人声要你来确认
     box.appendChild(h('span', { class: 'vocal-label', text: auto ? '人声（自动判断，可以改）' : '人声（手动确认）' }));
-    var panel = null;
+    var sync = function () { buttons.forEach(function (b, i) { b.setAttribute('aria-pressed', String(state.vocal === VOCAL_CHOICES[i][0])); }); };
     var buttons = VOCAL_CHOICES.map(function (c) {
       return h('button', {
         class: 'chip', type: 'button', 'aria-pressed': String(state.vocal === c[0]), text: auto && c[0] === '' ? '按自动判断' : c[1],
         onclick: function () {
           if (state.vocal === c[0]) return;
+          // 画像里选过的东西留着：换回有人声的选项时还在（不生效的时候 prompt.write 不会用它）
           state.vocal = c[0];
-          state.voiceDetails = voiceDetailsFor(state.vocal, state.voiceDetails);
-          buttons.forEach(function (btn, i) { btn.setAttribute('aria-pressed', String(state.vocal === VOCAL_CHOICES[i][0])); });
-          if (state.voiceDetails && !panel && prompt.VOICE_DETAILS && prompt.VOICE_DETAILS.length) {
-            panel = voicePanel();
-            box.appendChild(panel);
-          } else if (!state.voiceDetails && panel) {
-            panel.remove();
-            panel = null;
-          }
+          sync();
           saveChoices(renderPrompts());
         }
       });
     });
-    buttons.forEach(function (btn) { box.appendChild(btn); });
+    state.syncVocal = sync;   // 套用预设时预设会带着男声 / 女声一起选上
+    buttons.forEach(function (b) { box.appendChild(b); });
     box.setAttribute('aria-describedby', 's2p-vocal-hint');
     box.appendChild(h('p', { id: 's2p-vocal-hint', class: 'vocal-hint',
       text: (auto ? '' : '按主唱选择。同一人叠唱或加和声时，仍选单人主唱。') + (hint || '') }));
-    // 从历史记录打开、当时选了主唱：补充细节的面板一开始就在
-    if (state.voiceDetails && prompt.VOICE_DETAILS && prompt.VOICE_DETAILS.length) {
-      panel = voicePanel();
-      box.appendChild(panel);
-    }
     return box;
   }
 
@@ -1319,7 +1530,7 @@
   }
 
   function writePrompts() {
-    return prompt.write(state.res, { vocal: state.vocal || undefined, voiceDetails: state.voiceDetails || undefined });
+    return prompt.write(state.res, { vocal: state.vocal || undefined, voiceProfile: state.voiceProfile || undefined });
   }
 
   function render() {
@@ -1352,13 +1563,13 @@
     body.appendChild(noticeBox(w, res, track));
 
     // 2. 提示词
-    var promptHost = h('div');
+    var promptHost = h('div'), profileHost = h('div', { id: 's2p-profile' });
     body.appendChild(h('section', { class: 'block', 'aria-labelledby': 's2p-h-prompts' }, [
       h('div', { class: 'block-head' }, [
         h('h2', { id: 's2p-h-prompts', text: '提示词' }),
-        h('p', { text: '先看「制作人描述」，再按需要复制 Suno、Udio 或 Musicful 提示词。想逐段核对编曲，可以展开「完整描述」。' })
+        h('p', { text: '先确认人声和人声画像，再看「制作人描述」，按需要复制 Suno、Udio 或 Musicful 提示词。想逐段核对编曲，可以展开「完整描述」。' })
       ]),
-      h('div', { id: 's2p-prompts' }, [vocalPicker(w.vocalHint, w.evidence && w.evidence.mode === 'stems'), promptHost]),
+      h('div', { id: 's2p-prompts' }, [vocalPicker(w.vocalHint, w.evidence && w.evidence.mode === 'stems'), profileHost, promptHost]),
       h('p', { class: 's2p-live', role: 'status', 'aria-live': 'polite' })
     ]));
 
@@ -1394,7 +1605,7 @@
     ]));
 
     root.hidden = false;
-    state.hosts = { prompt: promptHost, tag: tagHost, tagNote: tagNote, find: findHost, blocks: list };
+    state.hosts = { prompt: promptHost, profile: profileHost, tag: tagHost, tagNote: tagNote, find: findHost, blocks: list };
     renderPrompts(w);
 
     // 发起分析的按钮在听的时候被禁用，焦点掉到了 body：挪到结果的标题上，读屏从这儿接着念
@@ -1433,11 +1644,12 @@
     ui.energyChart(chartHost, { id: track.id, name: track.name, f: f }, { height: window.innerWidth < 600 ? 200 : 240, accent: true, bands: sections, track: track, play: listenTo });
   }
 
-  /** 重写卡片、结论表、依据表和解读块，保留人声控件的焦点与折叠状态 */
+  /** 重写人声画像、卡片、结论表、依据表和解读块，保留人声控件的焦点与折叠状态 */
   function renderPrompts(w) {
     if (!state.res || !state.hosts) return;
     if (!w) { w = writePrompts(); announce('提示词和依据表已更新'); }
     var promptHost = state.hosts.prompt, tagHost = state.hosts.tag, tagNote = state.hosts.tagNote;
+    renderProfile(w);
     promptHost.textContent = '';
     promptHost.appendChild(promptsSection(w));
     if (state.hosts.find) {
@@ -1450,7 +1662,7 @@
     tagHost.appendChild(tagTable(w));
     if (state.hosts.blocks) renderBlocks(state.hosts.blocks, w);
     tagNote.textContent = '下表列出 Suno Style 的描述词和依据。' +
-      (w.tags.some(function (t) { return t.user; }) ? '斜体行来自你的手动选择。' : '') +
+      (w.tags.some(function (t) { return t.user; }) ? '斜体行来自你的选择（人声和人声画像里你选的各项）。' : '') +
       (w.tags.some(function (t) { return t.group === 'elevate'; }) ? '类别写着「升华版」的几行只在升华版里：不是原曲的样子，是照着原曲量到的数往前推一步的建议。' : '');
     return w;
   }
@@ -1470,7 +1682,8 @@
   // ---------- 历史记录（存取在 history.js，这里是列表、打开、导出导入和试听） ----------
 
   function choicesNow() {
-    return { vocal: state.vocal || '', voiceDetails: state.voiceDetails ? Object.assign({}, state.voiceDetails) : null };
+    var p = VP.clean(state.voiceProfile);
+    return { vocal: state.vocal || '', voiceProfile: VP.isEmpty(p) ? null : p };
   }
   function sourceOf(track) {
     if (track.spec) return { kind: 'demo', name: track.spec.name };
@@ -1507,7 +1720,7 @@
     });
   }
 
-  /** 改了人声或补充细节：写回这一首的记录，下次打开还是这样 */
+  /** 改了人声或人声画像：写回这一首的记录，下次打开还是这样 */
   function saveChoices(w) {
     var track = state.track, id = track && track.record;
     if (!H || !id) return;
@@ -1530,18 +1743,18 @@
 
   /** 把存着的 res 和人声选择放回 state，走和听完时同一个 render：页面就是当时那一页 */
   function showRecord(e, res) {
-    var prev = { track: state.track, res: state.res, vocal: state.vocal, voiceDetails: state.voiceDetails, briefOpen: state.briefOpen };
-    var c = restoreChoices(e.choices, prompt.VOICE_DETAILS);
+    var prev = { track: state.track, res: state.res, vocal: state.vocal, voiceProfile: state.voiceProfile, pui: state.pui, briefOpen: state.briefOpen };
+    var c = restoreChoices(e.choices);
     var spec = e.source && e.source.kind === 'demo' ? demo.DEMOS.filter(function (d) { return d.name === e.source.name; })[0] : null;
     ui.stopPlayback();
     state.track = { id: 'h' + (++state.seq), name: e.name, record: e.id, saved: e, spec: spec || undefined, file: null };
-    state.res = res; state.vocal = c.vocal; state.voiceDetails = c.voiceDetails; state.briefOpen = false;
+    state.res = res; state.vocal = c.vocal; state.voiceProfile = c.voiceProfile; state.pui = { cats: {}, parts: {} }; state.briefOpen = false;
     el.file.hidden = true;
     try {
       render();
     } catch (err) {
       // 打不开（多半是旧版本存的数据，现在的代码读不了）：退回原来那一页
-      state.track = prev.track; state.res = prev.res; state.vocal = prev.vocal; state.voiceDetails = prev.voiceDetails; state.briefOpen = prev.briefOpen;
+      state.track = prev.track; state.res = prev.res; state.vocal = prev.vocal; state.voiceProfile = prev.voiceProfile; state.pui = prev.pui; state.briefOpen = prev.briefOpen;
       state.hosts = null;
       el.result.textContent = '';
       el.result.hidden = true;
@@ -1635,8 +1848,8 @@
       items = items.filter(function (it) { return it && it.entry && it.res; });
       if (!items.length) throw new Error('没有能导出的记录');
       var out = items.map(function (it) {
-        var c = restoreChoices(it.entry.choices, prompt.VOICE_DETAILS), o = { entry: it.entry, res: it.res };
-        try { o.prompts = exportPrompts(prompt.write(it.res, { vocal: c.vocal || undefined, voiceDetails: c.voiceDetails || undefined })); }
+        var c = restoreChoices(it.entry.choices), o = { entry: it.entry, res: it.res };
+        try { o.prompts = exportPrompts(prompt.write(it.res, { vocal: c.vocal || undefined, voiceProfile: c.voiceProfile })); }
         catch (err) { o.promptsError = errText(err); }
         return o;
       });

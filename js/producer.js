@@ -1,51 +1,9 @@
 /*
  * Song2Prompt：把同一首歌不同段落的测量放在一起比。
- * 不读文件名和元数据。人声细节只能从下列选项中确认，和声学推断分列。
+ * 不读文件名和元数据。人声的细节不在这里：见 vocalprofile.js（人声画像）。
  */
 (function (root) {
   'use strict';
-
-  function field(id, label, rows) {
-    return { id: id, label: label, choices: rows.map(function (r) { return { id: r[0], zh: r[1], en: r[2] }; }) };
-  }
-  var VOICE_DETAILS = [
-    field('language', '演唱语言', [
-      ['mandarin', '普通话', 'Mandarin'], ['mandarinEnglish', '普通话与英语', 'Mandarin and English'],
-      ['cantonese', '粤语', 'Cantonese'], ['english', '英语', 'English'],
-      ['japanese', '日语', 'Japanese'], ['korean', '韩语', 'Korean'], ['spanish', '西班牙语', 'Spanish']
-    ]),
-    field('delivery', '唱法', [
-      ['sung', '旋律演唱', 'melodic singing'], ['rap', '节奏说唱', 'rhythmic rap'],
-      ['melodicRap', '旋律说唱', 'conversational melodic rap'], ['belt', '强声演唱', 'powerful belting'],
-      ['soft', '轻声吟唱', 'soft, intimate singing'], ['singAndRap', '旋律演唱穿插说唱', 'singing interspersed with rap verses']
-    ]),
-    field('tone', '音色', [
-      ['bright', '明亮清澈', 'a clear, bright tone'], ['grainy', '明亮带砂感', 'a bright, grainy edge'],
-      ['warm', '温暖圆润', 'a warm, rounded tone'], ['breathy', '轻柔带气声', 'an airy, breathy tone'],
-      ['nasal', '明亮带鼻腔共鸣', 'a bright, slightly nasal tone'], ['husky', '低沉沙哑', 'a husky, low-set tone']
-    ]),
-    field('layers', '叠唱与和声', [
-      ['doubled', '同旋律叠唱', 'doubled vocal lines'], ['harmony', '多声部和声', 'stacked vocal harmonies'],
-      ['response', '应答式和声', 'call-and-response vocals'], ['unison', '齐唱式叠唱', 'layered unison chants']
-    ]),
-    field('adlibs', '即兴插句', [
-      ['spoken', '口语式插句', 'spoken ad-libs'], ['english', '英语插句', 'English ad-libs'],
-      ['sung', '旋律式插句', 'sung ad-libs']
-    ])
-  ];
-
-  function manualTags(opts) {
-    if (['male', 'female', 'duet'].indexOf(opts.vocal) < 0 || !opts.voiceDetails) return [];
-    var out = [];
-    VOICE_DETAILS.forEach(function (f) {
-      var c = f.choices.find(function (x) { return x.id === opts.voiceDetails[f.id]; });
-      if (!c) return;
-      var lang = f.id === 'language';
-      out.push({ en: c.en + (lang ? ' lyrics' : ''), zh: c.zh + (lang ? '演唱' : ''), why: '你选的' + f.label + '（人工确认）',
-        slot: 'vocal', group: 'vocal', voiceField: f.id, choice: c.id, user: true, pri: 85, short: lang || f.id === 'delivery' });
-    });
-    return out;
-  }
 
   function percent(x) { return Math.round(100 * x) + '%'; }
   function ascii(s) { return s.replace(/♭/g, 'b').replace(/♯/g, '#'); }
@@ -179,7 +137,7 @@
 
   function sectionTags(F, opts, posName) {
     var A = F.details, hw = F.primary.family === 'edm' ? 'drop' : 'chorus', hz = hw === 'drop' ? 'Drop' : '副歌';
-    var out = manualTags(opts);
+    var out = [];
     function add(id, en, zh, why, slot, group, pri) {
       out.push({ detail: id, en: en, zh: zh.replace(/，/g, '、'), why: why, slot: slot, group: group, pri: pri, short: pri >= 70 });
     }
@@ -262,7 +220,7 @@
     return out;
   }
 
-  var api = { VOICE_DETAILS: VOICE_DETAILS, inspect: inspect, addedKicks: addedKicks, loopText: loopText, sectionTags: sectionTags };
+  var api = { inspect: inspect, addedKicks: addedKicks, loopText: loopText, sectionTags: sectionTags };
   root.TheOne = root.TheOne || {};
   root.TheOne.producer = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

@@ -172,7 +172,9 @@ test('分轨之后：人声的结论落在这条歌声自己的数上（何时�
   assert.equal(p.source, 'vocal-stem');
   assert.equal(p.level, 'high');
   const r = byId(w, 'vocal.range');
-  assert.equal(r.tag, 'vocal range A4-A5');
+  // 音域的短语由人声画像出（词表映射），量到的数和证据留在这条结论上
+  assert.equal(r.tag, '');
+  assert.equal(byId(w, 'profile.range').tag, 'vocal range A4-A5');
   assert.deepEqual([Math.round(r.measures.lowMidi), Math.round(r.measures.highMidi)], [69, 81]);
   assert.equal(r.evidence.length, 2, '最高音和最低音各一处');
   const reg = byId(w, 'vocal.register');
@@ -264,8 +266,8 @@ test('制作人描述里的每一句都能追溯：整句的结论、Style 里�
     for (const s of ok.map(f => f.claimEn).sort((a, b) => b.length - a.length)) rest = rest.split(s).join('');
     for (const s of w.tags.map(t => t.en).sort((a, b) => b.length - a.length)) { rest = rest.split(s).join(''); rest = rest.split(s.charAt(0).toUpperCase() + s.slice(1)).join(''); }
     for (const s of ['Harmony — ', 'Vocals — ', 'Melody — ', 'Arrangement — ', 'Drums — ', 'Form — ', 'Space and mix — ', 'Details: ', 'Also measured on the full mix: ', 'Instruments: ',
-      'Melodic line (from the full mix): ', 'Lead line: ', '(confirmed by you)', 'Instrumental throughout (your choice).']) rest = rest.split(s).join('');
-    assert.equal(rest.replace(/[\s,.]/g, ''), '', `${name}: 描述里有追溯不到的内容：${rest}`);
+      'Melodic line (from the full mix): ', 'Lead line: ', '(confirmed by you)', 'Instrumental throughout (your choice).', 'Vocal profile, measured: ', 'Vocal profile, your choices: ']) rest = rest.split(s).join('');
+    assert.equal(rest.replace(/[\s,.;]/g, ''), '', `${name}: 描述里有追溯不到的内容：${rest}`);
     // 中文那一份段数相同
     assert.equal(w.prompts.producer.zh.split('\n').length, w.prompts.producer.en.split('\n').length, name);
     assert.ok(!CJK.test(w.prompts.producer.en), name);
@@ -328,14 +330,15 @@ test('串音计入置信度：伴奏漏进人声轨只会把读数往“更亮 /
   const q = tier => S => { S.quality = { vocShare: 0.3, ambShare: tier === 'fair' ? 0.1 : 0.21, sdr: tier === 'fair' ? 6.6 : 4.1, tier }; };
   const fair = prompt.write(await stemRes(q('fair'))), poor = prompt.write(await stemRes(q('poor')));
   const tone = byId(fair, 'vocal.tone');
-  assert.match(tone.tag, /bright/);
+  assert.match(byId(fair, 'profile.texture').tag, /bright/);
+  assert.ok(byId(fair, 'profile.texture').caveats.some(c => /只会把这个读数往这一边推/.test(c)), '画像里这一项带着它依据的那条结论的保留');
   assert.ok(tone.caveats.some(c => /只会把这个读数往这一边推/.test(c)), tone.caveats.join(' / '));
   // 一般：0.6 × 0.9；差：0.4 × 0.7
   assert.ok(Math.abs(tone.confidence - 0.54) < 0.011, `一般 ${tone.confidence}`);
   assert.ok(Math.abs(byId(poor, 'vocal.tone').confidence - 0.28) < 0.011, `差 ${byId(poor, 'vocal.tone').confidence}`);
   // 反方向的（收在正中）不受这一条影响：只按分离质量那一档算
   const layers = byId(fair, 'vocal.layers');
-  assert.match(layers.tag, /single centred/);
+  assert.match(byId(fair, 'profile.width').tag, /single centred/);
   assert.ok(!layers.caveats.some(c => /只会把这个读数往这一边推/.test(c)));
   assert.equal(layers.confidence, 0.8);
   // 伴奏轨里还听得出人声：乐器的结论打九折并写明；顶部的说明里列出漏了多少窗
@@ -662,11 +665,14 @@ test('人声的交付方式：声音类别模型在人声轨上听到的是说�
   };
   // 说话为主、音高稳：半说半唱
   let w = prompt.write(await stemRes(cls(0.3, 0.08, 0.02))), f = byId(w, 'vocal.delivery');
-  assert.equal(f.tag, 'melodic rap vocals, half-sung half-spoken delivery');
+  // 短语由人声画像的词表出：唱法 = 旋律说唱
+  assert.equal(byId(w, 'profile.delivery').tag, 'melodic rap');
+  assert.equal(byId(w, 'profile.delivery').source, 'model');
+  assert.ok(w.profile.rap, '检测到说唱：说唱专项出现');
   assert.equal(f.source, 'model');
   assert.ok(f.confidence <= 0.65 && f.level !== 'low', `${f.level} ${f.confidence}`);
   assert.ok(f.measures.speechProb === 0.3 && f.measures.singProb === 0.08 && f.measures.pitchedShare >= 0.4, JSON.stringify(f.measures));
-  assert.ok(w.prompts.suno.full.includes('melodic rap vocals, half-sung half-spoken delivery'));
+  assert.ok(w.prompts.suno.full.includes('melodic rap'));
   // 唱为主：不写交付方式
   assert.equal(byId(prompt.write(await stemRes(cls(0.05, 0.4, 0))), 'vocal.delivery'), undefined);
   // 说话的概率不到唱的 1.5 倍：还算唱
@@ -675,7 +681,7 @@ test('人声的交付方式：声音类别模型在人声轨上听到的是说�
   assert.equal(byId(prompt.write(await stemRes(S => { cls(0.3, 0.08, 0)(S); S.classes.vocal.forEach(c => { c.windows = 3; c.over = Math.min(c.over, 3); }); })), 'vocal.delivery'), undefined);
   // 模型直接听到说唱、稳住音高的时间又少：说唱
   w = prompt.write(await stemRes(S => { cls(0.2, 0.05, 0.25)(S); S.voice.range.noteSec = 0.2 * S.vocal.sung; }));
-  assert.equal(byId(w, 'vocal.delivery').tag, 'rapped vocals');
+  assert.equal(byId(w, 'profile.delivery').tag, 'rhythmic rap');
 });
 
 test('副歌人声更宽：每一遍副歌都比任何一段主歌宽、平均宽 2 dB 以上才写，写成量到的对比加“像是叠唱或加宽”；有一段主歌更宽就不写', async () => {
@@ -685,14 +691,15 @@ test('副歌人声更宽：每一遍副歌都比任何一段主歌宽、平均�
   };
   let w = prompt.write(await stemRes(roleW([-7.5, -7.8, -7.6], [-10.2, -10.4]))), f = byId(w, 'vocal.layers');
   assert.match(f.claim, /^人声整体的声像宽度普通（侧声道比中间低 10 dB），但每一遍副歌都比任何一段主歌宽（侧声道比中间低 7\.6 dB，主歌低 10\.3 dB；3 段副歌、2 段主歌）：副歌像是叠了几遍，或者加了加宽的效果。$/);
-  assert.equal(f.tag, 'wider, layered chorus vocals');
+  assert.equal(byId(w, 'profile.harmonySections').tag, 'layered vocals in the chorus');
   assert.deepEqual([f.measures.chorusSideDb, f.measures.verseSideDb, f.measures.chorusWiderDb, f.measures.chorusSections, f.measures.verseSections], [-7.6, -10.3, 2.7, 3, 2]);
   assert.ok(f.confidence <= 0.7, '量得到的是宽度差，“叠唱”是解读：置信度封顶');
   assert.ok(f.evidence.length >= 3 && f.evidence.every(e => /侧声道比中间低 \d+\.\d dB/.test(e.zh)), JSON.stringify(f.evidence));
-  assert.ok(w.prompts.suno.full.includes('wider, layered chorus vocals'));
+  assert.ok(w.prompts.suno.full.includes('layered vocals in the chorus'));
   // 有一段主歌和副歌一样宽：不是“每一遍副歌都更宽”
-  f = byId(prompt.write(await stemRes(roleW([-7.5, -7.8, -7.6], [-10.2, -7.4]))), 'vocal.layers');
-  assert.ok(!/每一遍副歌/.test(f.claim) && f.tag !== 'wider, layered chorus vocals', f.claim);
+  w = prompt.write(await stemRes(roleW([-7.5, -7.8, -7.6], [-10.2, -7.4])));
+  f = byId(w, 'vocal.layers');
+  assert.ok(!/每一遍副歌/.test(f.claim) && !byId(w, 'profile.harmonySections'), f.claim);
   // 只宽 1 dB：在噪声里，不写
   f = byId(prompt.write(await stemRes(roleW([-9.2, -9.3, -9.1], [-10.2, -10.4]))), 'vocal.layers');
   assert.ok(!/每一遍副歌/.test(f.claim), f.claim);
@@ -704,4 +711,157 @@ test('副歌人声更宽：每一遍副歌都比任何一段主歌宽、平均�
   const fb = byId(bleed, 'vocal.layers');
   assert.ok(fb.confidence < f.confidence || fb.confidence <= 0.5, `${fb.confidence}`);
   assert.ok(fb.caveats.some(c => /伴奏/.test(c)), JSON.stringify(fb.caveats));
+});
+
+// ---------- 人声画像：自动预填、用户改写、预算与“核心特质进前 200 字符” ----------
+
+const vprofile = require('../js/vocalprofile.js');
+const pfield = (w, id) => { for (const c of w.profile.categories) for (const f of c.fields) if (f.id === id) return f; };
+const ptags = (w, text) => w.tags.filter(t => t.profile && text.includes(t.en));
+
+test('人声画像自动预填：量得到的（音区、质地、颤音、叠唱宽度）带置信度和数值；量不了的（情绪、口音、麦克风、音高修正）留空不猜', async () => {
+  const w = prompt.write(await stemRes(), {});
+  assert.ok(w.profile, '分出人声轨就有画像');
+  // 音区：最低 A4、最高 A5，来自人声轨，带数值
+  assert.deepEqual(['lowNote', 'highNote', 'coreLow', 'coreHigh'].map(id => pfield(w, id).value), [69, 81, 69, 81]);
+  for (const id of ['lowNote', 'highNote', 'vibrato', 'texture', 'width']) {
+    const f = pfield(w, id);
+    assert.equal(f.origin, 'auto', id);
+    assert.match(f.status, /^(.+：)?自动测量 · 置信度(高|中|低) 0\.\d+ · /, `${id}: ${f.status}`);
+  }
+  assert.equal(pfield(w, 'vibrato').value, 'light');
+  assert.match(pfield(w, 'vibrato').status, /64 秒长音里 30% 带颤音（约 5\.5 Hz、±37 音分）/);
+  // 测不准的不猜
+  for (const id of ['emotion', 'age', 'accent', 'mic', 'tuning', 'compression', 'delay', 'fx', 'language', 'power', 'adlibs']) {
+    const f = pfield(w, id);
+    assert.equal(f.origin, 'none', id);
+    assert.ok(f.value == null || f.value === '' || (Array.isArray(f.value) && !f.value.length), `${id}: ${JSON.stringify(f.value)}`);
+  }
+  // 证据表：画像行归在“人声画像”，来源是人声轨，带数值
+  const rows = w.findings.filter(f => f.area === 'profile');
+  assert.ok(rows.length >= 5 && rows.every(f => f.source === 'vocal-stem' && f.origin === 'auto' && f.measures && Object.keys(f.measures).length), JSON.stringify(rows.map(f => [f.id, f.source, f.origin])));
+  for (const k of ['rateHz', 'extentCents', 'share']) assert.equal(byId(w, 'profile.vibrato').measures[k], byId(w, 'vocal.vibrato').measures[k], k);
+  // 短语只从画像出：量到的那条不再自己带短语
+  assert.equal(byId(w, 'vocal.vibrato').tag, '');
+  assert.equal(byId(w, 'profile.vibrato').tag, 'light vibrato on held notes');
+  // 在常见范围里的读数、置信度低的读数：预填给你看，但不进提示词
+  assert.equal(pfield(w, 'breathiness').written, false);
+  assert.equal(pfield(w, 'voiceType').written, false);
+  assert.ok(!/soprano|no breathiness|restrained/.test(allPrompts(w)), allPrompts(w));
+  // 没有选说唱、也没听到说唱：不出现说唱专项
+  assert.equal(w.profile.rap, false);
+  assert.ok(!w.profile.categories.some(c => c.id === 'rap'));
+});
+
+test('人声画像：你的选择盖过自动测量——量到的那条标为不采用，所有输出跟着换；确认一项低置信度的读数才写进去', async () => {
+  const res = await stemRes();
+  const w = prompt.write(res, { voiceProfile: { vibrato: 'none', voiceType: 'soprano', emotion: ['intimate'], mic: 'close' } });
+  const text = allPrompts(w);
+  assert.ok(!text.includes('light vibrato'), text);
+  for (const out of [w.prompts.suno.full, w.prompts.udio.en, w.prompts.producer.en]) assert.ok(out.includes(byId(w, 'profile.vibrato').tag), out);
+  const src = byId(w, 'vocal.vibrato');
+  assert.ok(src.muted && src.caveats.some(c => /你/.test(c)), JSON.stringify(src.caveats));
+  assert.equal(byId(w, 'profile.vibrato').source, 'user');
+  assert.equal(pfield(w, 'vibrato').origin, 'user');
+  // 和自动测量一致的选择：算“确认”，写进提示词
+  assert.equal(pfield(w, 'voiceType').origin, 'confirmed');
+  assert.ok(w.prompts.suno.full.includes('soprano'));
+  // 制作人描述分开写：自动测量 / 你选的
+  assert.match(w.prompts.producer.en, /Vocal profile, measured: /);
+  assert.match(w.prompts.producer.en, /Vocal profile, your choices: [^\n]*intimate/);
+  assert.match(w.prompts.producer.zh, /人声画像（你选的）：/);
+  // 还原：不带选择再写一遍，回到自动测量
+  const back = prompt.write(res, { voiceProfile: {} });
+  assert.ok(back.prompts.suno.full.includes('light vibrato on held notes') && !byId(back, 'vocal.vibrato').muted);
+  // “这一项不写”：自动量到的也不进提示词
+  const off = prompt.write(res, { voiceProfile: { vibrato: '' } });
+  assert.equal(pfield(off, 'vibrato').origin, 'cleared');
+  assert.ok(!/vibrato/.test(off.prompts.suno.full), off.prompts.suno.full);
+});
+
+test('人声画像的输出映射：核心特质落在 Suno 前 200 字符里；每个平台按各自的字符预算取舍，先留核心和你选的', async () => {
+  const big = {
+    language: 'mandarin', voiceType: 'soprano', register: 'mixed', resonance: ['mask'], texture: ['warm', 'clear', 'silky'], breathiness: 'medium',
+    diction: 'crisp', phrasing: 'legato', delivery: ['sung', 'belt'], ornaments: ['melisma', 'slides', 'breaths'], power: 'strong', dynRange: 'explosive',
+    contrast: 'lift', emotion: ['narrative', 'melancholy'], age: 'young', stack: ['doubled', 'thirds'], harmonySections: ['chorus'],
+    adlibs: ['hum', 'laugh'], mic: 'close', tuning: 'natural', compression: 'medium', reverb: 'hall', delay: 'slap'
+  };
+  const w = prompt.write(await stemRes(), { voiceProfile: vprofile.clean(big) });
+  const full = w.prompts.suno.full, short = w.prompts.suno.short;
+  assert.ok(full.length <= 1000 && short.length <= 200 && w.prompts.udio.en.length <= 1100 && w.prompts.musicful.en.length <= 350);
+  // 核心特质（语言、声部、唱法、质地、气声、发声、情绪）按这个顺序、整条落在前 200 个字符里
+  const core = w.tags.filter(t => t.profile && t.core && full.includes(t.en));
+  assert.ok(core.length >= 4, JSON.stringify(core.map(t => t.en)));
+  let chars = 0, last = -1;
+  for (const t of core) {
+    const at = full.indexOf(t.en);
+    assert.ok(at > last, `核心特质按顺序排：${t.en}`);
+    last = at; chars += t.en.length + 2;
+    if (chars <= vprofile.CORE_CHARS) assert.ok(at + t.en.length <= 200, `${t.en} 应当在前 200 字符里：结束于 ${at + t.en.length}\n${full}`);
+  }
+  assert.ok(full.indexOf('Mandarin') >= 0 && full.indexOf('Mandarin') < 200 && /soprano/.test(full.slice(0, 200)), full.slice(0, 200));
+  // 曲风、速度、调性仍然在最前面
+  assert.match(full, /^dance-pop, 124 BPM/);
+  // 字符预算：各平台里画像短语的总长不超过预算；短版只留核心
+  const len = list => list.reduce((n, t) => n + t.en.length + 2, 0);
+  assert.ok(len(ptags(w, full)) <= vprofile.BUDGET.sunoFull + 2, `${len(ptags(w, full))}`);
+  assert.ok(len(ptags(w, short)) <= vprofile.BUDGET.sunoShort + 2, `${len(ptags(w, short))}: ${short}`);
+  assert.ok(len(ptags(w, w.prompts.musicful.en)) <= vprofile.BUDGET.musicful + 2, w.prompts.musicful.en);
+  assert.ok(ptags(w, short).length >= 1 && ptags(w, short).every(t => t.core), short);
+  assert.ok(ptags(w, full).length > ptags(w, short).length);
+  // 制作人描述不受预算限制：选了的每一项都在
+  const chosen = w.findings.filter(f => f.area === 'profile' && (f.origin === 'user' || f.origin === 'confirmed'));
+  assert.equal(chosen.length, Object.keys(big).length);
+  for (const f of chosen) {
+    assert.ok(f.source === 'user' && f.tag && !CJK.test(f.tag), `${f.id}: ${f.tag}`);
+    assert.ok(w.prompts.producer.en.includes(f.tag), `制作人描述缺 ${f.tag}`);
+  }
+  assert.ok(chosen.some(f => !full.includes(f.tag)), 'Style 里放不下的画像短语只留在制作人描述里');
+  // 取舍时先留你选的：自动量到的非核心项不会挤掉你选的
+  const autoIn = w.tags.filter(t => t.profile && !t.user && full.includes(t.en)).length, userOut = chosen.filter(f => !full.includes(f.tag)).length;
+  assert.ok(userOut > 0 && autoIn === 0, `${autoIn} 条自动项在、${userOut} 条你选的不在`);
+});
+
+test('人声画像只在有人声时生效：整曲模式没选人声、纯音乐都不带画像，传进来的选择一个字也不进输出；选了男声 / 女声才用', async () => {
+  const { resMix } = await fixture();
+  const vp = { texture: ['warm'], emotion: ['intimate'], delivery: ['whisper'] };
+  const plain = prompt.write(structuredClone(resMix), {}), withVp = prompt.write(structuredClone(resMix), { voiceProfile: vp });
+  assert.equal(plain.profile, null);
+  assert.equal(withVp.profile, null);
+  assert.equal(allPrompts(withVp), allPrompts(plain));
+  const inst = prompt.write(await stemRes(), { vocal: 'instrumental', voiceProfile: vp });
+  assert.equal(inst.profile, null);
+  assert.ok(!/warm vocal|intimate|whisper/.test(allPrompts(inst)));
+  // 整曲模式选了女声：画像可填，但没有人声轨，量不了的项目写明“量不了”，不猜
+  const fem = prompt.write(structuredClone(resMix), { vocal: 'female', voiceProfile: vp });
+  assert.ok(fem.profile && /warm vocal tone/.test(fem.prompts.suno.full) && /whisper/.test(fem.prompts.suno.full), fem.prompts.suno.full);
+  assert.equal(pfield(fem, 'vibrato').origin === 'auto' || /量不了/.test(pfield(fem, 'vibrato').status), true, pfield(fem, 'vibrato').status);
+  assert.equal(byId(fem, 'profile.texture').source, 'user');
+});
+
+test('人声画像：段落差异只在和全曲不同时写；矛盾组合只提示不拦；预设只带通用特质，不带任何测量数值', async () => {
+  const res = await stemRes();
+  // 段落设置和全曲一样：不重复写
+  let w = prompt.write(res, { voiceProfile: { delivery: ['sung'], power: 'soft', 'verse.delivery': ['sung'], 'chorus.power': 'soft' } });
+  assert.ok(!byId(w, 'profile.sections') || !/chorus|verse/.test(byId(w, 'profile.sections').tag), JSON.stringify(byId(w, 'profile.sections')));
+  // 不一样：写成“主歌…，副歌…”
+  w = prompt.write(res, { voiceProfile: { delivery: ['sung'], 'verse.delivery': ['whisper'], 'chorus.delivery': ['belt'], 'chorus.power': 'strong' } });
+  const sec = w.tags.filter(t => t.profile && /verse|chorus/.test(t.en)).map(t => t.en).join(' | ');
+  assert.match(sec, /whisper[^|]*verse|verse[^|]*whisper/);
+  assert.match(sec, /belt[^|]*chorus|chorus[^|]*belt/);
+  assert.equal(w.profile.warnings.filter(x => /耳语/.test(x.zh) && /强声/.test(x.zh)).length, 0, '耳语在主歌、强声在副歌：不同段，不算矛盾');
+  // 同一段里耳语 + 强声：提示，但照样写进提示词
+  w = prompt.write(res, { voiceProfile: { delivery: ['whisper', 'belt'] } });
+  assert.ok(w.profile.warnings.some(x => /耳语/.test(x.zh) && /强声/.test(x.zh) && x.fields.includes('delivery')), JSON.stringify(w.profile.warnings));
+  assert.ok(/whisper/.test(w.prompts.suno.full) && /belt/.test(w.prompts.suno.full), w.prompts.suno.full);
+  // 预设：只有名字、男女声、类目取值；没有音高、没有任何数值读数
+  w = prompt.write(res, { voiceProfile: { emotion: ['healing'], lowNote: 60, highNote: 79 } });
+  const p = w.profile.preset;
+  assert.deepEqual(Object.keys(p).sort(), ['name', 'traits', 'vocal']);
+  for (const k of vprofile.NOTE_FIELDS) assert.ok(!(k in p.traits), k);
+  assert.ok(!/\d/.test(JSON.stringify(p)), JSON.stringify(p));
+  assert.ok(p.traits.emotion.includes('healing') && p.traits.vibrato === 'light');
+  // 套到另一首歌上：预设里的特质成为那首歌的选择，进提示词
+  const other = prompt.write(structuredClone((await fixture()).resMix), { vocal: p.vocal || 'female', voiceProfile: vprofile.applyPreset(p) });
+  assert.ok(other.prompts.suno.full.includes('light vibrato on held notes') && /healing|soothing|comforting/.test(other.prompts.suno.full), other.prompts.suno.full);
 });

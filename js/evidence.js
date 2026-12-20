@@ -41,6 +41,8 @@
   function andList(a) { return a.length <= 1 ? a.join('') : a.slice(0, -1).join(', ') + ' and ' + a[a.length - 1]; }
   function levelOf(c) { return c >= 0.75 ? 'high' : c >= 0.5 ? 'medium' : 'low'; }
   var LEVEL_ZH = { high: '高', medium: '中', low: '低' };
+  // 人声画像：类目、词表、自动测量 → 取值的映射都在 vocalprofile.js
+  var VP = (root.TheOne && root.TheOne.vocalprofile) || (typeof require === 'function' && require('./vocalprofile.js'));
   var SOURCE_ZH = { 'vocal-stem': '人声轨', 'accomp-stem': '伴奏轨', mix: '整曲', model: '声音类别模型', user: '你选的' };
 
   /**
@@ -1318,9 +1320,93 @@
    *   F, res      prompt.features(res) 和 deepListen 的结果（res.stems 是分轨分析，可能没有；res.separation 说明为什么没有）
    *   items       现有流程给出的候选描述词（顺序就是同一格里的先后）
    *   groove      {en, zh} 律动那一句
-   *   opts        {vocal, voiceDetails}
+   *   opts        {vocal, voiceProfile}（voiceProfile：人声画像里你选的各项；旧版的 voiceDetails 也认）
    *   note/noteZh MIDI → 音名；roleEn/roleZh 段落名
    */
+  // 人声画像里一项改了之后，整曲旋律线上量到的哪些旧词就不该再写（没有分轨时那条线上的声部 / 颤音 / 滑音）
+  var PROFILE_LEGACY = [
+    [['voiceType', 'lowNote', 'highNote', 'coreLow', 'coreHigh'], /^(alto|mezzo|soprano|bass|baritone|tenor|high tenor) range\b|^vocal range /],
+    [['vibrato'], /vibrato|straight-toned/],
+    [['ornaments'], /slides between|glid/]
+  ];
+  // 画像接管了哪些人声结论的提示词短语：这些结论照常留在依据表里（数值、证据都在），短语改由画像的词表出
+  var PROFILE_COVERS = ['vocal.delivery', 'vocal.range', 'vocal.tone', 'vocal.breath', 'vocal.diction', 'vocal.vibrato', 'vocal.glide', 'vocal.layers', 'vocal.harmony', 'vocal.space'];
+  var ORIGIN_EN = { auto: 'measured', user: 'your choice', confirmed: 'measured, confirmed by you' }, ORIGIN_ZH = { auto: '自动测量', user: '你选的', confirmed: '自动测量，你确认了' };
+
+  /**
+   * 人声画像：人声轨上的结论映射成各项的预填值，再叠上你的选择，每一项出一条结论（area: 'profile'）。
+   * 生效的条件：你选了男声 / 女声 / 对唱，或者分出了人声轨、上面有成段的人声（你没选纯音乐）。
+   * 整曲模式下你没选人声时不生效：你没说有人声，就不夹带人声的细节。
+   * @returns 解析好的画像（给界面和预设用），没生效是 null
+   */
+  function profileFindings(ctx, list) {
+    var opts = ctx.opts || {}, S = ctx.S, F = ctx.F, voiced = !!(S && S.voice);
+    var chosen = opts.vocal === 'male' || opts.vocal === 'female' || opts.vocal === 'duet';
+    if (!VP || !(chosen || (voiced && opts.vocal !== 'instrumental'))) return null;
+    var byId = {};
+    list.forEach(function (z) { if (/^vocal\./.test(z.id)) byId[z.id] = z; });
+    var tier = tierOf(S), some = voiced ? enough(S.voice.activity.sung, 30, 0.6) : 1;
+    var vt = voiced ? vocalType(S) : null, sure = opts.vocal === 'male' || opts.vocal === 'female';
+    var gender = sure ? opts.vocal : opts.vocal === 'duet' ? null : vt && vt.type && vt.confidence >= 0.5 ? vt.type : null;
+    var A = voiced ? VP.auto({
+      byId: byId, S: S, F: F, REF: REF, where: where, ev: ev, note: ctx.note, noteZh: ctx.noteZh, names: sectionNames(ctx),
+      rel: function (k) { return REL[k][tier] * some; }, voiceTypeOf: ctx.voiceTypeOf, gender: gender, genderSure: sure
+    }) : {};
+    var user = VP.clean(opts.voiceProfile);
+    if (VP.isEmpty(user) && opts.voiceDetails) user = VP.migrate(opts.voiceDetails);   // 旧版记录里的“补充人声细节”
+    var R = VP.resolve(A, user, { vocal: opts.vocal || '', gender: gender, note: ctx.note, noteZh: ctx.noteZh, measured: voiced });
+
+    // 短语改由画像出：被画像接管的结论不再自己出词
+    PROFILE_COVERS.forEach(function (id) { if (byId[id]) { byId[id].said = byId[id].tag; byId[id].tag = null; } });
+    // 你改掉了量到的值：那条测量照实留在表里，但不进提示词和描述
+    Object.keys(R.fields).forEach(function (k) {
+      var r = R.fields[k];
+      if (!r.overrides || !r.auto) return;
+      var parts = r.auto.parts ? r.auto.parts.filter(function (p) { return r.value.indexOf(p.value) < 0; }) : [r.auto];
+      parts.forEach(function (p) {
+        p.from.forEach(function (id) {
+          var z = byId[id];
+          if (!z || z.muted) return;
+          z.muted = true;
+          z.caveats = z.caveats.concat(['你在人声画像里改了这一项：这条测量照实留在表里，但不进提示词和描述']);
+        });
+      });
+    });
+    // 没有分轨时，整曲旋律线上量到的声部 / 颤音 / 滑音：你在画像里定了这一项，就以你定的为准
+    PROFILE_LEGACY.forEach(function (rule) {
+      var set = rule[0].some(function (k) { var o = R.fields[k].origin; return o === 'user' || o === 'confirmed' || o === 'cleared'; });
+      if (!set) return;
+      list.forEach(function (z) {
+        if (!z.item || z.item.user || z.muted || !(z.group === 'melody' || z.group === 'vocal') || !rule[1].test(z.item.en)) return;
+        z.muted = true;
+        z.caveats = z.caveats.concat(['你在人声画像里定了这一项：整曲旋律线上量到的这条不再写']);
+      });
+    });
+
+    // 自动测量的项：它依据的那几条结论有什么保留（分得不干净、串音把读数往哪边推），原样带过来
+    var autoCaveats = function (e) {
+      var out = [];
+      (e.from.length ? e.from.map(function (id) { return byId[id] ? byId[id].caveats : []; }) : [voiced ? tierCaveat(S) : []]).forEach(function (cs) {
+        cs.forEach(function (c) { if (out.indexOf(c) < 0 && !/^你在人声画像里/.test(c)) out.push(c); });
+      });
+      return out;
+    };
+    R.entries.forEach(function (e) {
+      var how = e.written ? ORIGIN_EN[e.origin] : e.plain ? 'measured; within the usual range, so left out of the prompts' : 'measured at low confidence; left out of the prompts';
+      var howZh = e.written ? ORIGIN_ZH[e.origin] : e.plain ? '自动测量；在常见范围里，不写进提示词' : '自动测量，置信度低；不写进提示词';
+      var z = make({
+        id: 'profile.' + e.id, area: 'profile', topic: e.catLabel + ' · ' + e.label,
+        claim: { en: e.labelEn + ': ' + e.shown.en + ' (' + how + ').', zh: e.label + '：' + e.valueZh + '（' + howZh + '）。' },
+        tag: e.phrase ? { en: e.phrase.en, zh: e.phrase.zh } : null, evidence: e.evidence, measures: e.measures, confidence: e.confidence, source: e.source, detail: e.detail,
+        slot: 'vocal', group: 'vocal', pri: e.pri, short: !!e.short,
+        caveats: (e.user ? [] : autoCaveats(e)).concat(e.user || e.written ? [] : [e.plain ? '读数在常见范围里：预填在画像里，但不写进提示词（放在哪首歌上都成立的话不写）。在画像里点「确认」才写' : '置信度低：预填在画像里只作线索，不进提示词。在画像里点「确认」才写'])
+      });
+      z.profile = { field: e.id, cat: e.cat, origin: e.origin, user: !!e.user, core: !!e.isCore, rank: e.core == null ? null : e.core };
+      list.push(z);
+    });
+    return R;
+  }
+
   function build(ctx) {
     var res = ctx.res, S = res.stems || null, F = ctx.F;
     ctx.S = S;
@@ -1351,6 +1437,7 @@
         confidence: 0.7, source: 'vocal-stem', slot: 'vocal', group: 'vocal', pri: 92, short: true
       }));
     }
+    var profile = profileFindings(ctx, list);
     harmonyFindings(ctx, names, list);
     if (S) { arrangementFindings(ctx, names, list); genreFindings(ctx, list); }
     bassFindings(ctx, names, list);
@@ -1436,7 +1523,7 @@
       if (!range.notes || !range.sections.some(function (x) { return x.lo != null; })) range = null;
     }
     // 同一格里按置信度稳定排序不是这里的事：顺序交给 prompt.js 的 SLOTS
-    return { mode: ctx.mode, findings: list, notes: notes, notesEn: notesEn, quality: S ? S.quality : null, names: names, reason: sep ? sep.reason || null : null, range: range, noteZh: ctx.noteZh, mutedVocal: mutedVocal };
+    return { mode: ctx.mode, findings: list, notes: notes, notesEn: notesEn, quality: S ? S.quality : null, names: names, reason: sep ? sep.reason || null : null, range: range, noteZh: ctx.noteZh, mutedVocal: mutedVocal, profile: profile };
   }
 
   /** 结论 → Suno Style 的候选词（低置信度的不进）。现有流程的那几个标志位原样带上 */
@@ -1445,7 +1532,9 @@
     E.findings.forEach(function (z) {
       if (!z.tag || z.level === 'low' || z.muted) return;
       var o = { en: z.tag.en, zh: z.tag.zh, why: whyOf(z), group: z.group, slot: z.slot || 'arrange', pri: z.pri, short: z.short, fid: z.id };
-      if (z.item) ['user', 'lead', 'isTempo', 'isKey', 'voiceField', 'choice', 'detail'].forEach(function (k) { if (z.item[k] !== undefined) o[k] = z.item[k]; });
+      if (z.item) ['user', 'lead', 'isTempo', 'isKey', 'detail'].forEach(function (k) { if (z.item[k] !== undefined) o[k] = z.item[k]; });
+      // 人声画像的一项：profile 带着项目名、是不是核心特质；你选的那些标 user
+      if (z.profile) { o.profile = z.profile; o.voiceField = z.profile.field; if (z.profile.user) o.user = true; }
       out.push(o);
     });
     return out;
@@ -1487,13 +1576,18 @@
     // 人声
     var vIds = ['vocal.type', 'vocal.delivery', 'vocal.presence', 'vocal.range', 'vocal.register', 'vocal.parts', 'vocal.tone', 'vocal.breath', 'vocal.diction', 'vocal.vibrato', 'vocal.glide', 'vocal.layers', 'vocal.space', 'vocal.none'];
     var ve = [], vz = [];
-    var manual = ok.filter(function (z) { return z.source === 'user'; });
+    var manual = ok.filter(function (z) { return z.source === 'user' && !z.profile; });
     // 你选了纯音乐：单独一句，不挂在“人声”名下
     var noVoice = manual.some(function (z) { return z.tag && z.tag.en === 'instrumental'; });
     var sungBy = manual.filter(function (z) { return !(z.tag && z.tag.en === 'instrumental'); });
     if (noVoice) { en.push('Instrumental throughout (your choice).'); zh.push('全曲为纯音乐（你选的）。'); }
     if (sungBy.length) { ve.push(cap(sungBy.map(function (z) { return z.tag.en; }).join(', ')) + ' (confirmed by you).'); vz.push(sungBy.map(function (z) { return z.tag.zh; }).join('、') + '（你确认的）。'); }
     vIds.forEach(function (id) { var z = byId[id]; if (z && !(id === 'vocal.type' && manual.length)) { ve.push(z.claim.en); vz.push(z.claim.zh); } });
+    // 人声画像：写进提示词的每一项这里都有（和 Suno、Udio 用的是同一句话），自动测量的和你选的分开写；数值在上面那几句测量里
+    var prof = ok.filter(function (z) { return z.profile && z.tag; }).sort(function (a, b) { return (b.profile.core ? 1 : 0) - (a.profile.core ? 1 : 0) || (a.profile.core ? a.profile.rank - b.profile.rank : 0); });
+    var pAuto = prof.filter(function (z) { return !z.profile.user; }), pUser = prof.filter(function (z) { return z.profile.user; });
+    if (pAuto.length) { ve.push('Vocal profile, measured: ' + pAuto.map(function (z) { return z.tag.en; }).join('; ') + '.'); vz.push('人声画像（自动测量）：' + pAuto.map(function (z) { return z.tag.zh; }).join('；') + '。'); }
+    if (pUser.length) { ve.push('Vocal profile, your choices: ' + pUser.map(function (z) { return z.tag.en; }).join('; ') + '.'); vz.push('人声画像（你选的）：' + pUser.map(function (z) { return z.tag.zh; }).join('；') + '。'); }
     if (E.mutedVocal) {
       var mv = E.mutedVocal.measures;
       ve.push('The original does have a vocal (from ' + clock(mv.firstSec) + ', sung for ' + pct(mv.sungShare) + ' of the track); it is left out here because you chose instrumental.');
@@ -1558,7 +1652,7 @@
       return zs.length ? { en: uniAcc(zs.map(function (z) { return z.claim.en; }).join(' ')), zh: zs.map(function (z) { return z.claim.zh; }).join('') } : null;
     };
     return {
-      melody: E.mode === 'stems' ? join(function (z) { return /^vocal\./.test(z.id) || z.source === 'user'; }) : null,
+      melody: E.mode === 'stems' ? join(function (z) { return /^vocal\./.test(z.id) || (z.source === 'user' && !z.profile) || (z.profile && z.tag); }) : null,
       instruments: join(function (z) { return /^(inst|bg|arr)\./.test(z.id) || z.id === 'bass.line' || z.id === 'rhythm.sound'; }),
       hasInstruments: ok.some(function (z) { return /^inst\./.test(z.id); }),
       harmony: byId['harmony.progression'] ? { en: uniAcc(byId['harmony.progression'].claim.en), zh: byId['harmony.progression'].claim.zh } : null,
@@ -1577,11 +1671,11 @@
       if (b.id === 'melody' && E.mode === 'stems') {
         var vs = all.filter(function (z) { return /^vocal\./.test(z.id); });
         if (vs.length) {
-          var r = byId['vocal.range'], p = byId['vocal.presence'], st = [];
+          var r = byId['vocal.range'], p = byId['vocal.presence'], st = [], rTag = r ? r.tag || r.said : null;   // 画像接管了短语时，量到的音域在 said 里
           if (p) { st.push(['人声进入', clock(p.measures.firstSec)]); st.push(['唱的时间', pct(p.measures.sungShare)]); }
-          if (r) st.push(['音域', r.tag.zh.replace(/^人声音域 /, '')]);
+          if (rTag) st.push(['音域', rTag.zh.replace(/^人声音域 /, '')]);
           if (E.quality && E.quality.sdr != null) st.push(['分离质量', n1(E.quality.sdr) + ' dB']);
-          nb = Object.assign({}, b, { lead: byId['vocal.none'] ? '没有找到成段的人声' : r ? r.tag.zh + '（人声轨上量的）' : '人声轨上的测量', body: vs.map(line), stats: st });
+          nb = Object.assign({}, b, { lead: byId['vocal.none'] ? '没有找到成段的人声' : rTag ? rTag.zh + '（人声轨上量的）' : '人声轨上的测量', body: vs.map(line), stats: st });
           // 音域图只在音域这条结论站得住的时候画（分得不干净时人声轨里混着伴奏，图会误导）
           nb.range = r && r.level !== 'low' && E.range ? E.range : null;
         }
@@ -1647,6 +1741,7 @@
     heldSec: ['长音', 's'], notesWithVibrato: ['带颤音的长音', 'n'], rateHz: ['颤音速率', 'hz'], extentCents: ['颤音幅度', 'cents'],
     slides: ['滑音', 'n'], per10SungSec: ['每唱 10 秒', 'x'], scoops: ['从下面滑上去', 'n'], falls: ['句尾下滑', 'n'],
     sideVsMidDb: ['侧声道比中间', 'db'], secondPitchShare: ['有第二条音高的长音', 'pct'], heldNotesChecked: ['查了长音', 'n'],
+    flips: ['真假声翻转', 'n'], flipsPer10SungSec: ['每唱 10 秒翻转', 'x'], quietestDb: ['人声最轻的段落', 'db'], loudestDb: ['人声最响的段落', 'db'], rangeDb: ['各段人声电平相差', 'db'],
     rt60Sec: ['句尾衰减', 's'], spreadSec: ['各句相差', 's'], phraseEnds: ['句尾', 'n'], at300msDb: ['300 毫秒后', 'db'],
     windowsClear: ['听出的时间窗', 'n'], windowsStrong: ['很明确的时间窗', 'n'], windowsVery: ['非常明确的时间窗', 'n'], windowsTotal: ['时间窗总数', 'n'], coverage: ['覆盖', 'pct'], classAuc: ['这一类的区分度（AUC）', 'x'],
     electricPianoProb: ['电钢琴概率', 'p'], pianoProb: ['钢琴概率', 'p'], electricGuitarProb: ['电吉他概率', 'p'], acousticGuitarProb: ['原声吉他概率', 'p'], celloWindows: ['像大提琴的窗', 'n'], violinWindows: ['像小提琴的窗', 'n'],
@@ -1705,8 +1800,8 @@
     }).filter(Boolean);
   }
 
-  var AREA_ZH = { global: '整体', harmony: '和声', vocal: '人声', melody: '主旋律（整曲上量的）', arrangement: '编曲：乐器与进出', background: '背景音', rhythm: '鼓与律动', form: '段落与动态', space: '空间', mix: '混音' };
-  var AREA_ORDER = ['vocal', 'melody', 'arrangement', 'background', 'harmony', 'rhythm', 'form', 'space', 'mix', 'global'];
+  var AREA_ZH = { profile: '人声画像', global: '整体', harmony: '和声', vocal: '人声', melody: '主旋律（整曲上量的）', arrangement: '编曲：乐器与进出', background: '背景音', rhythm: '鼓与律动', form: '段落与动态', space: '空间', mix: '混音' };
+  var AREA_ORDER = ['profile', 'vocal', 'melody', 'arrangement', 'background', 'harmony', 'rhythm', 'form', 'space', 'mix', 'global'];
 
   /** 人声选项旁边的一句：分轨之后男声 / 女声是自动判断的，这里说明判断结果，以及可以手动改 */
   function vocalHint(E) {
@@ -1729,7 +1824,7 @@
         id: z.id, area: z.area, areaZh: AREA_ZH[z.area] || AREA_ZH.global, topic: z.topic, claim: z.claim.zh, claimEn: z.claim.en, tag: z.tag ? z.tag.en : '', tagZh: z.tag ? z.tag.zh : '',
         measureList: measureList(z, E.noteZh),
         evidence: z.evidence, measures: z.measures, detail: z.detail, confidence: z.confidence, level: z.level, levelZh: LEVEL_ZH[z.level],
-        source: z.source, sourceZh: SOURCE_ZH[z.source], caveats: z.caveats, user: z.source === 'user', muted: !!z.muted, inPrompts: !!z.tag && z.level !== 'low' && !z.muted
+        source: z.source, sourceZh: SOURCE_ZH[z.source], caveats: z.caveats, user: z.source === 'user', muted: !!z.muted, profile: z.profile ? z.profile.field : null, origin: z.profile ? z.profile.origin : null, inPrompts: !!z.tag && z.level !== 'low' && !z.muted
       };
     });
   }

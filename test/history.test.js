@@ -14,6 +14,7 @@ const listen = require('../js/listen.js');
 const prompt = require('../js/prompt.js');
 const H = require('../js/history.js');
 const s2p = require('../js/s2p.js');
+const vp = require('../js/vocalprofile.js');
 
 const SR = 22050;
 
@@ -52,8 +53,9 @@ function fixture() {
   return base;
 }
 
-// 每种人声选择都要一样：补充细节改的是人声那几条结论和解读块
-const CHOICES = [{}, { vocal: 'female' }, { vocal: 'instrumental' },
+// 每种人声选择都要一样：人声画像改的是人声那几条结论和解读块。最后一条是旧版记录里的“补充人声细节”
+const PROFILE = { language: 'english', delivery: ['sung', 'rap'], texture: ['bright', 'grainy'], resonance: ['nasal'], stack: ['response'], adlibs: ['english'], vibrato: 'light', breathiness: '', highNote: 72 };
+const CHOICES = [{}, { vocal: 'female' }, { vocal: 'instrumental' }, { vocal: 'male', voiceProfile: PROFILE },
   { vocal: 'male', voiceDetails: { language: 'english', delivery: 'singAndRap', tone: 'nasal', layers: 'response', adlibs: 'english' } }];
 
 test('JSON 写不下的值（NaN、±Infinity、−0、undefined、类型化数组）导出再导入原样回来；普通数据和原生 JSON 一字不差', () => {
@@ -132,7 +134,7 @@ test('导出的 JSON：读得懂的格式、带提示词和分析结果；再导
   const entry = {
     id: H.newId(Date.UTC(2026, 11, 18, 13, 30)), savedAt: Date.UTC(2026, 11, 18, 13, 30), updatedAt: Date.UTC(2026, 11, 18, 13, 31), name: 'con mua ngong qug',
     source: { kind: 'file', name: 'con mua ngong qug.mp3', size: 8300000, type: 'audio/mpeg', lastModified: 1766000000000 },
-    summary: s2p.summaryOf(res, w), choices: { vocal: 'male', voiceDetails: CHOICES[3].voiceDetails }, bytes: 120000
+    summary: s2p.summaryOf(res, w), choices: { vocal: 'male', voiceProfile: PROFILE }, bytes: 120000
   };
   const text = H.toJSON(H.exportDoc([{ entry, res, prompts: s2p.exportPrompts(w) }], Date.UTC(2026, 11, 19)));
   const doc = JSON.parse(text);
@@ -170,7 +172,7 @@ test('导入的文件不可信：认不出的整份拒绝，缺分析结果的�
       { ...ok, id: 'r3', analysis: { f: {}, d: {} } },            // 没有时长
       { ...ok, id: 'r4', savedAt: 'yesterday' },                  // 时间读不出
       { ...ok, id: 'r5', name: '   ' },                           // 没有名字
-      { ...ok, id: 'bad id/../x', savedAt: 1766064600000, source: { kind: 'evil', name: 5, size: '9' }, summary: { tempo: 120, genre: 'pop', stems: 'yes' }, choices: { vocal: 'male', voiceDetails: { language: 'english', tone: 3 } } },
+      { ...ok, id: 'bad id/../x', savedAt: 1766064600000, source: { kind: 'evil', name: 5, size: '9' }, summary: { tempo: 120, genre: 'pop', stems: 'yes' }, choices: { vocal: 'male', voiceDetails: { language: 'english', tone: 3 }, voiceProfile: { texture: ['warm', 5, {}], highNote: 72, lowNote: 'x'.repeat(100), mood: null, vibrato: 'light', mic: { a: 1 } } } },
       'junk'
     ]
   };
@@ -182,25 +184,35 @@ test('导入的文件不可信：认不出的整份拒绝，缺分析结果的�
   assert.equal(a.name, '歌');
   assert.equal(a.savedAt, Date.UTC(2026, 11, 18, 13, 30));
   assert.deepEqual(a.source, { kind: 'file', name: '' });
-  assert.deepEqual(a.choices, { vocal: '', voiceDetails: null });
+  assert.deepEqual(a.choices, { vocal: '', voiceProfile: null });
   assert.notEqual(b.id, 'bad id/../x', '不像 id 的换一个新的');
   assert.match(b.id, /^[A-Za-z0-9_-]+$/);
   assert.equal(b.savedAt, 1766064600000);
   assert.deepEqual(b.source, { kind: 'file', name: '' });
   assert.deepEqual(b.summary, { tempo: '', key: '', genre: 'pop', duration: null, stems: true });
-  assert.deepEqual(b.choices, { vocal: 'male', voiceDetails: { language: 'english' } });
+  // 这里只看类型：字符串、数、字符串数组留下（太长的截断），别的丢掉；取值认不认得由 restoreChoices 按词表再核
+  assert.deepEqual(b.choices, { vocal: 'male', voiceDetails: { language: 'english' }, voiceProfile: { texture: ['warm'], highNote: 72, lowNote: 'x'.repeat(60), vibrato: 'light' } });
 });
 
-test('人声选择放回页面：只认当前词表里的主唱和补充细节；只有女声 / 男声 / 对唱才有补充细节', () => {
-  const F = prompt.VOICE_DETAILS;
-  assert.deepEqual(s2p.restoreChoices(undefined, F), { vocal: '', voiceDetails: null });
-  assert.deepEqual(s2p.restoreChoices({ vocal: 'robot', voiceDetails: { language: 'english' } }, F), { vocal: '', voiceDetails: null });
-  assert.deepEqual(s2p.restoreChoices({ vocal: 'instrumental', voiceDetails: { language: 'english' } }, F), { vocal: 'instrumental', voiceDetails: null });
-  assert.deepEqual(s2p.restoreChoices({ vocal: 'duet', voiceDetails: null }, F), { vocal: 'duet', voiceDetails: {} });
-  assert.deepEqual(s2p.restoreChoices({ vocal: 'male', voiceDetails: { language: 'english', delivery: 'yodel', mood: 'happy', tone: 'nasal' } }, F),
-    { vocal: 'male', voiceDetails: { language: 'english', tone: 'nasal' } }, '不认得的字段和取值丢掉');
-  // 每个字段的每个取值都放得回去
-  for (const f of F) for (const c of f.choices) assert.deepEqual(s2p.restoreChoices({ vocal: 'female', voiceDetails: { [f.id]: c.id } }, F).voiceDetails, { [f.id]: c.id });
+test('人声选择放回页面：只认当前词表里的主唱和画像取值；旧版的补充细节换算成画像', () => {
+  assert.deepEqual(s2p.restoreChoices(undefined), { vocal: '', voiceProfile: {} });
+  assert.deepEqual(s2p.restoreChoices({ vocal: 'robot', voiceProfile: { language: 'english' } }), { vocal: '', voiceProfile: { language: 'english' } });
+  assert.deepEqual(s2p.restoreChoices({ vocal: 'duet', voiceProfile: null }), { vocal: 'duet', voiceProfile: {} });
+  // 不认得的项目和取值丢掉；多选只留认得的；音高要在人声能唱到的范围里；空串（“这一项不写”）留着
+  assert.deepEqual(s2p.restoreChoices({ vocal: 'male', voiceProfile: { language: 'english', delivery: ['yodel', 'rap'], mood: 'happy', texture: 'warm', vibrato: 'huge', breathiness: '', highNote: 72, lowNote: 5, 'chorus.power': 'strong' } }),
+    { vocal: 'male', voiceProfile: { highNote: 72, breathiness: '', language: 'english', delivery: ['rap'], 'chorus.power': 'strong' } });
+  // 旧版记录：五个单选 → 画像里的对应项（只有没有新画像时才换算）
+  assert.deepEqual(s2p.restoreChoices({ vocal: 'male', voiceDetails: { language: 'english', delivery: 'singAndRap', tone: 'nasal', layers: 'harmony', adlibs: 'sung', mood: 'x' } }),
+    { vocal: 'male', voiceProfile: { resonance: ['nasal'], texture: ['bright'], language: 'english', delivery: ['sung', 'rap'], stack: ['multi'], adlibs: ['hum'] } });
+  assert.deepEqual(s2p.restoreChoices({ vocal: 'male', voiceDetails: { language: 'english' }, voiceProfile: { language: 'korean' } }).voiceProfile, { language: 'korean' });
+  // 每一项的每个取值都放得回去
+  for (const f of vp.FIELDS) {
+    if (f.type === 'note') { assert.deepEqual(s2p.restoreChoices({ vocal: 'female', voiceProfile: { [f.id]: 60 } }).voiceProfile, { [f.id]: 60 }); continue; }
+    for (const c of f.choices) {
+      const v = f.type === 'multi' ? [c.id] : c.id;
+      assert.deepEqual(s2p.restoreChoices({ vocal: 'female', voiceProfile: { [f.id]: v } }).voiceProfile, { [f.id]: v }, f.id + '/' + c.id);
+    }
+  }
   // 主唱的选项和界面上的那排按钮是同一张表
   assert.deepEqual(s2p.VOCAL_CHOICES.map(c => c[0]), ['', 'female', 'male', 'duet', 'instrumental']);
 });
@@ -218,7 +230,10 @@ test('列表上的摘要：速度、调、曲风和结果页顶上那一栏同�
   const at = new Date(2026, 11, 18, 21, 30).getTime();
   assert.equal(H.stamp(at), '2026-12-18 21:30');
   const e = { savedAt: at, source: { kind: 'file' }, summary: { tempo: '118 BPM', key: 'G 大调', genre: 'rock', duration: 234, stems: true }, choices: { vocal: 'male', voiceDetails: { language: 'english', tone: 'nasal' } } };
-  assert.equal(s2p.historyMeta(e, H.stamp), '2026-12-18 21:30 · 3:54 · 118 BPM · G 大调 · rock · 分轨 · 男声，补充 2 项');
+  // 旧版的两项补充细节（英语、明亮带鼻腔共鸣）换算成画像里的三项：语言、质地、共鸣
+  assert.equal(s2p.historyMeta(e, H.stamp), '2026-12-18 21:30 · 3:54 · 118 BPM · G 大调 · rock · 分轨 · 男声，画像改了 3 项');
+  assert.equal(s2p.historyMeta({ ...e, choices: { vocal: 'female', voiceProfile: { texture: ['warm'], vibrato: 'light', junk: 1 } } }, H.stamp), '2026-12-18 21:30 · 3:54 · 118 BPM · G 大调 · rock · 分轨 · 女声，画像改了 2 项');
+  assert.equal(s2p.historyMeta({ ...e, choices: { vocal: '', voiceProfile: { reverb: 'dry' } } }, H.stamp), '2026-12-18 21:30 · 3:54 · 118 BPM · G 大调 · rock · 分轨 · 人声画像改了 1 项');
   assert.equal(s2p.historyMeta({ ...e, summary: { ...e.summary, stems: false, tempo: '—' }, choices: { vocal: '' } }, H.stamp), '2026-12-18 21:30 · 3:54 · G 大调 · rock · 整曲分析');
   assert.equal(s2p.historyMeta({ ...e, source: { kind: 'demo' }, choices: { vocal: 'instrumental', voiceDetails: null } }), '3:54 · 118 BPM · G 大调 · rock · 示例 · 纯音乐');
 });

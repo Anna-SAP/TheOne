@@ -395,17 +395,84 @@ table.tempo-cands, table.tempo-drift { min-width: 640px; }
 /* 只给读屏的状态行 */
 .s2p-live { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
-.vocal-pick { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 22px; }
+.vocal-pick { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 18px; }
 .vocal-label { font-size: 0.875rem; color: var(--ink-2); margin-right: 4px; }
 .chip { border: 1.5px solid var(--rule); background: none; border-radius: 999px; padding: 6px 14px; font-size: 0.875rem; font-weight: 600; color: var(--ink-2); cursor: pointer; }
 .chip:hover { border-color: var(--ink-3); color: var(--ink); }
 .chip[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: var(--bg); }
-.voice-details { flex-basis: 100%; min-width: 0; color: var(--ink-2); font-size: 0.875rem; }
-.voice-details summary { width: fit-content; color: var(--accent-ink); cursor: pointer; font-weight: 600; padding-block: 4px; }
-.voice-details p { color: var(--ink-3); font-size: 0.8125rem; }
-.voice-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); gap: 12px; margin-top: 10px; }
-.voice-fields label { min-width: 0; font-weight: 600; }
-.voice-fields select { display: block; width: 100%; padding: 8px; margin-top: 4px; font: 400 1rem var(--font-ui); color: var(--ink); background: var(--surface); border: 1px solid var(--rule); border-radius: 6px; }
+/* 人声画像：一个类目一行（收起时看得到现在的取值），展开后是每一项的控件、来源和置信度 */
+.profile { margin-bottom: 28px; }
+.profile:empty { display: none; }
+.profile-off { color: var(--ink-3); font-size: 0.875rem; max-width: 46rem; }
+.profile-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 16px; border-top: 3px solid var(--ink); padding-top: 12px; }
+.profile-head h3 { font-size: 1.0625rem; margin: 0; }
+.profile-sum { color: var(--ink-2); font-size: 0.875rem; margin: 0; }
+.profile-tools { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-left: auto; }
+.profile-hint { color: var(--ink-3); font-size: 0.8125rem; line-height: 1.7; max-width: 52rem; margin: 8px 0 12px; }
+.profile-warn { border-left: 3px solid var(--danger); background: var(--surface); padding: 10px 14px; margin: 0 0 12px; font-size: 0.875rem; line-height: 1.7; }
+.profile-warn-title { font-weight: 700; color: var(--danger); margin: 0 0 4px; }
+.profile-warn ul { margin: 0; padding-left: 1.2em; color: var(--ink-2); }
+.profile-cat { border-bottom: 1px solid var(--rule); }
+.profile-cat:first-of-type { border-top: 1px solid var(--rule); }
+.profile-cat > summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; padding: 11px 0; cursor: pointer; list-style-position: outside; }
+.profile-cat > summary:hover .profile-cat-name { color: var(--accent-ink); }
+.profile-cat-name { font-weight: 700; font-size: 0.9375rem; min-width: 6.5em; }
+.profile-cat-val { flex: 1 1 14rem; min-width: 0; color: var(--ink-2); font-size: 0.875rem; overflow-wrap: anywhere; }
+.profile-cat-val.is-empty { color: var(--mark); }
+.profile-cat-n { color: var(--ink-3); font-size: 0.75rem; white-space: nowrap; }
+.profile-cat.is-warned .profile-cat-name::after { content: " !"; color: var(--danger); }
+.profile-cat-hint { color: var(--ink-3); font-size: 0.8125rem; margin: 0 0 12px; }
+.pf-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px 32px; padding-bottom: 18px; }
+.pf-grid.is-voice > .pf:first-child { grid-column: 1 / -1; }
+.pf { min-width: 0; }
+.pf-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-bottom: 7px; }
+.pf-label { font-weight: 600; font-size: 0.875rem; }
+.pf-badge { font-size: 0.75rem; color: var(--ink-3); border: 1px solid var(--rule); border-radius: 3px; padding: 0 6px; line-height: 1.6; }
+.pf-badge.is-user, .pf-badge.is-confirmed { color: var(--accent-ink); border-color: var(--accent-ink); }
+.pf-badge.is-warn { color: var(--danger); border-color: var(--danger); }
+.pf-chips, .pf-ticks { display: flex; flex-wrap: wrap; gap: 6px; }
+.pf .chip { padding: 5px 12px; font-size: 0.8125rem; }
+/* 自动测量的值：选项后面带一个点（你改掉以后也看得出原来量到的是哪个） */
+.chip.is-measured::after { content: " ●"; font-size: 0.6em; vertical-align: 0.25em; color: var(--accent); }
+.chip.is-measured[aria-pressed="true"]::after { color: inherit; }
+/* 三档：连成一条的分段选择 */
+.pf-seg { display: inline-flex; flex-wrap: wrap; }
+.pf-seg .chip { border-radius: 0; margin-left: -1.5px; }
+.pf-seg .chip:first-child { border-radius: 999px 0 0 999px; margin-left: 0; }
+.pf-seg .chip:last-child { border-radius: 0 999px 999px 0; }
+.pf-seg .chip[aria-pressed="true"], .pf-seg .chip:hover { position: relative; z-index: 1; }
+/* 滑杆：一档一格，下面的刻度和滑杆的格子对齐，也能直接点 */
+.pf-slider { max-width: 24rem; }
+.pf-range { display: block; width: 100%; margin: 2px 0 6px; accent-color: var(--accent); }
+.pf-range.is-unset { accent-color: var(--mark); opacity: 0.55; }
+.pf-ticks { flex-wrap: nowrap; justify-content: space-between; gap: 4px; }
+.pf-ticks .chip { padding: 3px 10px; }
+.pf select { display: block; width: 100%; max-width: 12rem; padding: 7px 8px; font: 400 0.9375rem var(--font-ui); color: var(--ink); background: var(--surface); border: 1px solid var(--rule); border-radius: 6px; }
+.pf-status { color: var(--ink-3); font-size: 0.75rem; line-height: 1.65; margin: 7px 0 0; overflow-wrap: anywhere; }
+.pf.is-user .pf-status, .pf.is-confirmed .pf-status { color: var(--ink-2); }
+.pf-acts { display: flex; flex-wrap: wrap; gap: 2px 14px; margin-top: 2px; }
+.pf-act { background: none; border: 0; padding: 4px 0; font: 600 0.8125rem var(--font-ui); color: var(--accent-ink); cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
+.pf-act:hover { color: var(--ink); }
+.pf-part { padding-bottom: 6px; }
+.pf-part-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; padding: 6px 0 10px; font-size: 0.875rem; color: var(--ink-3); }
+.pf-part-head b { color: var(--ink); min-width: 3em; }
+.preset-bar { margin-top: 16px; }
+.preset-list { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.preset-label { font-weight: 700; font-size: 0.875rem; margin-right: 4px; }
+.preset-none { color: var(--ink-3); font-size: 0.8125rem; }
+.preset { display: inline-flex; align-items: center; }
+.preset .chip { border-radius: 999px 0 0 999px; }
+.preset-del { border: 1.5px solid var(--rule); border-left: 0; border-radius: 0 999px 999px 0; background: none; color: var(--ink-3); cursor: pointer; padding: 6px 10px 6px 8px; font-size: 0.875rem; line-height: inherit; font-weight: 600; }
+.preset-del:hover { color: var(--danger); border-color: var(--ink-3); }
+.preset-save { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.preset-name { flex: 0 1 18rem; min-width: 0; padding: 7px 10px; font: 400 0.9375rem var(--font-ui); color: var(--ink); background: var(--surface); border: 1px solid var(--rule); border-radius: 6px; }
+.preset-save .btn { padding: 7px 14px; font-size: 0.875rem; }
+.preset-note { color: var(--ink-3); font-size: 0.75rem; line-height: 1.7; max-width: 52rem; margin: 10px 0 0; }
+.profile-msg { font-size: 0.875rem; color: var(--accent-ink); font-weight: 600; margin: 10px 0 0; }
+@media (max-width: 720px) {
+  .pf-grid { grid-template-columns: minmax(0, 1fr); }
+  .profile-tools { margin-left: 0; flex-basis: 100%; }
+}
 
 .prompts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 28px 32px; }
 .prompt-card { border-top: 3px solid var(--ink); padding-top: 12px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }

@@ -135,13 +135,27 @@
     s = s && typeof s === 'object' ? s : {};
     return { tempo: str(s.tempo, 60), key: str(s.key, 60), genre: str(s.genre, 120), duration: finite(s.duration) ? s.duration : null, stems: !!s.stems };
   }
-  /** 人声选择：这里只看类型对不对；具体的取值认不认得，由界面按当前的词表再核一遍 */
+  /**
+   * 人声选择：这里只看类型对不对；具体的取值认不认得，由界面按当前的词表再核一遍。
+   * voiceProfile 是人声画像里你选的各项：单选 / 档位是字符串，多选是字符串数组，音高是数（MIDI）。
+   * voiceDetails 是旧版“补充人声细节”的五个单选，旧记录里还有，打开时会换算成画像
+   */
   function cleanChoices(c) {
     c = c && typeof c === 'object' ? c : {};
-    var out = { vocal: str(c.vocal, 40), voiceDetails: null };
-    if (c.voiceDetails && typeof c.voiceDetails === 'object' && !Array.isArray(c.voiceDetails)) {
+    var out = { vocal: str(c.vocal, 40), voiceProfile: null };
+    var plain = function (o) { return o && typeof o === 'object' && !Array.isArray(o); };
+    if (plain(c.voiceDetails)) {
       out.voiceDetails = {};
       Object.keys(c.voiceDetails).forEach(function (k) { if (typeof c.voiceDetails[k] === 'string') out.voiceDetails[k] = c.voiceDetails[k].slice(0, 60); });
+    }
+    if (plain(c.voiceProfile)) {
+      out.voiceProfile = {};
+      Object.keys(c.voiceProfile).slice(0, 80).forEach(function (k) {
+        var v = c.voiceProfile[k], key = String(k).slice(0, 40);
+        if (typeof v === 'string') out.voiceProfile[key] = v.slice(0, 60);
+        else if (typeof v === 'number' && isFinite(v)) out.voiceProfile[key] = v;
+        else if (Array.isArray(v)) out.voiceProfile[key] = v.filter(function (x) { return typeof x === 'string'; }).slice(0, 24).map(function (x) { return x.slice(0, 60); });
+      });
     }
     return out;
   }
@@ -154,7 +168,7 @@
     return {
       format: FORMAT, version: FORMAT_VERSION, app: 'THE ONE · Song2Prompt',
       exportedAt: new Date(now || Date.now()).toISOString(),
-      about: '每条记录：name 歌名，savedAt 分析的时间，source 当时的音频文件（音频本身没有导出），summary 摘要，choices 你选的人声和补充细节，' +
+      about: '每条记录：name 歌名，savedAt 分析的时间，source 当时的音频文件（音频本身没有导出），summary 摘要，choices 你选的人声和人声画像，' +
         'prompts 按这些选择写出的提示词，analysis 完整的分析结果（在 Song2Prompt 的历史记录里“导入 JSON”就能还原成结果页）。' +
         '分析结果里 {"$s2p": "NaN"} 这类小对象是 JSON 写不下的值（NaN、Infinity、-0、undefined）。',
       count: items.length,
