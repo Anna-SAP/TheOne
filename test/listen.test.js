@@ -647,6 +647,57 @@ test('同样的真实混音配器，快歌不会被减半：120 BPM 的 2、4 �
   }
 });
 
+test('“只选一首”的打分和 Song2Prompt 报同一个速度：真实混音里 72 / 68 BPM 的慢歌不再报成两倍速，120 BPM 的快歌不被减半', async () => {
+  // 以前“只选一首”只用 analysis.js 自己的估计：这两首慢歌在那里是 144 / 136 BPM，Song2Prompt 却按鼓型记成 72 / 68。
+  // 现在两边走同一段判定（listen.js 的 decideTempo），打分拿到的 f.bpm 就是 Song2Prompt 报的数
+  const analysis = require('../js/analysis.js');
+  for (const [bpm, pat, opt, halved] of [
+    [72, { kick: [0, 8, 10], snare: [4, 12], hat: [0, 2, 4, 6, 8, 10, 12, 14] }, { tail: true }, true],
+    [68, { kick: [0, 3, 10], snare: [4, 12], hat: [...Array(16).keys()] }, { click: 1.2, piano: [0, 2], tail: true }, true],
+    [120, { kick: [0, 8, 10], snare: [4, 12], hat: [0, 2, 4, 6, 8, 10, 12, 14] }, { piano: [0, 2] }, false]
+  ]) {
+    const song = realMix(bpm, pat, opt).out();
+    const g = await analysis.analyzeTrack(song), f = await listen.measureTempo(song), { d } = await listen.deepListen(song);
+    assert.equal(f.bpm, d.tempo.bpm, `${bpm}: 打分 ${f.bpm}，Song2Prompt ${d.tempo.bpm}`);
+    assert.ok(Math.abs(f.bpm - bpm) < 0.5, `${bpm}: 打分用的速度 ${f.bpm}`);
+    assert.equal(f.tempo.halved, halved, String(bpm));
+    // 原来的估计留着：慢歌那里正是两倍速，快歌那里本来就对
+    assert.equal(f.bpmEstimate, g.bpm);
+    assert.ok(Math.abs(g.bpm / bpm - (halved ? 2 : 1)) < 0.02, `${bpm}: analysis.js 的估计 ${g.bpm}`);
+    // 速度以外的测量一个不动，也不带原始数据
+    const { bpm: _b, bpmEstimate: _e, tempo: _t, ...rest } = f, { bpm: _g, ...grest } = g;
+    assert.deepEqual(rest, grest);
+    assert.equal(f.raw, undefined);
+  }
+  // 三首示例：两边同一个数，都在写进去的速度 0.5 以内
+  for (let i = 0; i < 3; i++) {
+    const { song, res } = await heard(i), f = await listen.measureTempo(song);
+    assert.equal(f.bpm, res.d.tempo.bpm, demo.DEMOS[i].name);
+    assert.ok(Math.abs(f.bpm - demo.DEMOS[i].bpm) < 0.5, `${demo.DEMOS[i].name}: ${f.bpm}`);
+  }
+});
+
+test('measureTempo：没有拍子的白噪声没有验证过的数可换，速度保持 analysis.js 的估计；进度只增不减走到 1', async () => {
+  const analysis = require('../js/analysis.js');
+  const noise = mix(40, 7);
+  for (let i = 0; i < noise.x.length; i++) noise.x[i] = 0.3 * (2 * noise.r() - 1);
+  const song = noise.out(), seen = [];
+  const f = await listen.measureTempo(song, p => seen.push(p)), g = await analysis.analyzeTrack(song);
+  assert.equal(f.tempo.source, 'none');
+  assert.equal(f.bpm, g.bpm);
+  assert.ok(seen.length > 3 && seen.every((p, i) => i === 0 || p >= seen[i - 1]), '进度只增不减');
+  assert.equal(seen[seen.length - 1], 1);
+});
+
+test('“只选一首”的界面用 measureTempo 测速度，页面在 app.js 之前加载细听引擎', () => {
+  const fs = require('node:fs'), path = require('node:path');
+  const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
+  const order = [...html.matchAll(/<script src="js\/([a-z0-9]+)\.js"><\/script>/g)].map(x => x[1]);
+  for (const mod of ['tempo', 'listen']) assert.ok(order.indexOf(mod) >= 0 && order.indexOf(mod) < order.indexOf('app'), `${mod} 要在 app 之前`);
+  const app = fs.readFileSync(path.join(__dirname, '..', 'js', 'app.js'), 'utf8');
+  assert.match(app, /listen\.measureTempo\(/);
+});
+
 test('高频整个被切掉的鼓（3 kHz 四阶低通，24 dB/倍频程）：踩镲那一路空了也照样读出 2、4 拍军鼓；没有鼓的琶音照样没有鼓型', async () => {
   // 以前“弱证据”要求踩镲那一路还剩一成，这么陡的低通把它压到 0.05–0.07，lo-fi 就成了“无鼓”
   for (const [bpm, pat, kicks] of [[90, { kick: [0, 8], snare: [4, 12], hat: [0, 2, 4, 6, 8, 10, 12, 14] }, [0, 8]], [72, { kick: [0, 7, 10], snare: [4, 12], hat: [0, 2, 4, 6, 8, 10, 12, 14] }, [0, 7, 10]]]) {
