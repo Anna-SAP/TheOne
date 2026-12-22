@@ -3251,19 +3251,7 @@
         if (ev.length) body.push('选定值的证据：' + ev.join('；') + '。');
       }
     }
-    if (t.source === 'listen' && f.bpm > 0 && Math.abs(f.bpm - t.gridBpm) / t.gridBpm > 0.03) {
-      var r = t.gridBpm / f.bpm;
-      var rel = Math.abs(r - 1.5) < 0.06 ? '3:2' : Math.abs(r - 2 / 3) < 0.04 ? '2:3' : Math.abs(r - 2) < 0.08 ? '2:1' : Math.abs(r - 0.5) < 0.03 ? '1:2' : null;
-      // 速度本身在变（或中途换速度、读不准）时，不说哪个数“站得住”
-      if (ch) body.push('“只选一首”的评级报的是 ≈' + n0(f.bpm) + ' BPM，那是给整首的一个数；这首歌中途换了速度，以上面分开数的两个速度为准。');
-      else if (F.drifting) body.push('“只选一首”的评级报的是 ≈' + n0(f.bpm) + ' BPM，那是给整首的一个数；这首歌的速度实测在变，以上面的范围和各段的数为准。');
-      else if (F.free) body.push('“只选一首”的评级报的是 ≈' + n0(f.bpm) + ' BPM；这首歌的速度读不准，两个数都只是大致范围。');
-      else body.push('“只选一首”的评级报的是 ≈' + n0(f.bpm) + ' BPM。' + (rel ? '两个数是 ' + rel + ' 的关系：' : '') +
-        '细听这边用' + (F.drums ? '底鼓' : '低频') + '加重的起音重新数了一遍，并且验证每一拍能不能干净地一分为二落在八分音符上，' + n0(t.gridBpm) + ' BPM 的网格站得住' +
-        (t.halved ? '（按半速记成 ' + n0(t.bpm) + ' BPM）' : '') + '。');
-    } else if (t.source === 'grid' && f.bpm > 0 && Math.abs(f.bpm - t.gridBpm) / t.gridBpm > 0.03) {
-      body.push('“只选一首”的评级用的还是它自己的估计（≈' + n0(f.bpm) + ' BPM），没有做网格验证；以这里的 ' + bpm1(t.bpm) + ' BPM 为准。');
-    }
+    // “只选一首”的打分和这里走同一段速度判定（listen.js 的 decideTempo），两边报同一个数，不用再对照
     if (res.d.swing && res.d.swing.pct && F.drums) {
       var s = res.d.swing, lv = s.level === 16 ? '十六分音符' : '八分音符';
       var desc = s.pct <= 52 ? '完全平直，没有摇摆' : s.pct <= 57 ? '轻微的摇摆（MPC 上 54–57% 这一档）' : s.pct <= 62 ? '明显的摇摆（MPC 58–62% 这一档，松而不晃）' : s.pct <= 70 ? '接近三连音的 shuffle（66% 是标准三连音）' : '很重的 shuffle';

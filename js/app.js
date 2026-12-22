@@ -6,7 +6,7 @@
   'use strict';
 
   var T = window.TheOne;
-  var analysis = T.analysis, judge = T.judge, demo = T.demo;
+  var analysis = T.analysis, judge = T.judge, demo = T.demo, listen = T.listen;
   var fmtTime = judge.format.time;
 
   var MAX_TRACKS = 12, MAX_BYTES = 200 * 1024 * 1024, MAX_SECONDS = 15 * 60;
@@ -190,7 +190,9 @@
         var pcm = t.spec ? demo.renderSong(t.spec) : await decodeFile(t.file);
         if (t.spec) t.pcm = pcm;
         t.status = 'analyzing'; renderQueue();
-        t.f = await analysis.analyzeTrack(pcm, function (p) { t.progress = p; updateRow(t); });
+        // 速度和 Song2Prompt 走同一段判定（网格验证 + 按鼓型定差一倍的数法），两边报同一个 BPM
+        var onP = function (p) { t.progress = p; updateRow(t); };
+        t.f = listen ? await listen.measureTempo(pcm, onP) : await analysis.analyzeTrack(pcm, onP);
         t.status = 'done';
       } catch (err) {
         t.status = 'error';
@@ -579,7 +581,7 @@
       })).concat([h('td', { class: 'total grp', text: r.total.toFixed(1) }), h('td', { class: 'listen' }, [listen[i].btn])]));
     });
     body.appendChild(h('section', { class: 'block' }, [
-      h('div', { class: 'block-head' }, [h('h2', { text: '完整记分表' }), h('p', { text: '每项 0–100 分，表头是它在总分里的权重。歌名后面是测得的速度（BPM），只作参考，不计分；很快或很慢的歌可能被测成半速或倍速。前七项看整首歌，后两项看剪下来的切片。最右一列从头播放整首歌，再点一次停下；表头的「播放全部」按表里的顺序一首接一首放完。' })]),
+      h('div', { class: 'block-head' }, [h('h2', { text: '完整记分表' }), h('p', { text: '每项 0–100 分，表头是它在总分里的权重。歌名后面是测得的速度（BPM），只作参考，不计分。速度和 Song2Prompt 用同一套判定，两边报同一个数；没有鼓的慢歌和很快的摇滚仍可能被测成倍速或半速。前七项看整首歌，后两项看剪下来的切片。最右一列从头播放整首歌，再点一次停下；表头的「播放全部」按表里的顺序一首接一首放完。' })]),
       h('div', { class: 'table-scroll' }, [h('table', { class: 'scores scores-full' }, [h('thead', {}, [head]), h('tbody', {}, rows)])])
     ]));
 

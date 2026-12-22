@@ -1749,32 +1749,20 @@
   // –P_MEL 主旋律 | –P_TIM 配器 | –1 空间
   var P_ONE = 0.2, P_A = 0.42, P_B = 0.51, P_C = 0.62, P_GRID = 0.64, P_MEL = 0.78, P_TIM = 0.91;
 
+  /** 出现次数最多的那个（并列取先到的）；用于一小节里几拍的和弦取多数 */
+  function majority(arr) {
+    var cnt = {}, best = -2, bn = 0;
+    arr.forEach(function (c) { cnt[c] = (cnt[c] || 0) + 1; if (cnt[c] > bn) { bn = cnt[c]; best = c; } });
+    return best;
+  }
+
   /**
-   * @param {{channels: Float32Array[], sampleRate: number}} input
-   * @param {(fraction:number)=>void} [onProgress]
-   * @returns {Promise<{f: object, d: object}>} f：analysis.js 的测量（The One 用的同一套），d：细听的结果
+   * 定速度：deepListen 和 The One 打分共用的同一段判定（见 measureTempo）。
+   * 先在细听的 86 帧/秒起音上重估，再过 tempo.js 的多假设网格验证，最后按鼓型、踩镲、和声节奏和低音定差一倍的两种数法里记哪一种。
+   * 输入是 analysis.js 的测量 f 和三遍细听（A 瞬态、B 色度、C 低频），不改动它们
+   * @returns {object} bpm（hasTempo 为假时是占位的 120）、hasTempo、拍点 beats、跟拍结果 tr，以及下游要用的中间量
    */
-  async function deepListen(input, onProgress, opts) {
-    // 进度按各步大致的耗时分（Node 里 5 分钟的歌）。只增不减：子模块内部的进度偶尔回头，这里截住
-    var shown = 0;
-    var report = function (p) { if (onProgress && p > shown) { shown = Math.min(1, p); onProgress(shown); } };
-    var prog = function (a, b) { return function (x) { report(a + (b - a) * clamp(x, 0, 1)); }; };
-    var f = await analysis.analyzeTrack(input, prog(0, P_ONE), { keep: true });
-    var raw = f.raw;
-    delete f.raw;
-    var duration = f.duration, mono = raw.mono;
-    var A = await passTransient(mono, prog(P_ONE, P_A));
-    var B = await passChroma(mono, prog(P_A, P_B));
-    var C = await passBass(mono, B.tuning, prog(P_B, P_C));
-    var width = widthByBand(raw.chans);
-    report(P_C);
-    await tick();
-
-    function lufsAt(ta, tb) {
-      var L = raw.Lc, a = clamp(Math.round(ta / raw.chunk), 0, L.n), b = clamp(Math.round(tb / raw.chunk), 0, L.n);
-      return b > a ? Math.max(-70, analysis._internals.toLufs((L.pre[b] - L.pre[a]) / (b - a))) : -70;
-    }
-
+  function decideTempo(f, A, B, C, duration) {
     // 低频
     var subAll = 0, bassAll = 0, subFrames = [];
     for (var c = 0; c < C.n; c++) { subAll += C.sub[c]; bassAll += C.bass[c]; subFrames.push(db(C.sub[c])); }
@@ -1913,6 +1901,78 @@
       // 快的那种数法（半速律动）同样说得通，写出来；普通的慢歌不提
       else if (c2 && c2.hatsFast && c2.hatDiv === 8 && c2.chordRate >= 0.75) { c2.primary = 'slow'; count = c2; slowAlt = 2 * bpm; }
     }
+    return {
+      sustain: sustain, subAll: subAll, bassAll: bassAll, onsetRef: onsetRef, percShare: percShare, hasTempo: hasTempo,
+      bpm: bpm, tempoSource: tempoSource, loopP: loopP, TV: TV, change: change, estBpm: estBpm,
+      driftCurve: driftCurve, tr: tr, beats: beats, shifted: shifted, gridBpm: gridBpm, halved: halved,
+      count: count, slowAlt: slowAlt, offGridBar: offGridBar
+    };
+  }
+
+  // measureTempo 的进度分段：和 deepListen 的前三步同一个比例（总览 ≈ 1/3，三遍细听 ≈ 2/3）
+  var Q_ONE = P_ONE / P_C, Q_A = P_A / P_C, Q_B = P_B / P_C;
+
+  /**
+   * “只选一首”打分用的测量：analysis.js 的整曲测量，加上和 Song2Prompt 同一段速度判定（decideTempo）。
+   * 只跑到速度定下为止（总览 + 三遍细听），不做旋律、配器、空间，大约是细听全程的六成。
+   * f.bpm 换成判定后的速度，两个模块报同一个数；analysis.js 自己的估计留在 f.bpmEstimate。
+   * 判定说没有拍子（噪声、无鼓的自由速度）时没有验证过的数可换，f.bpm 保持原来的估计。
+   * f.tempo 记下怎么定的：source（same 和原来的估计一致 / listen 细听重估 / grid 网格验证换过 / none 没有拍子）、
+   * halved（军鼓在第 3 拍，按习惯记成一半）、gridBpm（拍点网格的速度）
+   * @param {{channels: Float32Array[], sampleRate: number}} input
+   * @param {(fraction:number)=>void} [onProgress]
+   * @returns {Promise<object>} analysis.js 的测量结果（不带 raw）
+   */
+  async function measureTempo(input, onProgress) {
+    var shown = 0;
+    var report = function (p) { if (onProgress && p > shown) { shown = Math.min(1, p); onProgress(shown); } };
+    var prog = function (a, b) { return function (x) { report(a + (b - a) * clamp(x, 0, 1)); }; };
+    var f = await analysis.analyzeTrack(input, prog(0, Q_ONE), { keep: true });
+    var mono = f.raw.mono;
+    delete f.raw;
+    var A = await passTransient(mono, prog(Q_ONE, Q_A));
+    var B = await passChroma(mono, prog(Q_A, Q_B));
+    var C = await passBass(mono, B.tuning, prog(Q_B, 0.99));
+    var TD = decideTempo(f, A, B, C, f.duration);
+    f.bpmEstimate = f.bpm;
+    if (TD.hasTempo) f.bpm = TD.bpm;
+    f.tempo = { source: TD.hasTempo ? TD.tempoSource : 'none', halved: TD.halved, gridBpm: TD.hasTempo ? TD.gridBpm : 0 };
+    report(1);
+    return f;
+  }
+
+  /**
+   * @param {{channels: Float32Array[], sampleRate: number}} input
+   * @param {(fraction:number)=>void} [onProgress]
+   * @returns {Promise<{f: object, d: object}>} f：analysis.js 的测量（The One 用的同一套），d：细听的结果
+   */
+  async function deepListen(input, onProgress, opts) {
+    // 进度按各步大致的耗时分（Node 里 5 分钟的歌）。只增不减：子模块内部的进度偶尔回头，这里截住
+    var shown = 0;
+    var report = function (p) { if (onProgress && p > shown) { shown = Math.min(1, p); onProgress(shown); } };
+    var prog = function (a, b) { return function (x) { report(a + (b - a) * clamp(x, 0, 1)); }; };
+    var f = await analysis.analyzeTrack(input, prog(0, P_ONE), { keep: true });
+    var raw = f.raw;
+    delete f.raw;
+    var duration = f.duration, mono = raw.mono;
+    var A = await passTransient(mono, prog(P_ONE, P_A));
+    var B = await passChroma(mono, prog(P_A, P_B));
+    var C = await passBass(mono, B.tuning, prog(P_B, P_C));
+    var width = widthByBand(raw.chans);
+    report(P_C);
+    await tick();
+
+    function lufsAt(ta, tb) {
+      var L = raw.Lc, a = clamp(Math.round(ta / raw.chunk), 0, L.n), b = clamp(Math.round(tb / raw.chunk), 0, L.n);
+      return b > a ? Math.max(-70, analysis._internals.toLufs((L.pre[b] - L.pre[a]) / (b - a))) : -70;
+    }
+
+    // 速度的判定和 The One 打分共用一段（decideTempo），两边报同一个数
+    var TD = decideTempo(f, A, B, C, duration);
+    var sustain = TD.sustain, subAll = TD.subAll, bassAll = TD.bassAll, onsetRef = TD.onsetRef, percShare = TD.percShare, hasTempo = TD.hasTempo;
+    var bpm = TD.bpm, tempoSource = TD.tempoSource, loopP = TD.loopP, TV = TD.TV, change = TD.change, estBpm = TD.estBpm;
+    var driftCurve = TD.driftCurve, tr = TD.tr, beats = TD.beats, shifted = TD.shifted, gridBpm = TD.gridBpm, halved = TD.halved;
+    var count = TD.count, slowAlt = TD.slowAlt, offGridBar = TD.offGridBar;
     var strength = beats.map(function (t) { return maxNear(tr.ls, A, t, 1); });
     var drift = tempoDrift(beats, strength);
     if (change) {
@@ -2018,11 +2078,6 @@
       return [whole];
     }
     function countOf(arr, v) { return arr.filter(function (x) { return x === v; }).length; }
-    function majority(arr) {
-      var cnt = {}, best = -2, bn = 0;
-      arr.forEach(function (c) { cnt[c] = (cnt[c] || 0) + 1; if (cnt[c] > bn) { bn = cnt[c]; best = c; } });
-      return best;
-    }
     var barChordList = bars.map(barChords);
 
     var sections = sg.segs.map(function (s) {
@@ -2741,7 +2796,7 @@
   }
 
   var api = {
-    deepListen: deepListen, withStems: withStems, NOTE: NOTE, CHORDS: CHORDS,
+    deepListen: deepListen, measureTempo: measureTempo, withStems: withStems, NOTE: NOTE, CHORDS: CHORDS,
     // 进度条旁边的说明可以按这几个分界换字：总览 → 三遍细听 → 拍子段落 → 旋律 → 配器 → 空间
     STAGES: { one: P_ONE, passes: P_C, grid: P_GRID, melody: P_MEL, timbre: P_TIM },
     _internals: { segment: segment, nameSections: nameSections, syncRoles: syncRoles, syncHats: syncHats, syncMelody: syncMelody,
